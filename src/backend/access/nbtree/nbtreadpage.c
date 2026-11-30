@@ -524,7 +524,12 @@ _bt_readpage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum,
 	 */
 	Assert(!pstate.forcenonrequired);
 
-	return (so->currPos.firstItem <= so->currPos.lastItem);
+	if (so->currPos.firstItem <= so->currPos.lastItem)
+	{
+		so->currPosGen++;
+		return true;
+	}
+	return false;
 }
 
 /*

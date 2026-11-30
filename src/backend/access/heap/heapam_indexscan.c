@@ -15,14 +15,140 @@
 #include "postgres.h"
 
 #include "access/heapam.h"
+#include "access/nbtree.h"
 #include "access/relscan.h"
+#include "storage/bufmgr.h"
 #include "storage/predicate.h"
+
+/* GUC parameters for B-Tree index scan AIO ReadStream prefetch (EXP-03) */
+bool		index_scan_read_stream_prefetch = false;
+int			index_scan_prefetch_min_blocks = 2;
 
 
 /* ------------------------------------------------------------------------
  * Index Scan Callbacks for heap AM
  * ------------------------------------------------------------------------
  */
+
+static BlockNumber
+heapam_index_read_stream_cb(ReadStream *stream,
+							void *callback_private_data,
+							void *per_buffer_data)
+{
+	IndexFetchHeapData *hscan = (IndexFetchHeapData *) callback_private_data;
+	BlockNumber blkno;
+
+	while (_bt_peek_next_heap_block(hscan->xs_iscan,
+									hscan->xs_stream_dir,
+									&hscan->xs_peek_index,
+									&blkno))
+	{
+		if (blkno != hscan->xs_last_queued_blk)
+		{
+			hscan->xs_last_queued_blk = blkno;
+			hscan->xs_stream_pending++;
+			return blkno;
+		}
+	}
+
+	/* End of current leaf page: pause while preserving adaptive readahead_distance */
+	hscan->xs_stream_paused = true;
+	return read_stream_pause(stream);
+}
+
+void
+heapam_index_fetch_prepare_prefetch(IndexFetchTableData *scan,
+									struct IndexScanDescData *iscan,
+									ScanDirection dir)
+{
+	IndexFetchHeapData *hscan = (IndexFetchHeapData *) scan;
+	uint64		pos_gen;
+	int			item_index;
+
+	if (unlikely(!index_scan_read_stream_prefetch))
+	{
+		/* Handle GUC disabled mid-cursor */
+		if (unlikely(hscan->xs_stream_active || hscan->xs_stream_pending > 0))
+			heapam_index_fetch_reset(scan);
+		return;
+	}
+
+	if (unlikely(!ScanDirectionIsForward(dir) && !ScanDirectionIsBackward(dir)))
+	{
+		if (hscan->xs_stream_active || hscan->xs_stream_pending > 0)
+			heapam_index_fetch_reset(scan);
+		return;
+	}
+
+	if (!_bt_get_currpos_state(iscan, &pos_gen, &item_index))
+	{
+		if (hscan->xs_stream_active || hscan->xs_stream_pending > 0)
+			heapam_index_fetch_reset(scan);
+		return;
+	}
+
+	/* Fast path: same leaf page (same generation) and same scan direction */
+	if (hscan->xs_stream_active &&
+		hscan->xs_stream_pos_gen == pos_gen &&
+		hscan->xs_stream_dir == dir)
+		return;
+
+	/*
+	 * Leaf page transition or direction change:
+	 * - If the stream was active and not paused, or still has unconsumed
+	 *   pending buffers (even after read_stream_pause()), drain it with
+	 *   read_stream_reset().
+	 * - If it was paused with xs_stream_pending == 0 (clean end of prior leaf
+	 *   page), preserve the adaptive readahead distance and call
+	 *   read_stream_resume() below if the new page meets min_blocks.
+	 */
+	if (hscan->xs_read_stream != NULL &&
+		((hscan->xs_stream_active && !hscan->xs_stream_paused) ||
+		 hscan->xs_stream_pending > 0))
+	{
+		read_stream_reset(hscan->xs_read_stream);
+		hscan->xs_stream_active = false;
+		hscan->xs_stream_paused = false;
+		hscan->xs_stream_pending = 0;
+	}
+
+	/* Check whether the new leaf page justifies look-ahead (>= min_blocks) */
+	if (!_bt_currpos_has_min_blocks(iscan, dir, item_index,
+									hscan->xs_blk,
+									index_scan_prefetch_min_blocks))
+	{
+		hscan->xs_stream_active = false;
+		return;
+	}
+
+	hscan->xs_iscan = iscan;
+	hscan->xs_stream_dir = dir;
+	hscan->xs_stream_pos_gen = pos_gen;
+	hscan->xs_peek_index = item_index;
+	hscan->xs_last_queued_blk = hscan->xs_blk;
+	hscan->xs_stream_active = true;
+
+	if (hscan->xs_read_stream == NULL)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(hscan->xs_mcxt);
+
+		hscan->xs_read_stream =
+			read_stream_begin_relation(READ_STREAM_DEFAULT |
+									   READ_STREAM_USE_BATCHING,
+									   NULL,
+									   hscan->xs_base.rel,
+									   MAIN_FORKNUM,
+									   heapam_index_read_stream_cb,
+									   hscan,
+									   0);
+		MemoryContextSwitchTo(oldcontext);
+	}
+	else if (hscan->xs_stream_paused)
+	{
+		hscan->xs_stream_paused = false;
+		read_stream_resume(hscan->xs_read_stream);
+	}
+}
 
 IndexFetchTableData *
 heapam_index_fetch_begin(Relation rel, uint32 flags)
@@ -34,6 +160,7 @@ heapam_index_fetch_begin(Relation rel, uint32 flags)
 	hscan->xs_cbuf = InvalidBuffer;
 	hscan->xs_blk = InvalidBlockNumber;
 	hscan->xs_vmbuffer = InvalidBuffer;
+	hscan->xs_mcxt = CurrentMemoryContext;
 
 	return &hscan->xs_base;
 }
@@ -41,19 +168,38 @@ heapam_index_fetch_begin(Relation rel, uint32 flags)
 void
 heapam_index_fetch_reset(IndexFetchTableData *scan)
 {
+	IndexFetchHeapData *hscan = (IndexFetchHeapData *) scan;
+
 	/*
-	 * Resets are a no-op.
-	 *
-	 * Deliberately avoid dropping pins now held in xs_cbuf and xs_vmbuffer.
-	 * This saves cycles during certain tight nested loop joins (it can avoid
-	 * repeated pinning and unpinning of the same buffer across rescans).
+	 * Reset any active/paused/pending read stream, while deliberately keeping
+	 * pins held in xs_cbuf and xs_vmbuffer (saves cycles during tight nested
+	 * loop joins across rescans).
 	 */
+	if (hscan->xs_read_stream != NULL &&
+		(hscan->xs_stream_active || hscan->xs_stream_paused ||
+		 hscan->xs_stream_pending > 0))
+	{
+		read_stream_reset(hscan->xs_read_stream);
+		hscan->xs_stream_active = false;
+		hscan->xs_stream_paused = false;
+		hscan->xs_stream_pending = 0;
+		hscan->xs_iscan = NULL;
+	}
 }
 
 void
 heapam_index_fetch_end(IndexFetchTableData *scan)
 {
 	IndexFetchHeapData *hscan = (IndexFetchHeapData *) scan;
+
+	if (hscan->xs_read_stream != NULL)
+	{
+		read_stream_end(hscan->xs_read_stream);
+		hscan->xs_read_stream = NULL;
+		hscan->xs_stream_active = false;
+		hscan->xs_stream_paused = false;
+		hscan->xs_stream_pending = 0;
+	}
 
 	/* drop pin if there's a pinned heap page */
 	if (BufferIsValid(hscan->xs_cbuf))
@@ -252,7 +398,15 @@ heapam_index_fetch_tuple(struct IndexFetchTableData *scan,
 		if (BufferIsValid(hscan->xs_cbuf))
 			ReleaseBuffer(hscan->xs_cbuf);
 
-		hscan->xs_cbuf = ReadBuffer(hscan->xs_base.rel, hscan->xs_blk);
+		if (hscan->xs_stream_active)
+		{
+			hscan->xs_cbuf = read_stream_next_buffer(hscan->xs_read_stream, NULL);
+			Assert(BufferIsValid(hscan->xs_cbuf));
+			Assert(hscan->xs_stream_pending > 0);
+			hscan->xs_stream_pending--;
+		}
+		else
+			hscan->xs_cbuf = ReadBuffer(hscan->xs_base.rel, hscan->xs_blk);
 
 		/*
 		 * Prune page when it is pinned for the first time

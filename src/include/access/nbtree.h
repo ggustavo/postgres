@@ -1088,6 +1088,7 @@ typedef struct BTScanOpaqueData
 	 * markPos.
 	 */
 	int			markItemIndex;	/* itemIndex, or -1 if not valid */
+	uint64		currPosGen;		/* incremented on each currPos load/restore */
 
 	/* keep these last in struct for efficiency */
 	BTScanPosData currPos;		/* current position data */
@@ -1290,6 +1291,13 @@ extern int32 _bt_compare(Relation rel, BTScanInsert key, Page page, OffsetNumber
 extern bool _bt_first(IndexScanDesc scan, ScanDirection dir);
 extern bool _bt_next(IndexScanDesc scan, ScanDirection dir);
 extern Buffer _bt_get_endpoint(Relation rel, uint32 level, bool rightmost);
+extern bool _bt_get_currpos_state(IndexScanDesc scan, uint64 *pos_gen,
+								  int *item_index);
+extern bool _bt_currpos_has_min_blocks(IndexScanDesc scan, ScanDirection dir,
+									   int start_index, BlockNumber skip_first_blk,
+									   int min_blocks);
+extern bool _bt_peek_next_heap_block(IndexScanDesc scan, ScanDirection dir,
+									 int *peek_index, BlockNumber *blkno);
 
 /*
  * prototypes for functions in nbtutils.c

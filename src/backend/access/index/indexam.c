@@ -44,11 +44,13 @@
 #include "postgres.h"
 
 #include "access/amapi.h"
+#include "access/heapam.h"
 #include "access/relation.h"
 #include "access/reloptions.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
 #include "catalog/index.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_type.h"
 #include "nodes/execnodes.h"
 #include "pgstat.h"
@@ -711,6 +713,15 @@ index_getnext_slot(IndexScanDesc scan, ScanDirection direction, TupleTableSlot *
 				break;
 
 			Assert(ItemPointerEquals(tid, &scan->xs_heaptid));
+
+			if (scan->heapRelation != NULL &&
+				scan->xs_heapfetch != NULL &&
+				!scan->xs_want_itup &&
+				scan->heapRelation->rd_rel->relam == HEAP_TABLE_AM_OID &&
+				scan->indexRelation->rd_rel->relam == BTREE_AM_OID)
+			{
+				heapam_index_fetch_prepare_prefetch(scan->xs_heapfetch, scan, direction);
+			}
 		}
 
 		/*

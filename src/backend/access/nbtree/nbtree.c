@@ -372,6 +372,7 @@ btbeginscan(Relation rel, int nkeys, int norderbys)
 
 	so->killedItems = NULL;		/* until needed */
 	so->numKilled = 0;
+	so->currPosGen = 0;
 
 	/*
 	 * We don't know yet whether the scan will be index-only, so we do not
@@ -572,6 +573,8 @@ btrestrpos(IndexScanDesc scan)
 		else
 			BTScanPosInvalidate(so->currPos);
 	}
+
+	so->currPosGen++;
 }
 
 /*

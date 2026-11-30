@@ -1635,6 +1635,93 @@ _bt_returnitem(IndexScanDesc scan, BTScanOpaque so)
 }
 
 /*
+ * Read-only accessors over so->currPos for asynchronous heap prefetching.
+ * These never mutate scan position, killed items, or mark state.
+ */
+bool
+_bt_get_currpos_state(IndexScanDesc scan, uint64 *pos_gen, int *item_index)
+{
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+
+	if (!BTScanPosIsValid(so->currPos))
+		return false;
+
+	*pos_gen = so->currPosGen;
+	*item_index = so->currPos.itemIndex;
+	return true;
+}
+
+bool
+_bt_currpos_has_min_blocks(IndexScanDesc scan, ScanDirection dir,
+						   int start_index, BlockNumber skip_first_blk,
+						   int min_blocks)
+{
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+	BlockNumber last_blk = skip_first_blk;
+	int			distinct = 0;
+	int			idx = start_index;
+
+	if (!BTScanPosIsValid(so->currPos))
+		return false;
+
+	if (ScanDirectionIsForward(dir))
+	{
+		while (idx <= so->currPos.lastItem)
+		{
+			BlockNumber blk = ItemPointerGetBlockNumber(&so->currPos.items[idx++].heapTid);
+
+			if (blk != last_blk)
+			{
+				last_blk = blk;
+				if (++distinct >= min_blocks)
+					return true;
+			}
+		}
+	}
+	else
+	{
+		while (idx >= so->currPos.firstItem)
+		{
+			BlockNumber blk = ItemPointerGetBlockNumber(&so->currPos.items[idx--].heapTid);
+
+			if (blk != last_blk)
+			{
+				last_blk = blk;
+				if (++distinct >= min_blocks)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+bool
+_bt_peek_next_heap_block(IndexScanDesc scan, ScanDirection dir,
+						 int *peek_index, BlockNumber *blkno)
+{
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+
+	if (!BTScanPosIsValid(so->currPos))
+		return false;
+
+	if (ScanDirectionIsForward(dir))
+	{
+		if (*peek_index > so->currPos.lastItem)
+			return false;
+		*blkno = ItemPointerGetBlockNumber(&so->currPos.items[(*peek_index)++].heapTid);
+		return true;
+	}
+	else
+	{
+		if (*peek_index < so->currPos.firstItem)
+			return false;
+		*blkno = ItemPointerGetBlockNumber(&so->currPos.items[(*peek_index)--].heapTid);
+		return true;
+	}
+}
+
+/*
  *	_bt_steppage() -- Step to next page containing valid data for scan
  *
  * Wrapper on _bt_readnextpage that performs final steps for the current page.

@@ -131,7 +131,23 @@ typedef struct IndexFetchHeapData
 
 	/* Current heap block's corresponding page in the visibility map */
 	Buffer		xs_vmbuffer;
+
+	/* Optional AIO ReadStream look-ahead state for B-Tree index scans */
+	MemoryContext xs_mcxt;
+	ReadStream *xs_read_stream;
+	struct IndexScanDescData *xs_iscan;
+	ScanDirection xs_stream_dir;
+	uint64		xs_stream_pos_gen;
+	int			xs_peek_index;
+	int			xs_stream_pending;
+	BlockNumber xs_last_queued_blk;
+	bool		xs_stream_active;
+	bool		xs_stream_paused;
 } IndexFetchHeapData;
+
+extern void heapam_index_fetch_prepare_prefetch(IndexFetchTableData *scan,
+												struct IndexScanDescData *iscan,
+												ScanDirection dir);
 
 /* Result codes for HeapTupleSatisfiesVacuum */
 typedef enum
