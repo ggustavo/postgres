@@ -100,6 +100,19 @@ typedef struct PbmLocalScan
 /* Sequential scans of heap tables (pbm_scan.c) */
 extern void pbm_register_seq_scan(Relation rel, BlockNumber startblock,
 								  BlockNumber nblocks, PbmLocalScan *local);
+struct ParallelBlockTableScanDescData;
+struct ParallelBlockTableScanWorkerData;
+extern void pbm_register_parallel_seq_scan(Relation rel,
+										   struct ParallelBlockTableScanDescData *pbscan,
+										   int nworkers, PbmLocalScan *local);
+extern void pbm_parallel_participant_init(PbmLocalScan *local,
+										  struct ParallelBlockTableScanDescData *pbscan,
+										  struct ParallelBlockTableScanWorkerData *pw,
+										  BlockNumber pos);
+extern void pbm_parallel_report_internal(PbmLocalScan *local,
+										 struct ParallelBlockTableScanDescData *pbscan,
+										 struct ParallelBlockTableScanWorkerData *pw,
+										 BlockNumber cur_page, BlockNumber new_page);
 extern void pbm_unregister_scan(PbmLocalScan *local);
 extern void pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos);
 

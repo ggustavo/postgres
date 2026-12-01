@@ -355,6 +355,7 @@ typedef struct PruneFreezeResult
  */
 
 
+extern void heap_pbm_register_parallel(TableScanDesc sscan, int nworkers);
 extern TableScanDesc heap_beginscan(Relation relation, Snapshot snapshot,
 									int nkeys, ScanKey key,
 									ParallelTableScanDesc parallel_scan,

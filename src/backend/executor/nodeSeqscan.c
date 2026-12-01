@@ -27,12 +27,14 @@
  */
 #include "postgres.h"
 
+#include "access/heapam.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
 #include "executor/execParallel.h"
 #include "executor/execScan.h"
 #include "executor/executor.h"
 #include "executor/nodeSeqscan.h"
+#include "storage/pbm.h"
 #include "utils/rel.h"
 
 static TupleTableSlot *SeqNext(SeqScanState *node);
@@ -409,6 +411,10 @@ ExecSeqScanInitializeDSM(SeqScanState *node,
 
 	node->ss.ss_currentScanDesc =
 		table_beginscan_parallel(node->ss.ss_currentRelation, pscan, flags);
+
+	/* PBM: the leader registers the parallel scan */
+	if (pbm_enabled)
+		heap_pbm_register_parallel(node->ss.ss_currentScanDesc, pcxt->nworkers_to_launch);
 }
 
 /* ----------------------------------------------------------------
@@ -425,6 +431,10 @@ ExecSeqScanReInitializeDSM(SeqScanState *node,
 
 	pscan = node->ss.ss_currentScanDesc->rs_parallel;
 	table_parallelscan_reinitialize(node->ss.ss_currentRelation, pscan);
+
+	/* PBM: the previous registration ended at the rescan */
+	if (pbm_enabled)
+		heap_pbm_register_parallel(node->ss.ss_currentScanDesc, pcxt->nworkers_to_launch);
 }
 
 /* ----------------------------------------------------------------

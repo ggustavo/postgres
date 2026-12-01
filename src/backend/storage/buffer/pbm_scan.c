@@ -20,6 +20,8 @@
  */
 #include "postgres.h"
 
+#include "access/relscan.h"
+#include "access/tableam.h"
 #include "storage/pbm_internal.h"
 #include "utils/rel.h"
 
@@ -307,14 +309,13 @@ pbm_blocks_behind(BlockNumber startblock, BlockNumber nblocks, BlockNumber bgnum
 }
 
 /*
- * Register a sequential scan of the main fork of 'rel' that starts at
- * 'startblock' and covers 'nblocks' blocks (original PBM_RegisterSeqScan,
- * non-parallel part).  Does nothing (the scan stays unregistered) for small
- * tables and when a PBM pool is exhausted.
+ * Common part of the registration: create the scan entry and add the scan to
+ * every block group it will read.  Returns the entry, or NULL (the scan stays
+ * unregistered) for small tables and when a PBM pool is exhausted.
  */
-void
-pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
-					  PbmLocalScan *local)
+static PbmScan *
+pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
+					bool is_parallel, uint32 nworkers, PbmLocalScan *local)
 {
 	const BlockNumber ngroups = pbm_num_block_groups(nblocks);
 	PbmScan    *scan;
@@ -328,24 +329,24 @@ pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 
 	/* not worth it for small tables; temporary tables are not in shared buffers */
 	if (ngroups <= 1 || rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
-		return;
+		return NULL;
 
 	if (!pbm_reserve_scan_elems(ngroups))
-		return;
+		return NULL;
 
 	scan = pbm_alloc_scan();
 	if (scan == NULL)
 	{
 		pbm_unreserve_scan_elems(ngroups);
-		return;
+		return NULL;
 	}
 
 	scan->rlocator = rel->rd_locator;
 	scan->fork = MAIN_FORKNUM;
 	scan->start_block = startblock;
 	scan->nblocks = nblocks;
-	scan->is_parallel = false;
-	scan->nworkers = 0;
+	scan->is_parallel = is_parallel;
+	scan->nworkers = nworkers;
 	scan->chunk_size = 0;
 	pg_atomic_write_u64(&scan->nalloced, 0);
 	stats.blocks_scanned = 0;
@@ -357,7 +358,7 @@ pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	{
 		pbm_free_scan(scan);
 		pbm_unreserve_scan_elems(ngroups);
-		return;
+		return NULL;
 	}
 
 	/* add the scan to every block group it will read */
@@ -382,12 +383,62 @@ pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 		}
 	}
 
+	if (pbm_debug_trace)
+		elog(LOG, "PBMTRACE REG id=%" PRIu64 " rel=%u start=%u nblocks=%u parallel=%d nworkers=%u",
+			 scan->id, scan->rlocator.relNumber, startblock, nblocks, is_parallel, nworkers);
+
 	/* the scan remembers its entry and its position */
 	local->scan = scan;
 	local->last_report_time = pbm_now_ns();
 	local->last_pos = startblock;
 	pbm_bgit_init(&local->bg_it, &scan->rlocator, scan->fork);
 	local->bg_it.entry = first_seg;
+
+	return scan;
+}
+
+/*
+ * Register a sequential scan of the main fork of 'rel' that starts at
+ * 'startblock' and covers 'nblocks' blocks (original PBM_RegisterSeqScan,
+ * non-parallel part).
+ */
+void
+pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
+					  PbmLocalScan *local)
+{
+	(void) pbm_register_common(rel, startblock, nblocks, false, 0, local);
+}
+
+/*
+ * Register a parallel sequential scan, called by the leader after the shared
+ * scan descriptor is initialized (original PBM_RegisterSeqScan with a
+ * parallel context).  The start block is fixed now, which the first
+ * participant would do anyway.
+ */
+void
+pbm_register_parallel_seq_scan(Relation rel, struct ParallelBlockTableScanDescData *pbscan,
+							   int nworkers, PbmLocalScan *local)
+{
+	ParallelBlockTableScanWorkerData tmp;
+	PbmScan    *scan;
+
+	/* no range limits for the scans we know */
+	if (pbscan->phs_numblock != InvalidBlockNumber)
+		return;
+
+	table_block_parallelscan_startblock_init(rel, &tmp, pbscan,
+											 InvalidBlockNumber, InvalidBlockNumber);
+
+	scan = pbm_register_common(rel, pbscan->phs_startblock, pbscan->phs_nblocks,
+							   true, nworkers + 1, local);
+	if (scan == NULL)
+		return;
+
+	/* a new scan: the progress and the speed start from zero */
+	pg_atomic_write_u32(&pbscan->pbm_nscanned, 0);
+	pbscan->pbm_est_scan_speed = 0.0f;
+	pbscan->pbm_scan_id = scan->id;
+	pbscan->pbm_scan = scan;
 }
 
 /*
@@ -415,6 +466,16 @@ pbm_unregister_scan(PbmLocalScan *local)
 			pbm_remove_scan_range_circular(&local->bg_it, scan,
 										   PBM_BLOCK_GROUP(local->last_pos), end);
 	}
+	else if (upper > 0)
+	{
+		/*
+		 * Parallel scan: the participants removed the groups they passed.
+		 * Unlike the original, which starts after the last block the leader
+		 * saw allocated, sweep every group so that nothing is left if the
+		 * workers stopped early.
+		 */
+		pbm_remove_scan_range(&local->bg_it, scan, 0, upper);
+	}
 
 #ifdef USE_ASSERT_CHECKING
 	pbm_assert_scan_unregistered(scan);
@@ -432,6 +493,9 @@ pbm_unregister_scan(PbmLocalScan *local)
 							pbm_float_to_u32(old_est * alpha + stats.est_speed * (1.f - alpha)));
 	}
 	LWLockRelease(PbmScansLock);
+
+	if (pbm_debug_trace)
+		elog(LOG, "PBMTRACE UNREG id=%" PRIu64 " scanned=%u", scan->id, stats.blocks_scanned);
 
 	pbm_free_scan(scan);
 	local->scan = NULL;
@@ -473,6 +537,136 @@ pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos)
 	/* remove the scan from the block groups [prev_group, cur_group) */
 	if (cur_group != prev_group)
 		pbm_remove_scan_range_circular(&local->bg_it, scan, prev_group, cur_group);
+}
+
+/*
+ * A participant of a parallel scan consumed its first block 'pos' (original
+ * PBM_InitParallelSeqScan).
+ */
+void
+pbm_parallel_participant_init(PbmLocalScan *local,
+							  struct ParallelBlockTableScanDescData *pbscan,
+							  ParallelBlockTableScanWorkerData *pw, BlockNumber pos)
+{
+	PbmScan    *scan = pbscan->pbm_scan;
+
+	/* the registration is gone (scan finished or restarted) */
+	if (scan == NULL || scan->id != pbscan->pbm_scan_id)
+		return;
+
+	pw->pbm_last_reported_pos = pos;
+	pw->pbm_last_report_time = pbm_now_ns();
+	pw->pbm_scanned_since_last_report = 0;
+	pw->pbm_inited = true;
+
+	/* everyone needs its own block group iterator */
+	pbm_bgit_init(&local->bg_it, &scan->rlocator, scan->fork);
+
+	/* the leader remembers the chunk size */
+	if (local->scan != NULL)
+		scan->chunk_size = pw->phsw_chunk_size;
+}
+
+/*
+ * A participant moved from block 'cur_page' to 'new_page' (InvalidBlockNumber
+ * at the end of its share); the caller filtered out the uninteresting moves
+ * (original internal_PBM_ParallelWorker_ReportSeqScanPosition).
+ */
+void
+pbm_parallel_report_internal(PbmLocalScan *local,
+							 struct ParallelBlockTableScanDescData *pbscan,
+							 ParallelBlockTableScanWorkerData *pw,
+							 BlockNumber cur_page, BlockNumber new_page)
+{
+	PbmScan    *scan = pbscan->pbm_scan;
+	const bool	is_leader = (local->scan != NULL);
+	BlockNumber nblocks;
+	BlockNumber last_in_rel;
+	BlockNumber last_reported;
+	BlockNumber blocks_elapsed;
+	BlockNumber lo,
+				hi;
+	uint64		cur_time;
+	uint64		t_elapsed;
+
+	if (scan == NULL || scan->id != pbscan->pbm_scan_id)
+		return;
+
+	nblocks = scan->nblocks;
+	last_in_rel = PBM_BLOCK_GROUP(nblocks - 1) + 1;
+
+	cur_time = pbm_now_ns();
+	t_elapsed = cur_time - pw->pbm_last_report_time;
+
+	last_reported = pw->pbm_last_reported_pos;
+	blocks_elapsed = ++pw->pbm_scanned_since_last_report;
+
+	/* update the participant's data */
+	pw->pbm_last_report_time = cur_time;
+	pw->pbm_last_reported_pos = new_page;
+	pw->pbm_scanned_since_last_report = 0;
+
+	/* total number of blocks scanned so far */
+	pg_atomic_fetch_add_u32(&pbscan->pbm_nscanned, blocks_elapsed);
+
+	/* update the speed of this participant only if enough blocks have passed */
+	if (blocks_elapsed >= (1 << PBM_BLOCK_GROUP_SHIFT))
+	{
+		float		speed = (float) blocks_elapsed / (float) t_elapsed;
+		float		old_speed = pw->pbm_worker_speed;
+
+		/* only update the overall speed if it changed at least 10% */
+		float		rel_diff = (old_speed == 0.0f ? 0.f : (speed - old_speed) / old_speed);
+
+		if (old_speed == 0.0f || rel_diff > 0.1 || rel_diff < -0.1)
+		{
+			float		delta_speed = speed - old_speed;
+
+			pw->pbm_worker_speed = speed;
+
+			/* the overall speed is the sum of the participants' */
+			SpinLockAcquire(&pbscan->pbm_speed_lk);
+			pbscan->pbm_est_scan_speed += delta_speed;
+			SpinLockRelease(&pbscan->pbm_speed_lk);
+		}
+	}
+
+	/* the leader also publishes the statistics of the scan */
+	if (is_leader)
+	{
+		uint64		nalloced = pg_atomic_read_u64(&pbscan->phs_nallocated);
+		PbmScanStats stats;
+
+		stats.est_speed = pbscan->pbm_est_scan_speed;
+		stats.blocks_scanned = pg_atomic_read_u32(&pbscan->pbm_nscanned);
+		if (stats.est_speed == 0.f)
+			stats.est_speed = pbm_u32_to_float(pg_atomic_read_u32(&pbm->initial_est_speed));
+		pbm_scan_stats_write(scan, stats);
+
+		pg_atomic_write_u64(&scan->nalloced, nalloced);
+		scan->chunk_size = pw->phsw_chunk_size;
+	}
+
+	/*
+	 * Remove the scan from the block groups passed: blocks
+	 * [last_reported, cur_page].  A group can be split between two chunks:
+	 * leave it to the participant that has its first block, unless the
+	 * previous report ended in the middle of it.
+	 */
+	lo = PBM_BLOCK_GROUP(last_reported);
+	if (last_reported != PBM_GROUP_TO_FIRST_BLOCK(lo))
+	{
+		lo += 1;
+
+		/* wrap around */
+		if (lo >= last_in_rel)
+			lo = 0;
+	}
+
+	/* + 1 because the range is open at the end */
+	hi = PBM_BLOCK_GROUP(cur_page) + 1;
+
+	pbm_remove_scan_range_circular(&local->bg_it, scan, lo, hi);
 }
 
 /*-------------------------------------------------------------------------

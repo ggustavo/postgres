@@ -40,6 +40,7 @@
 #include "access/valid.h"
 #include "access/visibilitymap.h"
 #include "access/xloginsert.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_database_d.h"
 #include "commands/vacuum.h"
@@ -247,6 +248,71 @@ AssertHasSnapshotForToast(Relation rel)
  *						 heap support routines
  * ----------------------------------------------------------------
  */
+
+/*
+ * PBM: unregister the scan if it is registered.  With 'shared_valid' the
+ * leader of a parallel scan also clears the registration in the shared
+ * descriptor; at the end of the scan the shared memory may be gone already
+ * (ExecEndGather detaches it before the scan node ends).
+ */
+static void
+heap_pbm_unregister(HeapScanDesc scan, bool shared_valid)
+{
+	if (scan->rs_pbm.scan == NULL)
+		return;
+
+	if (shared_valid && scan->rs_base.rs_parallel != NULL)
+		((ParallelBlockTableScanDesc) scan->rs_base.rs_parallel)->pbm_scan = NULL;
+	pbm_unregister_scan(&scan->rs_pbm);
+}
+
+/*
+ * PBM: the leader of a parallel sequential scan registers the scan (called
+ * from the executor after the shared descriptor is set up).
+ */
+void
+heap_pbm_register_parallel(TableScanDesc sscan, int nworkers)
+{
+	HeapScanDesc scan = (HeapScanDesc) sscan;
+
+	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
+		!(sscan->rs_flags & SO_TYPE_SEQSCAN) || sscan->rs_parallel == NULL)
+		return;
+
+	Assert(scan->rs_pbm.scan == NULL);
+	pbm_register_parallel_seq_scan(sscan->rs_rd,
+								   (ParallelBlockTableScanDesc) sscan->rs_parallel,
+								   nworkers, &scan->rs_pbm);
+}
+
+/*
+ * PBM: this participant of a registered parallel scan moves from block 'prev'
+ * to block 'cur' (InvalidBlockNumber at the end).  The first block only
+ * starts the participant's progress; later moves are reported when they enter
+ * a new block group or jump to another chunk (original
+ * PBM_ParallelWorker_ReportSeqScanPosition).
+ */
+static inline void
+heap_pbm_report_parallel(HeapScanDesc scan, BlockNumber prev, BlockNumber cur)
+{
+	ParallelBlockTableScanDesc pbscan =
+		(ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
+	ParallelBlockTableScanWorker pw = scan->rs_parallelworkerdata;
+
+	if (pbscan->pbm_scan == NULL)
+		return;
+
+	if (!pw->pbm_inited)
+	{
+		if (cur != InvalidBlockNumber)
+			pbm_parallel_participant_init(&scan->rs_pbm, pbscan, pw, cur);
+		return;
+	}
+
+	if ((prev >> PBM_BLOCK_GROUP_SHIFT) != (pw->pbm_last_reported_pos >> PBM_BLOCK_GROUP_SHIFT) ||
+		cur != prev + 1 || cur == InvalidBlockNumber)
+		pbm_parallel_report_internal(&scan->rs_pbm, pbscan, pw, prev, cur);
+}
 
 /*
  * Streaming read API callback for parallel sequential scans. Returns the next
@@ -594,7 +660,7 @@ heap_setscanlimits(TableScanDesc sscan, BlockNumber startBlk, BlockNumber numBlk
 	Assert(startBlk == 0 || startBlk < scan->rs_nblocks);
 
 	/* PBM: the registration was made for the whole relation */
-	pbm_unregister_scan(&scan->rs_pbm);
+	heap_pbm_unregister(scan, true);
 
 	scan->rs_startblock = startBlk;
 	scan->rs_numblocks = numBlks;
@@ -795,6 +861,8 @@ heap_prepare_pagescan(TableScanDesc sscan)
 static inline void
 heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 {
+	BlockNumber prev_block;
+
 	Assert(scan->rs_read_stream);
 
 	/* release previous scan buffer, if any */
@@ -825,13 +893,22 @@ heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 
 	scan->rs_dir = dir;
 
+	prev_block = scan->rs_cblock;
 	scan->rs_cbuf = read_stream_next_buffer(scan->rs_read_stream, NULL);
 	if (BufferIsValid(scan->rs_cbuf))
 	{
 		scan->rs_cblock = BufferGetBlockNumber(scan->rs_cbuf);
 
 		/* PBM: the scan consumed this block (not the stream, which reads ahead) */
-		pbm_report_seq_position(&scan->rs_pbm, scan->rs_cblock);
+		if (scan->rs_base.rs_parallel != NULL)
+			heap_pbm_report_parallel(scan, prev_block, scan->rs_cblock);
+		else
+			pbm_report_seq_position(&scan->rs_pbm, scan->rs_cblock);
+	}
+	else if (scan->rs_base.rs_parallel != NULL && prev_block != InvalidBlockNumber)
+	{
+		/* PBM: the share of this participant ended; reported even then */
+		heap_pbm_report_parallel(scan, prev_block, InvalidBlockNumber);
 	}
 }
 
@@ -1413,7 +1490,7 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	}
 
 	/* PBM: unregister the scan, initscan() registers it again */
-	pbm_unregister_scan(&scan->rs_pbm);
+	heap_pbm_unregister(scan, true);
 
 	/*
 	 * SO_TYPE_BITMAPSCAN would be cleaned up here, but it does not hold any
@@ -1443,7 +1520,7 @@ heap_endscan(TableScanDesc sscan)
 		ReleaseBuffer(scan->rs_vmbuffer);
 
 	/* PBM: unregister the scan */
-	pbm_unregister_scan(&scan->rs_pbm);
+	heap_pbm_unregister(scan, false);
 
 	/*
 	 * Must free the read stream before freeing the BufferAccessStrategy.

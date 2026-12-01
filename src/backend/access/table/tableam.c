@@ -425,6 +425,11 @@ table_block_parallelscan_initialize(Relation rel, ParallelTableScanDesc pscan)
 	bpscan->phs_startblock = InvalidBlockNumber;
 	bpscan->phs_numblock = InvalidBlockNumber;
 	pg_atomic_init_u64(&bpscan->phs_nallocated, 0);
+	bpscan->pbm_scan = NULL;
+	bpscan->pbm_scan_id = 0;
+	pg_atomic_init_u32(&bpscan->pbm_nscanned, 0);
+	SpinLockInit(&bpscan->pbm_speed_lk);
+	bpscan->pbm_est_scan_speed = 0.0f;
 
 	return sizeof(ParallelBlockTableScanDescData);
 }
