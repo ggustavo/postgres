@@ -22,6 +22,8 @@
 
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "nodes/tidbitmap.h"
+#include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
 #include "utils/rel.h"
 
@@ -290,6 +292,28 @@ pbm_assert_scan_unregistered(PbmScan *scan)
  *-------------------------------------------------------------------------
  */
 
+/*
+ * Remove the bitmap scan from the groups of its vector from the current one
+ * up to (excluding) group 'bg_hi'; returns the new current index (original
+ * remove_bitmap_scan_from_block_range).
+ */
+static int
+pbm_remove_bitmap_groups(PbmLocalScan *local, uint32 bg_hi)
+{
+	int			i;
+
+	for (i = local->bm_idx; i < local->bm_len && bg_hi > local->bm_groups[i].group; ++i)
+	{
+		PbmBlockGroup *bg = pbm_bgit_advance_to(&local->bg_it, local->bm_groups[i].group);
+
+		if (bg != NULL && pbm_bg_delete_scan(local->scan, bg))
+			pg_atomic_write_u64(&bg->est_invalid_at, 0);
+	}
+
+	local->bm_idx = i;
+	return i;
+}
+
 /* Distance of block group 'bgnum' from the start of the scan, in blocks (original InitSeqScanStatsEntry) */
 static BlockNumber
 pbm_blocks_behind(BlockNumber startblock, BlockNumber nblocks, BlockNumber bgnum)
@@ -459,7 +483,16 @@ pbm_unregister_scan(PbmLocalScan *local)
 	upper = (scan->nblocks > 0 ? PBM_BLOCK_GROUP(scan->nblocks - 1) + 1 : 0);
 	end = (scan->start_block == 0 ? upper : PBM_BLOCK_GROUP(scan->start_block));
 
-	if (!scan->is_parallel)
+	if (local->bm_groups != NULL)
+	{
+		/* bitmap scan: the groups of the bitmap that were not passed yet */
+		pbm_remove_bitmap_groups(local, PG_UINT32_MAX);
+		pfree(local->bm_groups);
+		local->bm_groups = NULL;
+		local->bm_len = 0;
+		local->bm_idx = 0;
+	}
+	else if (!scan->is_parallel)
 	{
 		/* everything before last_pos was removed when the scan passed it */
 		if (scan->nblocks > 0)
@@ -667,6 +700,191 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 	hi = PBM_BLOCK_GROUP(cur_page) + 1;
 
 	pbm_remove_scan_range_circular(&local->bg_it, scan, lo, hi);
+}
+
+/*-------------------------------------------------------------------------
+ * Bitmap scans
+ *-------------------------------------------------------------------------
+ */
+
+/*
+ * Register a bitmap scan of 'rel' (original PBM_RegisterBitmapScan).  The
+ * block groups that the scan will visit, and the number of blocks in each,
+ * are counted with an iterator of our own (for a parallel scan a second
+ * shared iterator state, with its own position).  An empty bitmap is not
+ * registered.
+ */
+void
+pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool parallel,
+						 PbmLocalScan *local)
+{
+	const BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
+	TBMIterator it;
+	TBMIterateResult res;
+	PbmBmGroup *vec;
+	int			len = 0;
+	int			cap = 4;
+	BlockNumber prev_bg = InvalidBlockNumber;
+	PbmScan    *scan;
+	PbmBgSegment *seg;
+	PbmScanStats stats;
+	uint32		cnt;
+
+	Assert(pbm_enabled);
+	Assert(local->scan == NULL);
+
+	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP || nblocks == 0)
+		return;
+
+	if (parallel)
+		it = tbm_begin_iterate(tbm, dsa, tbm_prepare_shared_iterate(tbm));
+	else
+		it = tbm_begin_iterate(tbm, NULL, InvalidDsaPointer);
+
+	vec = palloc(sizeof(PbmBmGroup) * cap);
+	while (tbm_iterate(&it, &res))
+	{
+		BlockNumber bg = PBM_BLOCK_GROUP(res.blockno);
+
+		if (bg != prev_bg)
+		{
+			if (len >= cap)
+			{
+				cap *= 2;
+				vec = repalloc(vec, sizeof(PbmBmGroup) * cap);
+			}
+			vec[len].group = bg;
+			vec[len].nblocks = 1;
+			len++;
+			prev_bg = bg;
+		}
+		else
+			vec[len - 1].nblocks++;
+	}
+	tbm_end_iterate(&it);
+
+	/* nothing will be scanned, or a block beyond the relation (it grew): do not register */
+	if (len == 0 || vec[len - 1].group >= pbm_num_block_groups(nblocks))
+	{
+		pfree(vec);
+		return;
+	}
+
+	if (!pbm_reserve_scan_elems(len))
+	{
+		pfree(vec);
+		return;
+	}
+
+	scan = pbm_alloc_scan();
+	if (scan == NULL)
+	{
+		pbm_unreserve_scan_elems(len);
+		pfree(vec);
+		return;
+	}
+
+	scan->rlocator = rel->rd_locator;
+	scan->fork = MAIN_FORKNUM;
+	scan->start_block = 0;
+	scan->nblocks = nblocks;
+	scan->is_parallel = false;
+	scan->nworkers = 0;
+	scan->chunk_size = 0;
+	pg_atomic_write_u64(&scan->nalloced, 0);
+	stats.blocks_scanned = 0;
+	stats.est_speed = pbm_u32_to_float(pg_atomic_read_u32(&pbm->initial_est_speed));
+	pbm_scan_stats_write(scan, stats);
+
+	seg = pbm_init_bg_segments(&scan->rlocator, scan->fork, nblocks);
+	if (seg == NULL)
+	{
+		pbm_free_scan(scan);
+		pbm_unreserve_scan_elems(len);
+		pfree(vec);
+		return;
+	}
+
+	pbm_bgit_init(&local->bg_it, &scan->rlocator, scan->fork);
+	local->bg_it.entry = seg;
+
+	/* add the scan to each block group of the bitmap; "blocks behind" is the running total */
+	cnt = 0;
+	for (int i = 0; i < len; ++i)
+	{
+		const BlockNumber group_seg = PBM_BG_SEGMENT(vec[i].group);
+		PbmBlockGroup *bg;
+		PbmScanListElem *elem;
+
+		while (seg->key.seg < group_seg)
+			seg = seg->seg_next;
+
+		bg = &seg->groups[vec[i].group % PBM_BG_SEG_SIZE];
+		elem = pbm_alloc_scan_elem();
+		elem->scan = scan;
+		elem->blocks_behind = cnt;
+
+		SpinLockAcquire(&bg->scan_lock);
+		slist_push_head(&bg->scans_list, &elem->snode);
+		SpinLockRelease(&bg->scan_lock);
+		pg_atomic_write_u64(&bg->est_invalid_at, 0);
+
+		cnt += vec[i].nblocks;
+	}
+
+	if (pbm_debug_trace)
+		elog(LOG, "PBMTRACE REG id=%" PRIu64 " rel=%u start=0 nblocks=%u bitmap_groups=%d",
+			 scan->id, scan->rlocator.relNumber, nblocks, len);
+
+	local->scan = scan;
+	local->last_pos = 0;
+	local->last_report_time = pbm_now_ns();
+	local->bm_groups = vec;
+	local->bm_len = len;
+	local->bm_idx = 0;
+}
+
+/*
+ * The bitmap scan consumed block 'pos', in a new block group (original
+ * internal_PBM_ReportBitmapScanPosition).
+ */
+void
+pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
+{
+	PbmScan    *scan = local->scan;
+	const BlockNumber bg = PBM_BLOCK_GROUP(pos);
+	int			i = local->bm_idx;
+	uint32		cnt = 0;
+	uint64		cur_time;
+	uint64		elapsed;
+	PbmScanStats stats;
+
+	Assert(scan != NULL);
+
+	/* still in the first group of the bitmap: nothing has been passed yet */
+	if (local->bm_len == 0 || bg == local->bm_groups[0].group)
+		return;
+
+	cur_time = pbm_now_ns();
+	elapsed = cur_time - local->last_report_time;
+
+	/* number of blocks that have been passed */
+	while (i < local->bm_len && bg > local->bm_groups[i].group)
+	{
+		cnt += local->bm_groups[i].nblocks;
+		i += 1;
+	}
+
+	stats = pbm_scan_stats_read(scan);
+	stats.blocks_scanned += cnt;
+	stats.est_speed = (float) cnt / (float) elapsed;
+	pbm_scan_stats_write(scan, stats);
+
+	local->last_report_time = cur_time;
+	local->last_pos = pos;
+
+	/* remove the scan from the groups passed */
+	pbm_remove_bitmap_groups(local, bg);
 }
 
 /*-------------------------------------------------------------------------

@@ -89,12 +89,24 @@ typedef struct PbmBgIterator
 	struct PbmBgSegment *entry;
 } PbmBgIterator;
 
+/* Bitmap scans: block groups the bitmap will visit, with the number of blocks in each */
+typedef struct PbmBmGroup
+{
+	uint32		group;
+	uint32		nblocks;
+} PbmBmGroup;
+
 typedef struct PbmLocalScan
 {
 	struct PbmScan *scan;		/* NULL = not registered */
 	uint64		last_report_time;
 	BlockNumber last_pos;
 	PbmBgIterator bg_it;
+
+	/* bitmap scans only: the groups of the bitmap and the current one */
+	PbmBmGroup *bm_groups;
+	int			bm_len;
+	int			bm_idx;
 } PbmLocalScan;
 
 /* Sequential scans of heap tables (pbm_scan.c) */
@@ -113,6 +125,12 @@ extern void pbm_parallel_report_internal(PbmLocalScan *local,
 										 struct ParallelBlockTableScanDescData *pbscan,
 										 struct ParallelBlockTableScanWorkerData *pw,
 										 BlockNumber cur_page, BlockNumber new_page);
+struct TIDBitmap;
+struct dsa_area;
+extern void pbm_register_bitmap_scan(Relation rel, struct TIDBitmap *tbm,
+									 struct dsa_area *dsa, bool parallel,
+									 PbmLocalScan *local);
+extern void pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos);
 extern void pbm_unregister_scan(PbmLocalScan *local);
 extern void pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos);
 
@@ -128,6 +146,20 @@ pbm_report_seq_position(PbmLocalScan *local, BlockNumber pos)
 	if ((pos >> PBM_BLOCK_GROUP_SHIFT) == (local->last_pos >> PBM_BLOCK_GROUP_SHIFT))
 		return;
 	pbm_report_seq_position_internal(local, pos);
+}
+
+/*
+ * The bitmap scan consumed block 'pos': report only when it entered a new
+ * block group (original PBM_ReportBitmapScanPosition).
+ */
+static inline void
+pbm_report_bitmap_position(PbmLocalScan *local, BlockNumber pos)
+{
+	if (local->scan == NULL)
+		return;
+	if ((pos >> PBM_BLOCK_GROUP_SHIFT) == (local->last_pos >> PBM_BLOCK_GROUP_SHIFT))
+		return;
+	pbm_report_bitmap_position_internal(local, pos);
 }
 
 #endif							/* PBM_H */

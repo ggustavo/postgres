@@ -286,6 +286,25 @@ heap_pbm_register_parallel(TableScanDesc sscan, int nworkers)
 }
 
 /*
+ * PBM: register a bitmap scan once the bitmap is known (called from the
+ * executor; 'dsa' and 'parallel' tell how to iterate the bitmap).
+ */
+void
+heap_pbm_register_bitmap(TableScanDesc sscan, struct TIDBitmap *tbm,
+						 struct dsa_area *dsa, bool parallel)
+{
+	HeapScanDesc scan = (HeapScanDesc) sscan;
+
+	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
+		!(sscan->rs_flags & SO_TYPE_BITMAPSCAN))
+		return;
+
+	/* the previous registration ended at the rescan */
+	Assert(scan->rs_pbm.scan == NULL);
+	pbm_register_bitmap_scan(sscan->rs_rd, tbm, dsa, parallel, &scan->rs_pbm);
+}
+
+/*
  * PBM: this participant of a registered parallel scan moves from block 'prev'
  * to block 'cur' (InvalidBlockNumber at the end).  The first block only
  * starts the participant's progress; later moves are reported when they enter
@@ -1366,7 +1385,7 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	else
 		scan = (HeapScanDesc) palloc_object(HeapScanDescData);
 
-	scan->rs_pbm.scan = NULL;
+	memset(&scan->rs_pbm, 0, sizeof(scan->rs_pbm));
 	scan->rs_base.rs_rd = relation;
 	scan->rs_base.rs_snapshot = snapshot;
 	scan->rs_base.rs_nkeys = nkeys;
