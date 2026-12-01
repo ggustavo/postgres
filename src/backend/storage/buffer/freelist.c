@@ -19,6 +19,7 @@
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
+#include "storage/pbm.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
@@ -235,6 +236,21 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	 * strategy object are intentionally not counted here.
 	 */
 	pg_atomic_fetch_add_u32(&StrategyControl->numBufferAllocs, 1);
+
+	/*
+	 * PBM: choose the victim by sampling instead of the clock sweep.  The
+	 * buffer comes back pinned; track the pin and add it to the ring like the
+	 * clock sweep does.
+	 */
+	if (pbm_enabled)
+	{
+		buf = pbm_get_victim(buf_state);
+		if (strategy != NULL)
+			AddBufferToRing(strategy, buf);
+		TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+
+		return buf;
+	}
 
 	/* Use the "clock sweep" algorithm to find a free buffer */
 	trycounter = NBuffers;
@@ -514,6 +530,10 @@ GetAccessStrategyWithSize(BufferAccessStrategyType btype, int ring_size_kb)
 	BufferAccessStrategy strategy;
 
 	Assert(ring_size_kb >= 0);
+
+	/* PBM without access strategies reproduces the original: no rings */
+	if (pbm_enabled && !pbm_use_access_strategies)
+		return NULL;
 
 	/* Figure out how many buffers ring_size_kb is */
 	ring_buffers = ring_size_kb / (BLCKSZ / 1024);

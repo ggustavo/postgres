@@ -64,4 +64,7 @@ extern void pbm_on_new_buffer(struct BufferDesc *buf);
 extern void pbm_on_evict(struct BufferDesc *buf);
 extern void pbm_on_access(struct BufferDesc *buf);
 
+/* Victim choice for StrategyGetBuffer() when pbm_enabled (pbm_evict.c) */
+extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
+
 #endif							/* PBM_H */

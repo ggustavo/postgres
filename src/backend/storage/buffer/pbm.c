@@ -244,6 +244,20 @@ pbm_on_evict(BufferDesc *buf)
 }
 
 /*
+ * Estimated time between accesses of a buffer from its frequency statistics
+ * (original est_inter_access_time).  The statistics arrive in P4: no buffer
+ * has recorded accesses yet.
+ */
+uint64
+pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
+							uint64 *last_access)
+{
+	*n_accesses = 0;
+	*last_access = PBM_NOT_REQUESTED;
+	return PBM_NOT_REQUESTED;
+}
+
+/*
  * A backend pinned the buffer for a block (hit or miss).  The access
  * frequency statistics (5.4 of the plan) are added in step P4.
  */

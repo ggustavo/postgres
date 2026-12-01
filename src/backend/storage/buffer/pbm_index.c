@@ -50,3 +50,15 @@ pbm_idxrel_get_or_create(const RelFileLocator *rlocator)
 
 	return entry;
 }
+
+/*
+ * Time to the next access of a block by the registered index scans of the
+ * relation (original BlockTimeToNextIndexAccess).  No index scan is registered
+ * yet (P3): nothing is requested.
+ */
+uint64
+pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested)
+{
+	*requested = false;
+	return PBM_NOT_REQUESTED;
+}

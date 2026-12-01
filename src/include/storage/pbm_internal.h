@@ -393,8 +393,15 @@ extern uint64 pbm_now_ns(void);
 extern void pbm_init_block_group(PbmBlockGroup *bg);
 extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
 
+extern uint64 pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now,
+										  int *n_accesses, uint64 *last_access);
+
+/* pbm_scan.c */
+extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now);
+
 /* pbm_index.c */
 extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);
+extern uint64 pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested);
 
 /* pbm_shmem.c */
 extern PbmScanListElem *pbm_alloc_scan_elem(void);
