@@ -47,4 +47,21 @@ extern PGDLLIMPORT uint64 pbm_bg_naest_max_age_ns;
 
 extern void assign_pbm_bg_naest_max_age(double newval, void *extra);
 
+struct BufferDesc;
+
+/*
+ * Hooks of the buffer manager.  They must only be called for shared buffers
+ * (never RELPERSISTENCE_TEMP) and only when pbm_enabled is on.
+ *
+ * pbm_on_new_buffer: a shared buffer got a new tag (BufferAlloc,
+ *		ExtendBufferedRelShared); the caller holds a pin and the buffer
+ *		mapping partition lock, and the buffer header lock is NOT held.
+ * pbm_on_evict: the tag of a buffer is about to be cleared; the caller holds
+ *		the buffer header lock.
+ * pbm_on_access: a backend pinned the buffer for a block (hit or miss).
+ */
+extern void pbm_on_new_buffer(struct BufferDesc *buf);
+extern void pbm_on_evict(struct BufferDesc *buf);
+extern void pbm_on_access(struct BufferDesc *buf);
+
 #endif							/* PBM_H */

@@ -12658,4 +12658,8 @@
   proname => 'hashoid8extended', prorettype => 'int8',
   proargtypes => 'oid8 int8', prosrc => 'hashoid8extended' },
 
+{ oid => '8230', descr => 'PBM: number of buffers violating the block group invariant',
+  proname => 'pbm_check_invariants', provolatile => 'v', prorettype => 'int8',
+  proargtypes => '', prosrc => 'pbm_check_invariants' },
+
 ]

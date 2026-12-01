@@ -15,7 +15,9 @@
 
 #include <time.h>
 
+#include "fmgr.h"
 #include "storage/pbm_internal.h"
+#include "utils/fmgrprotos.h"
 
 /* GUC variables (defaults equal to the original implementation) */
 bool		pbm_enabled = false;
@@ -126,4 +128,163 @@ pbm_bg_get_or_create(const BufferTag *tag)
 	}
 
 	return &seg->groups[bgroup % PBM_BG_SEG_SIZE];
+}
+
+/*-------------------------------------------------------------------------
+ * Buffer hooks
+ *-------------------------------------------------------------------------
+ */
+
+/* Reset the per-buffer statistics (original clear_buffer_stats) */
+static void
+pbm_clear_buffer_stats(PbmBufferMeta *meta)
+{
+	SpinLockAcquire(&meta->slock);
+	meta->nrecent_accesses = 0;
+	meta->avg_recent_inter_access = 0.0;
+	meta->last_access = PBM_NOT_REQUESTED;
+	SpinLockRelease(&meta->slock);
+
+	SpinLockAcquire(&meta->idx_slock);
+	for (int i = 0; i < PBM_IDX_NUM_MARKERS; i++)
+	{
+		meta->idx_markers[i].entry = NULL;
+		meta->idx_markers[i].scan_id = 0;
+	}
+	SpinLockRelease(&meta->idx_slock);
+	pg_atomic_write_u64(&meta->trailing_idx_next_access, PBM_NOT_REQUESTED);
+}
+
+/*
+ * A shared buffer got a new tag: link it to its block group and the index scan
+ * entry of its relation, and reset its statistics.  The buffer is pinned by
+ * the caller, so no sampler can be looking at it.
+ */
+void
+pbm_on_new_buffer(BufferDesc *buf)
+{
+	PbmBufferMeta *meta = pbm_buffer_meta(buf);
+	PbmBlockGroup *group;
+	RelFileLocator rlocator;
+
+	Assert(pbm_enabled);
+	Assert(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) >= 1);
+	Assert(buf->tag.blockNum != InvalidBlockNumber);
+
+	/* invariant: a buffer without a valid page has no block group */
+	Assert(meta->bg == NULL);
+	Assert(meta->bg_next == PBM_BG_NOT_IN_LIST && meta->bg_prev == PBM_BG_NOT_IN_LIST);
+
+	group = pbm_bg_get_or_create(&buf->tag);
+	if (group == NULL)
+	{
+		/* block group map full: use the group without scans, do not chain */
+		pg_atomic_fetch_add_u64(&pbm->n_bg_overflow, 1);
+		group = &pbm->overflow_group;
+	}
+	else
+	{
+		int32		head;
+
+		SpinLockAcquire(&group->buf_lock);
+		head = group->buffers_head;
+		group->buffers_head = buf->buf_id;
+		meta->bg_next = head;
+		meta->bg_prev = PBM_BG_END_OF_LIST;
+		if (head != PBM_BG_END_OF_LIST)
+			pbm_meta[head].bg_prev = buf->buf_id;
+		SpinLockRelease(&group->buf_lock);
+	}
+
+	pbm_clear_buffer_stats(meta);
+	rlocator = BufTagGetRelFileLocator(&buf->tag);
+	meta->iscan = pbm_evict_use_idx_scan ? pbm_idxrel_get_or_create(&rlocator) : NULL;
+
+	/* published last: samplers read it under the buffer header lock */
+	meta->bg = group;
+}
+
+/*
+ * The tag of a shared buffer is about to be cleared (the buffer header lock is
+ * held): unlink it from its block group and forget everything about it.
+ */
+void
+pbm_on_evict(BufferDesc *buf)
+{
+	PbmBufferMeta *meta = pbm_buffer_meta(buf);
+	PbmBlockGroup *group = meta->bg;
+
+	Assert(pbm_enabled);
+	/* invariant: a buffer with a valid tag has a block group */
+	Assert(group != NULL);
+
+	if (group != NULL && group != &pbm->overflow_group)
+	{
+		int32		next,
+					prev;
+
+		SpinLockAcquire(&group->buf_lock);
+		next = meta->bg_next;
+		prev = meta->bg_prev;
+		Assert(next != PBM_BG_NOT_IN_LIST && prev != PBM_BG_NOT_IN_LIST);
+		meta->bg_next = PBM_BG_NOT_IN_LIST;
+		meta->bg_prev = PBM_BG_NOT_IN_LIST;
+		if (next != PBM_BG_END_OF_LIST)
+			pbm_meta[next].bg_prev = prev;
+		if (prev != PBM_BG_END_OF_LIST)
+			pbm_meta[prev].bg_next = next;
+		else
+			group->buffers_head = next;
+		SpinLockRelease(&group->buf_lock);
+	}
+
+	meta->bg = NULL;
+	meta->iscan = NULL;
+	pbm_clear_buffer_stats(meta);
+}
+
+/*
+ * A backend pinned the buffer for a block (hit or miss).  The access
+ * frequency statistics (5.4 of the plan) are added in step P4.
+ */
+void
+pbm_on_access(BufferDesc *buf)
+{
+	Assert(pbm_enabled);
+}
+
+/*
+ * SQL function pbm_check_invariants(): number of unpinned buffers that violate
+ * "a buffer has a block group iff it has a valid tag".  Pinned buffers are
+ * skipped: they may be between the tag change and the PBM hook.
+ */
+Datum
+pbm_check_invariants(PG_FUNCTION_ARGS)
+{
+	int64		nbad = 0;
+
+	if (!pbm_enabled)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pbm_enabled is off")));
+
+	for (int i = 0; i < NBuffers; i++)
+	{
+		BufferDesc *buf = GetBufferDescriptor(i);
+		uint64		state;
+		bool		tag_valid;
+		bool		has_group;
+
+		state = LockBufHdr(buf);
+		if (BUF_STATE_GET_REFCOUNT(state) == 0)
+		{
+			tag_valid = (state & BM_TAG_VALID) != 0;
+			has_group = (pbm_meta[i].bg != NULL);
+			if (tag_valid != has_group)
+				nbad++;
+		}
+		UnlockBufHdr(buf);
+	}
+
+	PG_RETURN_INT64(nbad);
 }

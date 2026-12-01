@@ -58,6 +58,7 @@
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
+#include "storage/pbm.h"
 #include "storage/proc.h"
 #include "storage/proclist.h"
 #include "storage/procsignal.h"
@@ -1255,6 +1256,10 @@ PinBufferForBlock(Relation rel,
 		bufHdr = BufferAlloc(smgr, persistence, forkNum, blockNum,
 							 strategy, foundPtr, io_context);
 
+	/* PBM: an access to a shared buffer, hit or miss */
+	if (pbm_enabled && persistence != RELPERSISTENCE_TEMP)
+		pbm_on_access(bufHdr);
+
 	if (*foundPtr)
 		TrackBufferHit(io_object, io_context, rel, persistence, smgr, forkNum, blockNum);
 
@@ -2344,6 +2349,10 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	UnlockBufHdrExt(victim_buf_hdr, victim_buf_state,
 					set_bits, 0, 0);
 
+	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
+	if (pbm_enabled)
+		pbm_on_new_buffer(victim_buf_hdr);
+
 	LWLockRelease(newPartitionLock);
 
 	/*
@@ -2443,6 +2452,11 @@ retry:
 	 * linear scans of the buffer array don't think the buffer is valid.
 	 */
 	oldFlags = buf_state & BUF_FLAG_MASK;
+
+	/* PBM: forget the page (buffer header lock held) */
+	if (pbm_enabled && (oldFlags & BM_TAG_VALID))
+		pbm_on_evict(buf);
+
 	ClearBufferTag(&buf->tag);
 
 	UnlockBufHdrExt(buf, buf_state,
@@ -2527,6 +2541,11 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	 * cheaper pre-check for several linear scans of shared buffers use the
 	 * tag (see e.g. FlushDatabaseBuffers()).
 	 */
+
+	/* PBM: forget the page (buffer header lock held) */
+	if (pbm_enabled)
+		pbm_on_evict(buf_hdr);
+
 	ClearBufferTag(&buf_hdr->tag);
 	UnlockBufHdrExt(buf_hdr, buf_state,
 					0,
@@ -3013,6 +3032,13 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			UnlockBufHdrExt(victim_buf_hdr, buf_state,
 							set_bits, 0,
 							0);
+
+			/* PBM: new buffer, accessed once */
+			if (pbm_enabled)
+			{
+				pbm_on_new_buffer(victim_buf_hdr);
+				pbm_on_access(victim_buf_hdr);
+			}
 
 			LWLockRelease(partition_lock);
 
