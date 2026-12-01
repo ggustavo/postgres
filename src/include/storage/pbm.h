@@ -18,6 +18,11 @@
 
 #include "c.h"
 
+#include "common/relpath.h"
+#include "storage/block.h"
+#include "storage/relfilelocator.h"
+#include "utils/relcache.h"
+
 /* Maximum number of samples (and of victims) of one eviction round */
 #define PBM_EVICT_MAX_SAMPLES 256
 
@@ -66,5 +71,50 @@ extern void pbm_on_access(struct BufferDesc *buf);
 
 /* Victim choice for StrategyGetBuffer() when pbm_enabled (pbm_evict.c) */
 extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
+
+/*
+ * Scans.  The shared state lives in the PBM scan map; the scan descriptor of
+ * the access method only keeps a PbmLocalScan (all NULL/zero when the scan is
+ * not registered, which is always the case when pbm_enabled is off).
+ */
+struct PbmScan;
+struct PbmBgSegment;
+
+/* Cursor over the block group segments of one relation fork */
+typedef struct PbmBgIterator
+{
+	RelFileLocator rlocator;
+	ForkNumber	fork;
+	uint32		seg;
+	struct PbmBgSegment *entry;
+} PbmBgIterator;
+
+typedef struct PbmLocalScan
+{
+	struct PbmScan *scan;		/* NULL = not registered */
+	uint64		last_report_time;
+	BlockNumber last_pos;
+	PbmBgIterator bg_it;
+} PbmLocalScan;
+
+/* Sequential scans of heap tables (pbm_scan.c) */
+extern void pbm_register_seq_scan(Relation rel, BlockNumber startblock,
+								  BlockNumber nblocks, PbmLocalScan *local);
+extern void pbm_unregister_scan(PbmLocalScan *local);
+extern void pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos);
+
+/*
+ * The scan consumed block 'pos': report only when it entered a new block
+ * group (original PBM_ReportSeqScanPosition).
+ */
+static inline void
+pbm_report_seq_position(PbmLocalScan *local, BlockNumber pos)
+{
+	if (local->scan == NULL)
+		return;
+	if ((pos >> PBM_BLOCK_GROUP_SHIFT) == (local->last_pos >> PBM_BLOCK_GROUP_SHIFT))
+		return;
+	pbm_report_seq_position_internal(local, pos);
+}
 
 #endif							/* PBM_H */

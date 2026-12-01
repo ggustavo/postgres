@@ -47,6 +47,7 @@
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "storage/lmgr.h"
+#include "storage/pbm.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
@@ -515,6 +516,17 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 	if (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN)
 		pgstat_count_heap_scan(scan->rs_base.rs_rd);
 
+	/*
+	 * PBM: register the sequential scan; the start block is known now.  The
+	 * parallel scans are registered by the leader (see
+	 * heap_scan_stream_read_next_parallel).
+	 */
+	Assert(scan->rs_pbm.scan == NULL);
+	if (pbm_enabled && (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN) &&
+		scan->rs_base.rs_parallel == NULL)
+		pbm_register_seq_scan(scan->rs_base.rs_rd, scan->rs_startblock,
+							  scan->rs_nblocks, &scan->rs_pbm);
+
 	if (scan->rs_read_stream == NULL)
 	{
 		if (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN ||
@@ -580,6 +592,9 @@ heap_setscanlimits(TableScanDesc sscan, BlockNumber startBlk, BlockNumber numBlk
 
 	/* Check startBlk is valid (but allow case of zero blocks...) */
 	Assert(startBlk == 0 || startBlk < scan->rs_nblocks);
+
+	/* PBM: the registration was made for the whole relation */
+	pbm_unregister_scan(&scan->rs_pbm);
 
 	scan->rs_startblock = startBlk;
 	scan->rs_numblocks = numBlks;
@@ -812,7 +827,12 @@ heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 
 	scan->rs_cbuf = read_stream_next_buffer(scan->rs_read_stream, NULL);
 	if (BufferIsValid(scan->rs_cbuf))
+	{
 		scan->rs_cblock = BufferGetBlockNumber(scan->rs_cbuf);
+
+		/* PBM: the scan consumed this block (not the stream, which reads ahead) */
+		pbm_report_seq_position(&scan->rs_pbm, scan->rs_cblock);
+	}
 }
 
 /*
@@ -1269,6 +1289,7 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	else
 		scan = (HeapScanDesc) palloc_object(HeapScanDescData);
 
+	scan->rs_pbm.scan = NULL;
 	scan->rs_base.rs_rd = relation;
 	scan->rs_base.rs_snapshot = snapshot;
 	scan->rs_base.rs_nkeys = nkeys;
@@ -1391,6 +1412,9 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 		scan->rs_vmbuffer = InvalidBuffer;
 	}
 
+	/* PBM: unregister the scan, initscan() registers it again */
+	pbm_unregister_scan(&scan->rs_pbm);
+
 	/*
 	 * SO_TYPE_BITMAPSCAN would be cleaned up here, but it does not hold any
 	 * additional data vs a normal HeapScan
@@ -1417,6 +1441,9 @@ heap_endscan(TableScanDesc sscan)
 
 	if (BufferIsValid(scan->rs_vmbuffer))
 		ReleaseBuffer(scan->rs_vmbuffer);
+
+	/* PBM: unregister the scan */
+	pbm_unregister_scan(&scan->rs_pbm);
 
 	/*
 	 * Must free the read stream before freeing the BufferAccessStrategy.

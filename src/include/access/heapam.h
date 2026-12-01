@@ -26,6 +26,7 @@
 #include "storage/bufpage.h"
 #include "storage/dsm.h"
 #include "storage/lockdefs.h"
+#include "storage/pbm.h"
 #include "storage/read_stream.h"
 #include "storage/shm_toc.h"
 #include "utils/relcache.h"
@@ -96,6 +97,12 @@ typedef struct HeapScanDescData
 	 * performing a parallel scan.
 	 */
 	ParallelBlockTableScanWorkerData *rs_parallelworkerdata;
+
+	/*
+	 * PBM: registration of this scan (rs_pbm.scan == NULL when not
+	 * registered, always the case if pbm_enabled is off).
+	 */
+	PbmLocalScan rs_pbm;
 
 	/* Current heap block's corresponding page in the visibility map */
 	Buffer		rs_vmbuffer;
