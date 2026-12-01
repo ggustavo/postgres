@@ -245,26 +245,103 @@ pbm_on_evict(BufferDesc *buf)
 
 /*
  * Estimated time between accesses of a buffer from its frequency statistics
- * (original est_inter_access_time).  The statistics arrive in P4: no buffer
- * has recorded accesses yet.
+ * (original est_inter_access_time, geometric mode).  Returns
+ * PBM_NOT_REQUESTED when there are not enough accesses (or the statistic is
+ * disabled).  *last_access is always set; if 'snap' is not NULL it gets the
+ * statistics as they were read (for the trace).
  */
 uint64
 pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
-							uint64 *last_access)
+							uint64 *last_access, PbmFreqSnap *snap)
 {
-	*n_accesses = 0;
-	*last_access = PBM_NOT_REQUESTED;
-	return PBM_NOT_REQUESTED;
+	uint64		est_inter_access,
+				t_since_last;
+	int			num_accesses;
+
+	SpinLockAcquire(&meta->slock);
+	num_accesses = meta->nrecent_accesses;
+	*last_access = meta->last_access;
+	est_inter_access = (uint64) meta->avg_recent_inter_access;
+	if (snap != NULL)
+	{
+		snap->n = meta->nrecent_accesses;
+		snap->avg = meta->avg_recent_inter_access;
+		snap->last = meta->last_access;
+	}
+	SpinLockRelease(&meta->slock);
+
+	/* ignore the statistics if they are disabled */
+	if (!pbm_evict_use_freq)
+		num_accesses = 0;
+
+	*n_accesses = num_accesses;
+
+	/* not enough accesses for an average (and no division by zero) */
+	if (num_accesses <= 1)
+		return PBM_NOT_REQUESTED;
+
+	t_since_last = (now - *last_access);
+
+	/* not accessed for a while: our estimate may be out of date, penalize it */
+	if (t_since_last > est_inter_access)
+		return (est_inter_access + t_since_last) / 2;
+	else
+		return est_inter_access;
 }
 
 /*
- * A backend pinned the buffer for a block (hit or miss).  The access
- * frequency statistics (5.4 of the plan) are added in step P4.
+ * A backend pinned the buffer for a block (hit or miss): update its access
+ * frequency statistics (original update_buffer_recent_access, geometric mode:
+ * exact average of the first PBM_BUFFER_NUM_EXACT inter-access times, then an
+ * exponentially weighted one).
  */
 void
 pbm_on_access(BufferDesc *buf)
 {
+	PbmBufferMeta *meta = pbm_buffer_meta(buf);
+	uint64		now;
+	double		since_last;
+	double		new_avg;
+
 	Assert(pbm_enabled);
+
+	now = pbm_now_ns();
+
+	SpinLockAcquire(&meta->slock);
+
+	/* no inter-access time without a previous access */
+	if (meta->nrecent_accesses == 0)
+	{
+		meta->last_access = now;
+		meta->nrecent_accesses = 1;
+		SpinLockRelease(&meta->slock);
+		return;
+	}
+
+	/* time since the previous access */
+	if (now >= meta->last_access)
+	{
+		since_last = (double) (now - meta->last_access);
+		meta->last_access = now;
+	}
+	else
+		since_last = (double) (meta->last_access - now);
+
+	if (meta->nrecent_accesses <= PBM_BUFFER_NUM_EXACT)
+	{
+		new_avg = (meta->avg_recent_inter_access * (meta->nrecent_accesses - 1) + since_last) /
+			meta->nrecent_accesses;
+		meta->nrecent_accesses += 1;
+	}
+	else
+	{
+		const double alpha = 1. / (PBM_BUFFER_NUM_EXACT + 1);
+
+		new_avg = meta->avg_recent_inter_access * (1 - alpha) + since_last * alpha;
+	}
+	meta->avg_recent_inter_access = new_avg;
+
+	SpinLockRelease(&meta->slock);
 }
 
 /*

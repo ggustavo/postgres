@@ -29,6 +29,33 @@ typedef struct PbmSample
 	uint64		last_access;
 } PbmSample;
 
+/*
+ * Trace of the eviction decisions (pbm_debug_trace, only for the replica test
+ * T7 of the plan).  One "PBMTRACE S" line per sample taken, closed by one
+ * "PBMTRACE V" line with the victim and the reason.
+ */
+static void
+pbm_trace_sample(uint64 now, BufferDesc *buf, const BufferTag *tag,
+				 const PbmFreqSnap *snap, uint64 trailing,
+				 uint64 t_seq, bool req_seq, uint64 t_idx, bool req_idx,
+				 uint64 t_freq, int naccesses, uint64 next_access,
+				 bool requested)
+{
+	elog(LOG, "PBMTRACE S now=%" PRIu64 " buf=%d tag=%u/%u/%u/%d/%u n=%d avg=%.17g last=%" PRIu64
+		 " trailing=%" PRIu64 " t_seq=%" PRIu64 " rs=%d t_idx=%" PRIu64 " ri=%d t_freq=%" PRIu64
+		 " nf=%d next=%" PRIu64 " req=%d",
+		 now, buf->buf_id,
+		 tag->spcOid, tag->dbOid, tag->relNumber, (int) tag->forkNum, tag->blockNum,
+		 snap->n, snap->avg, snap->last, trailing,
+		 t_seq, req_seq, t_idx, req_idx, t_freq, naccesses, next_access, requested);
+}
+
+static void
+pbm_trace_victim(BufferDesc *buf, const char *reason)
+{
+	elog(LOG, "PBMTRACE V buf=%d reason=%s", buf->buf_id, reason);
+}
+
 /* Backend-local random state, seeded on first use */
 static pg_prng_state pbm_prng_state;
 static bool pbm_prng_seeded = false;
@@ -184,6 +211,7 @@ pbm_evict_sample(uint64 *buf_state)
 		uint64		buffer_est_inter_access;
 		uint64		last_access;
 		uint64		next_access;
+		PbmFreqSnap snap;
 
 		/* pick a random buffer; pinned buffers do not count as samples */
 		buf = GetBufferDescriptor(pbm_random_buffer());
@@ -214,6 +242,8 @@ pbm_evict_sample(uint64 *buf_state)
 			Assert(meta->bg == NULL);
 			old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
 			*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+			if (pbm_debug_trace)
+				pbm_trace_victim(buf, "invalid");
 			return buf;
 		}
 
@@ -230,7 +260,8 @@ pbm_evict_sample(uint64 *buf_state)
 		bg_next_consumption = pbm_bg_time_to_next(bgdata, &requested_seq, now);
 		idx_next_consumption = pbm_idx_time_to_next(iscan, tag.blockNum, &requested_idx);
 		buffer_est_inter_access = pbm_buffer_est_inter_access(meta, now, &naccesses,
-															  &last_access);
+															  &last_access,
+															  pbm_debug_trace ? &snap : NULL);
 		has_trailing = (trailing > now) && (trailing != PBM_NOT_REQUESTED);
 		requested = (requested_idx || requested_seq);
 
@@ -260,6 +291,13 @@ pbm_evict_sample(uint64 *buf_state)
 		if (!requested)
 			next_access = PBM_NOT_REQUESTED;
 
+		if (pbm_debug_trace)
+			pbm_trace_sample(now, buf, &tag, &snap, trailing,
+							 bg_next_consumption, requested_seq,
+							 idx_next_consumption, requested_idx,
+							 buffer_est_inter_access, naccesses, next_access,
+							 requested);
+
 		/*
 		 * Not requested and no LRU tie-breaking: use it right away if it is
 		 * still unpinned and unchanged.
@@ -267,7 +305,11 @@ pbm_evict_sample(uint64 *buf_state)
 		if (!requested && !pbm_lru_if_not_requested)
 		{
 			if (pbm_try_pin(buf, &tag, buf_state))
+			{
+				if (pbm_debug_trace)
+					pbm_trace_victim(buf, "not_requested");
 				return buf;
+			}
 			continue;
 		}
 
@@ -286,7 +328,11 @@ pbm_evict_sample(uint64 *buf_state)
 	while (n_selected > 0)
 	{
 		if (pbm_try_pin(samples[0].buf, &samples[0].tag, buf_state))
+		{
+			if (pbm_debug_trace)
+				pbm_trace_victim(samples[0].buf, "best");
 			return samples[0].buf;
+		}
 
 		/* someone pinned or reused it: next best */
 		bh_pop(samples, n_selected);

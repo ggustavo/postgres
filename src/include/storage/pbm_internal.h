@@ -393,8 +393,17 @@ extern uint64 pbm_now_ns(void);
 extern void pbm_init_block_group(PbmBlockGroup *bg);
 extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
 
+/* access frequency statistics of a buffer, as read by the estimate (trace) */
+typedef struct PbmFreqSnap
+{
+	int			n;
+	double		avg;
+	uint64		last;
+} PbmFreqSnap;
+
 extern uint64 pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now,
-										  int *n_accesses, uint64 *last_access);
+										  int *n_accesses, uint64 *last_access,
+										  PbmFreqSnap *snap);
 
 /* pbm_scan.c */
 extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now);
