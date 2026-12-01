@@ -1,0 +1,409 @@
+/*-------------------------------------------------------------------------
+ *
+ * pbm_internal.h
+ *	  Predictive Buffer Manager (PBM-sampling): shared-memory data structures
+ *	  and internal functions.  Only the files pbm*.c and the callers listed in
+ *	  storage/pbm.h should include this.
+ *
+ * The data structures follow the original implementation (pbm_part4,
+ * commit 4c71828 of TheoVanderkooy/postgres-pbm), adapted to PostgreSQL 19:
+ * everything the PBM needs per buffer lives in a side vector
+ * (PbmBufferMeta[NBuffers]); BufferDesc is not changed.
+ *
+ * src/include/storage/pbm_internal.h
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef PBM_INTERNAL_H
+#define PBM_INTERNAL_H
+
+#include "lib/ilist.h"
+#include "port/atomics.h"
+#include "storage/block.h"
+#include "storage/buf_internals.h"
+#include "storage/lwlock.h"
+#include "storage/pbm.h"
+#include "storage/relfilelocator.h"
+#include "storage/spin.h"
+#include "utils/hsearch.h"
+
+/*-------------------------------------------------------------------------
+ * Constants (same values as the original pbm_config.h / pbm_internal.h)
+ *-------------------------------------------------------------------------
+ */
+
+/* "Not requested" = infinite time to next access (original AccessTimeNotRequested) */
+#define PBM_NOT_REQUESTED			PG_UINT64_MAX
+
+#define PBM_NS_PER_US				UINT64CONST(1000)
+#define PBM_NS_PER_MS				(UINT64CONST(1000) * PBM_NS_PER_US)
+#define PBM_NS_PER_SEC				(UINT64CONST(1000) * PBM_NS_PER_MS)
+
+/* Number of exactly averaged inter-access times, then geometric average */
+#define PBM_BUFFER_NUM_EXACT		4
+
+/* Minimum number of average accesses per block to track an index scan */
+#define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f
+
+/* Minimum estimated rows for an index scan to leave markers on buffers */
+#define PBM_TRAILING_IDX_MIN_ROWS	128
+
+/* Number of index scan markers on one buffer */
+#define PBM_IDX_NUM_MARKERS			2
+
+/* Index correlation above which an index scan is treated as sequential */
+#define PBM_IDX_CORRELATION_LIMIT	0.9
+
+/* Minimum expected accesses (rows * loops) to register an index scan */
+#define PBM_IDX_MIN_REGISTER_ACCESSES	100
+
+/* Block groups per segment of the block group map */
+#define PBM_LOG_BG_SEG_SIZE			8
+#define PBM_BG_SEG_SIZE				(1 << PBM_LOG_BG_SEG_SIZE)
+
+/* Elements of the pool of per-group scan list elements (original: 2^20) */
+#define PBM_SCAN_LIST_ELEMS			(1 << 20)
+
+#define PBM_BLOCK_GROUP(block)			((block) >> PBM_BLOCK_GROUP_SHIFT)
+#define PBM_GROUP_TO_FIRST_BLOCK(group)	((group) << PBM_BLOCK_GROUP_SHIFT)
+#define PBM_BG_SEGMENT(group)			((group) >> PBM_LOG_BG_SEG_SIZE)
+
+/*-------------------------------------------------------------------------
+ * Scans
+ *-------------------------------------------------------------------------
+ */
+
+/*
+ * Statistics of a sequential or bitmap scan, readable by every backend.  The
+ * original stores a struct {blocks_scanned, est_speed} with a single
+ * (atomic) assignment; here the two 32-bit values are packed in one 64-bit
+ * atomic: blocks_scanned in the low half, the float bits of est_speed in the
+ * high half.
+ */
+typedef struct PbmScanStats
+{
+	BlockNumber blocks_scanned;
+	float		est_speed;		/* blocks per nanosecond */
+} PbmScanStats;
+
+/* Entry of the scan map (original ScanData) */
+typedef struct PbmScan
+{
+	uint64		id;				/* 0 = free slot */
+	RelFileLocator rlocator;
+	ForkNumber	fork;
+	BlockNumber start_block;	/* where the scan started */
+	BlockNumber nblocks;		/* number of blocks (not groups) in the table */
+	bool		is_parallel;	/* parallel sequential scan */
+
+	pg_atomic_uint64 stats;		/* packed PbmScanStats */
+
+	/* Only used by the leader of a parallel sequential scan */
+	uint32		nworkers;
+	pg_atomic_uint64 nalloced;
+	uint32		chunk_size;
+
+	int32		next_free;		/* free slot list (index in the scan array) */
+} PbmScan;
+
+/* Element of the list of scans interested in a block group */
+typedef struct PbmScanListElem
+{
+	PbmScan    *scan;
+	BlockNumber blocks_behind;
+	slist_node	snode;
+} PbmScanListElem;
+
+/*-------------------------------------------------------------------------
+ * Block groups
+ *-------------------------------------------------------------------------
+ */
+
+/* Metadata of one block group (original BlockGroupData, DOUBLE_SPIN mode) */
+typedef struct PbmBlockGroup
+{
+	slock_t		scan_lock;		/* protects scans_list */
+	slock_t		buf_lock;		/* protects buffers_head and the buffer chain */
+	slist_head	scans_list;		/* scans that care about this group */
+	int32		buffers_head;	/* first buffer of the group, -1 = none */
+
+	/* cached estimate of the next access time */
+	pg_atomic_uint64 est_next_access;
+	pg_atomic_uint64 est_invalid_at;
+} PbmBlockGroup;
+
+/* Key of the block group map: one entry = one segment of 256 groups */
+typedef struct PbmBgKey
+{
+	RelFileLocator rlocator;
+	ForkNumber	fork;
+	uint32		seg;
+} PbmBgKey;
+
+typedef struct PbmBgSegment
+{
+	PbmBgKey	key;
+	struct PbmBgSegment *seg_next;
+	struct PbmBgSegment *seg_prev;
+	PbmBlockGroup groups[PBM_BG_SEG_SIZE];
+} PbmBgSegment;
+
+/*-------------------------------------------------------------------------
+ * Index scans
+ *-------------------------------------------------------------------------
+ */
+
+/* Statistics of one registered index scan (original IndexScanStatsEntry) */
+typedef struct PbmIdxScan
+{
+	uint64		id;				/* 0 = free slot */
+
+	/* planner statistics */
+	double		plan_rows;
+	double		plan_loops;
+	BlockNumber nblocks;
+	double		accesses_per_block;
+	double		correlation;
+	double		rel_tuples;
+	double		rel_tuples_per_block;
+
+	/* list in the per-relation entry; protected by that entry's lock */
+	dlist_node	dlist;
+	struct PbmIdxRel *rel_entry;
+
+	/* runtime statistics */
+	pg_atomic_uint64 total_count;	/* tuples since the scan started */
+	pg_atomic_uint32 loop_count;	/* number of loops */
+	pg_atomic_uint64 count_this_loop;
+	pg_atomic_uint32 cur_blk;
+	pg_atomic_uint32 max_blk_prev_key;
+	pg_atomic_uint32 first_blk_cur_key;
+	pg_atomic_uint64 count_this_key;
+	pg_atomic_uint64 tuple_density; /* double bits */
+
+	/* speed (tuples per ns), updated under stats_lock */
+	slock_t		stats_lock;
+	pg_atomic_uint64 est_speed;		/* double bits */
+	uint64		last_stats_update_t;
+	uint64		last_stats_update_count;
+
+	/* delay of a scan trailing this one */
+	pg_atomic_uint64 trailing_delay;
+
+	/* if this scan trails another one */
+	slock_t		leading_scan_lock;
+	struct PbmIdxScan *leading_scan;
+	uint64		leading_scan_id;
+	uint64		leading_scan_delay;
+
+	int32		next_free;			/* free slot list */
+
+	/* per-block access counts (length pbm_idx_scan_num_counts) */
+	pg_atomic_uint32 counts[FLEXIBLE_ARRAY_MEMBER];
+} PbmIdxScan;
+
+/* Entry of the index scan map: all registered index scans of one table */
+typedef struct PbmIdxRel
+{
+	RelFileLocator key;
+	LWLock		lock;
+	dlist_head	dlist;
+} PbmIdxRel;
+
+/*-------------------------------------------------------------------------
+ * Per-buffer metadata (side vector; BufferDesc is not changed)
+ *-------------------------------------------------------------------------
+ */
+
+typedef struct PbmIdxMarker
+{
+	uint64		access_time;
+	PbmIdxScan *entry;
+	uint32		scan_id;		/* to detect that the entry was reused */
+	uint32		scan_loop_num;	/* to detect rescans */
+	Oid			idx_rel_id;
+	OffsetNumber tuple;
+} PbmIdxMarker;
+
+typedef struct PbmBufferMeta
+{
+	/* protected by the buffer header lock; NULL iff the buffer has no valid page */
+	PbmBlockGroup *bg;
+	PbmIdxRel  *iscan;			/* index scans of the buffer's relation */
+
+	/* chain of the buffers of one block group, protected by bg->buf_lock */
+	int32		bg_next;		/* -2 = not in a group, -1 = end of chain */
+	int32		bg_prev;
+
+	pg_atomic_uint64 trailing_idx_next_access;
+
+	/* access frequency statistics, protected by slock */
+	slock_t		slock;
+	int32		nrecent_accesses;
+	double		avg_recent_inter_access;
+	uint64		last_access;
+
+	/* index scan markers, protected by idx_slock */
+	slock_t		idx_slock;
+	PbmIdxMarker idx_markers[PBM_IDX_NUM_MARKERS];
+} pg_attribute_aligned(64) PbmBufferMeta;
+
+#define PBM_BG_NOT_IN_LIST		(-2)
+#define PBM_BG_END_OF_LIST		(-1)
+
+/*-------------------------------------------------------------------------
+ * Victim stack (replaces the free list of the original; see 5.7 of the plan)
+ *-------------------------------------------------------------------------
+ */
+#define PBM_VICTIMS_MAX			PBM_EVICT_MAX_SAMPLES
+
+typedef struct PbmVictim
+{
+	int32		buf_id;
+	BufferTag	tag;
+} PbmVictim;
+
+/*-------------------------------------------------------------------------
+ * Main shared structure
+ *-------------------------------------------------------------------------
+ */
+typedef struct PbmShared
+{
+	/* never change after initialization */
+	int64		start_time_sec;	/* postmaster start, CLOCK_MONOTONIC seconds */
+	int			tranche_idx_rel;	/* tranche of the PbmIdxRel locks */
+
+	/* Named locks (tranches PbmScansLock, PbmBlocksLock, PbmIdxScansLock) */
+	LWLock		scans_lock;		/* scan map */
+	LWLock		blocks_lock;	/* block group map */
+	LWLock		idxscans_lock;	/* index scan map */
+
+	/* protected by scans_lock */
+	pg_atomic_uint64 next_scan_id;
+	int32		scan_free_head;	/* free slots of the scan array, -1 = none */
+	int32		nscans_used;
+	pg_atomic_uint32 initial_est_speed;		/* float bits, speed of new scans */
+	pg_atomic_uint32 initial_est_idx_speed;	/* float bits, new index scans */
+
+	/* pool of PbmScanListElem */
+	slock_t		elem_lock;
+	slist_head	elem_free;
+	uint32		elem_next_unused;
+	pg_atomic_uint32 elem_avail;	/* free + never used elements */
+
+	/* pool of PbmIdxScan */
+	slock_t		idxscan_pool_lock;
+	int32		idxscan_free_head;
+	int32		idxscan_next_unused;
+	Size		idxscan_stride;		/* bytes between PbmIdxScan entries */
+
+	/*
+	 * Block group used by buffers whose real group could not be created
+	 * because the block group map is full (counted in the statistics); it
+	 * never has scans and its buffers are not chained.
+	 */
+	PbmBlockGroup overflow_group;
+	pg_atomic_uint64 n_bg_overflow;
+
+	/* victim stack */
+	slock_t		victim_lock;
+	int32		nvictims;
+	int32		victim_start;
+	PbmVictim	victims[PBM_VICTIMS_MAX];
+} PbmShared;
+
+/* Shared areas (pointers set by the shmem machinery in every process) */
+extern PGDLLIMPORT PbmShared *pbm;
+extern PGDLLIMPORT PbmBufferMeta *pbm_meta;
+extern PGDLLIMPORT PbmScan *pbm_scans;
+extern PGDLLIMPORT PbmScanListElem *pbm_elems;
+extern PGDLLIMPORT char *pbm_idxscans;
+extern PGDLLIMPORT HTAB *pbm_bg_map;
+extern PGDLLIMPORT HTAB *pbm_idxrel_map;
+
+#define PbmScansLock		(&pbm->scans_lock)
+#define PbmBlocksLock		(&pbm->blocks_lock)
+#define PbmIdxScansLock		(&pbm->idxscans_lock)
+
+static inline PbmBufferMeta *
+pbm_buffer_meta(const BufferDesc *buf)
+{
+	Assert(buf->buf_id >= 0 && buf->buf_id < NBuffers);
+	return &pbm_meta[buf->buf_id];
+}
+
+/* float / double stored in 32 / 64-bit atomics */
+static inline float
+pbm_u32_to_float(uint32 v)
+{
+	float		f;
+
+	memcpy(&f, &v, sizeof(f));
+	return f;
+}
+
+static inline uint32
+pbm_float_to_u32(float f)
+{
+	uint32		v;
+
+	memcpy(&v, &f, sizeof(v));
+	return v;
+}
+
+static inline double
+pbm_u64_to_double(uint64 v)
+{
+	double		d;
+
+	memcpy(&d, &v, sizeof(d));
+	return d;
+}
+
+static inline uint64
+pbm_double_to_u64(double d)
+{
+	uint64		v;
+
+	memcpy(&v, &d, sizeof(v));
+	return v;
+}
+
+static inline PbmScanStats
+pbm_scan_stats_read(PbmScan *scan)
+{
+	uint64		v = pg_atomic_read_u64(&scan->stats);
+	PbmScanStats s;
+
+	s.blocks_scanned = (BlockNumber) (v & 0xFFFFFFFF);
+	s.est_speed = pbm_u32_to_float((uint32) (v >> 32));
+	return s;
+}
+
+static inline void
+pbm_scan_stats_write(PbmScan *scan, PbmScanStats s)
+{
+	pg_atomic_write_u64(&scan->stats,
+						((uint64) pbm_float_to_u32(s.est_speed) << 32) |
+						(uint64) s.blocks_scanned);
+}
+
+/* pbm.c */
+extern uint64 pbm_now_ns(void);
+extern void pbm_init_block_group(PbmBlockGroup *bg);
+extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
+
+/* pbm_index.c */
+extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);
+
+/* pbm_shmem.c */
+extern PbmScanListElem *pbm_alloc_scan_elem(void);
+extern void pbm_free_scan_elem(PbmScanListElem *elem);
+extern bool pbm_reserve_scan_elems(uint32 n);
+extern void pbm_unreserve_scan_elems(uint32 n);
+extern PbmScan *pbm_alloc_scan(void);
+extern void pbm_free_scan(PbmScan *scan);
+extern PbmIdxScan *pbm_alloc_idxscan(void);
+extern void pbm_free_idxscan(PbmIdxScan *stats);
+
+#endif							/* PBM_INTERNAL_H */
