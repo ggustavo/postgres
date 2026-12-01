@@ -56,6 +56,15 @@ pbm_trace_victim(BufferDesc *buf, const char *reason)
 	elog(LOG, "PBMTRACE V buf=%d reason=%s", buf->buf_id, reason);
 }
 
+/* Victim stack traces: "K" = pushed, "P" = popped (ok) or discarded (stale) */
+static void
+pbm_trace_stack(const char *what, int buf_id, const BufferTag *tag, const char *result)
+{
+	elog(LOG, "PBMTRACE %s buf=%d tag=%u/%u/%u/%d/%u%s%s", what, buf_id,
+		 tag->spcOid, tag->dbOid, tag->relNumber, (int) tag->forkNum, tag->blockNum,
+		 result ? " result=" : "", result ? result : "");
+}
+
 /* Backend-local random state, seeded on first use */
 static pg_prng_state pbm_prng_state;
 static bool pbm_prng_seeded = false;
@@ -94,6 +103,143 @@ pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state)
 	old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
 	*new_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
 	return true;
+}
+
+/*
+ * Victim stack (5.7 of the plan): a circular vector of (buf_id, tag) shared
+ * by all backends, protected by pbm->victim_lock.  It replaces the free list
+ * of the original: stacked buffers are not invalidated, they are just
+ * preferred candidates, validated when popped.  Pushing at the top and popping
+ * from the top is LIFO like the free list; when the vector is full the oldest
+ * entry is dropped.  Never called with a buffer header lock held.
+ */
+static void
+pbm_stack_push(PbmVictim *v, int n)
+{
+	SpinLockAcquire(&pbm->victim_lock);
+	for (int i = 0; i < n; i++)
+	{
+		PbmBufferMeta *meta = &pbm_meta[v[i].buf_id];
+
+		/* already stacked (the original skips buffers already on the free list) */
+		if (meta->on_stack)
+		{
+			v[i].buf_id = -1;	/* not pushed: not traced */
+			continue;
+		}
+
+		if (pbm->nvictims == PBM_VICTIMS_MAX)
+		{
+			/* full: forget the oldest */
+			pbm_meta[pbm->victims[pbm->victim_start].buf_id].on_stack = false;
+			pbm->victim_start = (pbm->victim_start + 1) % PBM_VICTIMS_MAX;
+			pbm->nvictims--;
+		}
+		pbm->victims[(pbm->victim_start + pbm->nvictims) % PBM_VICTIMS_MAX] = v[i];
+		pbm->nvictims++;
+		meta->on_stack = true;
+	}
+	SpinLockRelease(&pbm->victim_lock);
+
+	if (pbm_debug_trace)
+		for (int i = 0; i < n; i++)
+			if (v[i].buf_id >= 0)
+				pbm_trace_stack("K", v[i].buf_id, &v[i].tag, NULL);
+}
+
+/* Pop the top entry; false if the stack is empty */
+static bool
+pbm_stack_pop(PbmVictim *v)
+{
+	/* common case: nothing stacked; no need for the lock */
+	if (pbm->nvictims == 0)
+		return false;
+
+	SpinLockAcquire(&pbm->victim_lock);
+	if (pbm->nvictims == 0)
+	{
+		SpinLockRelease(&pbm->victim_lock);
+		return false;
+	}
+	pbm->nvictims--;
+	*v = pbm->victims[(pbm->victim_start + pbm->nvictims) % PBM_VICTIMS_MAX];
+	pbm_meta[v->buf_id].on_stack = false;
+	SpinLockRelease(&pbm->victim_lock);
+	return true;
+}
+
+/*
+ * Push the unpinned buffers of a block group (all but 'except') on the stack
+ * (original evict_rest_of_block_group).  The chain is read under the group
+ * lock; each buffer's tag is then read under its own header lock (the lock
+ * order is header lock, then group lock, so they cannot be nested).
+ */
+static void
+pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *except)
+{
+	int32		ids[PBM_GROUP_NBLOCKS];
+	PbmVictim	vics[PBM_GROUP_NBLOCKS];
+	int			nids = 0;
+	int			nvics = 0;
+	int32		id;
+
+	if (bg == NULL || bg == &pbm->overflow_group)
+		return;
+
+	SpinLockAcquire(&bg->buf_lock);
+	id = bg->buffers_head;
+	while (id >= 0 && nids < PBM_GROUP_NBLOCKS)
+	{
+		if (GetBufferDescriptor(id) != except)
+			ids[nids++] = id;
+		id = pbm_meta[id].bg_next;
+	}
+	SpinLockRelease(&bg->buf_lock);
+
+	for (int i = 0; i < nids; i++)
+	{
+		BufferDesc *b = GetBufferDescriptor(ids[i]);
+		uint64		st;
+
+		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&b->state)) != 0)
+			continue;
+
+		st = LockBufHdr(b);
+		if (BUF_STATE_GET_REFCOUNT(st) == 0 && (st & BM_TAG_VALID))
+		{
+			vics[nvics].buf_id = ids[i];
+			vics[nvics].tag = b->tag;
+			nvics++;
+		}
+		UnlockBufHdr(b);
+	}
+
+	if (nvics > 0)
+		pbm_stack_push(vics, nvics);
+}
+
+/*
+ * Take a buffer from the victim stack: the first stacked buffer that is still
+ * unpinned and has the tag it had when stacked; stale entries are discarded.
+ */
+static BufferDesc *
+pbm_stack_get(uint64 *buf_state)
+{
+	PbmVictim	v;
+
+	while (pbm_stack_pop(&v))
+	{
+		BufferDesc *buf = GetBufferDescriptor(v.buf_id);
+		bool		ok;
+
+		ok = (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
+			  pbm_try_pin(buf, &v.tag, buf_state));
+		if (pbm_debug_trace)
+			pbm_trace_stack("P", v.buf_id, &v.tag, ok ? "ok" : "stale");
+		if (ok)
+			return buf;
+	}
+	return NULL;
 }
 
 /*
@@ -190,6 +336,7 @@ pbm_evict_sample(uint64 *buf_state)
 	PbmSample	samples[PBM_EVICT_MAX_SAMPLES];
 	int			n_selected = 0;
 	int64		pinned_streak = 0;
+	int			n_evicted = 0;
 
 	while (n_selected < pbm_evict_num_samples)
 	{
@@ -306,6 +453,8 @@ pbm_evict_sample(uint64 *buf_state)
 		{
 			if (pbm_try_pin(buf, &tag, buf_state))
 			{
+				if (pbm_evict_whole_group)
+					pbm_evict_rest_of_group(bgdata, buf);
 				if (pbm_debug_trace)
 					pbm_trace_victim(buf, "not_requested");
 				return buf;
@@ -324,17 +473,58 @@ pbm_evict_sample(uint64 *buf_state)
 	/* sort the samples: best victim first */
 	bh_heapify(samples, n_selected);
 
-	/* the best sample that is still unpinned and unchanged */
+	/*
+	 * Walk the samples best first.  The first pbm_evict_num_victims - 1 that
+	 * are still unpinned and unchanged go to the victim stack (the whole group
+	 * instead of the buffer with pbm_evict_whole_group); the next one, or the
+	 * last sample left, is the victim.
+	 */
 	while (n_selected > 0)
 	{
-		if (pbm_try_pin(samples[0].buf, &samples[0].tag, buf_state))
-		{
-			if (pbm_debug_trace)
-				pbm_trace_victim(samples[0].buf, "best");
-			return samples[0].buf;
-		}
+		BufferDesc *buf = samples[0].buf;
+		uint64		state = LockBufHdr(buf);
 
-		/* someone pinned or reused it: next best */
+		if (BUF_STATE_GET_REFCOUNT(state) == 0 &&
+			BufferTagsEqual(&buf->tag, &samples[0].tag))
+		{
+			PbmBlockGroup *bg = pbm_buffer_meta(buf)->bg;
+			bool		last_eviction;
+
+			++n_evicted;
+			last_eviction = (n_evicted >= pbm_evict_num_victims) || n_selected <= 1;
+
+			if (last_eviction)
+			{
+				uint64		old_state;
+
+				/* pin it: it is the victim */
+				old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+				*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+
+				if (pbm_evict_whole_group)
+					pbm_evict_rest_of_group(bg, buf);
+				if (pbm_debug_trace)
+					pbm_trace_victim(buf, "best");
+				return buf;
+			}
+
+			/* not the last victim: stack it (or its group), no pin needed */
+			UnlockBufHdr(buf);
+			if (pbm_evict_whole_group)
+				pbm_evict_rest_of_group(bg, NULL);
+			else
+			{
+				PbmVictim	v;
+
+				v.buf_id = buf->buf_id;
+				v.tag = samples[0].tag;
+				pbm_stack_push(&v, 1);
+			}
+		}
+		else
+			UnlockBufHdr(buf);
+
+		/* stacked, or pinned/reused by someone else: next best */
 		bh_pop(samples, n_selected);
 		--n_selected;
 	}
@@ -352,6 +542,11 @@ pbm_get_victim(uint64 *buf_state)
 {
 	BufferDesc *buf;
 	int64		pinned_streak = 0;
+
+	/* buffers stacked by an earlier round (5.7 of the plan) come first */
+	buf = pbm_stack_get(buf_state);
+	if (buf != NULL)
+		return buf;
 
 	/* one sample is plain random eviction: skip the sampling logic */
 	if (pbm_evict_num_samples > 1)

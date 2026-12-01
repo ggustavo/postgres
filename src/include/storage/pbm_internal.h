@@ -64,6 +64,9 @@
 /* Elements of the pool of per-group scan list elements (original: 2^20) */
 #define PBM_SCAN_LIST_ELEMS			(1 << 20)
 
+/* Buffers of one block group (blocks per group) */
+#define PBM_GROUP_NBLOCKS			(1 << PBM_BLOCK_GROUP_SHIFT)
+
 #define PBM_BLOCK_GROUP(block)			((block) >> PBM_BLOCK_GROUP_SHIFT)
 #define PBM_GROUP_TO_FIRST_BLOCK(group)	((group) << PBM_BLOCK_GROUP_SHIFT)
 #define PBM_BG_SEGMENT(group)			((group) >> PBM_LOG_BG_SEG_SIZE)
@@ -234,6 +237,9 @@ typedef struct PbmBufferMeta
 	/* chain of the buffers of one block group, protected by bg->buf_lock */
 	int32		bg_next;		/* -2 = not in a group, -1 = end of chain */
 	int32		bg_prev;
+
+	/* true while the buffer has an entry in the victim stack; pbm->victim_lock */
+	bool		on_stack;
 
 	pg_atomic_uint64 trailing_idx_next_access;
 
