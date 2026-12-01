@@ -39,6 +39,7 @@
 #include "lib/pairingheap.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "storage/pbm.h"
 #include "utils/array.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
@@ -118,6 +119,15 @@ IndexNext(IndexScanState *node)
 								   SO_HINT_REL_READ_ONLY : SO_NONE);
 
 		node->iss_ScanDesc = scandesc;
+
+		/* PBM: register the (non-parallel) index scan */
+		if (pbm_enabled)
+			pbm_register_index_scan(node->ss.ss_currentRelation,
+									node->ss.ps.plan->plan_rows,
+									node->ss.ps.plan->plan_loops,
+									node->ss.ps.plan->plan_idx_correlation,
+									node->ss.ps.plan->plan_rel_tuples,
+									scandesc, NULL);
 
 		/*
 		 * If no run-time keys to calculate or they are ready, go ahead and
@@ -593,6 +603,10 @@ ExecReScanIndexScan(IndexScanState *node)
 					 node->iss_OrderByKeys, node->iss_NumOrderByKeys);
 	node->iss_ReachedEnd = false;
 
+	/* PBM: the registered index scan starts a new loop */
+	if (pbm_enabled && node->iss_ScanDesc)
+		pbm_report_index_rescan(node->iss_ScanDesc);
+
 	ExecScanReScan(&node->ss);
 }
 
@@ -819,6 +833,10 @@ ExecEndIndexScan(IndexScanState *node)
 		 */
 		winstrument->nsearches += node->iss_Instrument->nsearches;
 	}
+
+	/* PBM: unregister the index scan (only the registering process has the entry) */
+	if (pbm_enabled && indexScanDesc)
+		pbm_unregister_index_scan(indexScanDesc);
 
 	/*
 	 * close the index relation (no-op if we didn't open it)
@@ -1712,6 +1730,15 @@ ExecIndexScanInitializeDSM(IndexScanState *node,
 								 piscan,
 								 ScanRelIsReadOnly(&node->ss) ?
 								 SO_HINT_REL_READ_ONLY : SO_NONE);
+
+	/* PBM: the leader registers the parallel index scan */
+	if (pbm_enabled)
+		pbm_register_index_scan(node->ss.ss_currentRelation,
+								node->ss.ps.plan->plan_rows,
+								node->ss.ps.plan->plan_loops,
+								node->ss.ps.plan->plan_idx_correlation,
+								node->ss.ps.plan->plan_rel_tuples,
+								node->iss_ScanDesc, piscan);
 
 	/*
 	 * If no run-time keys to calculate or they are ready, go ahead and pass

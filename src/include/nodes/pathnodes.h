@@ -2031,6 +2031,15 @@ typedef struct Path
 
 	/* sort ordering of path's output; a List of PathKey nodes; see above */
 	List	   *pathkeys;
+
+	/*
+	 * PBM: estimates for index scans, copied to the plan node (only filled by
+	 * cost_index; zero for other paths): repetitions of the scan, correlation
+	 * of the index with the table, and number of table tuples.
+	 */
+	double		loops;
+	double		idx_correlation;
+	double		rel_tuples;
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */

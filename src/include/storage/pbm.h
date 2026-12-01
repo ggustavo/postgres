@@ -125,6 +125,16 @@ extern void pbm_parallel_report_internal(PbmLocalScan *local,
 										 struct ParallelBlockTableScanDescData *pbscan,
 										 struct ParallelBlockTableScanWorkerData *pw,
 										 BlockNumber cur_page, BlockNumber new_page);
+struct IndexScanDescData;
+struct ParallelIndexScanDescData;
+extern void pbm_register_index_scan(Relation rel, double rows, double loops,
+									double idx_corr, double rel_tuples,
+									struct IndexScanDescData *scandesc,
+									struct ParallelIndexScanDescData *pscan);
+extern void pbm_unregister_index_scan(struct IndexScanDescData *scandesc);
+extern void pbm_report_index_position(struct IndexScanDescData *scandesc);
+extern void pbm_report_index_rescan(struct IndexScanDescData *scandesc);
+
 struct TIDBitmap;
 struct dsa_area;
 extern void pbm_register_bitmap_scan(Relation rel, struct TIDBitmap *tbm,

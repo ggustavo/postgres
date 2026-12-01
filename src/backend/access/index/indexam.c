@@ -52,6 +52,7 @@
 #include "catalog/pg_type.h"
 #include "nodes/execnodes.h"
 #include "pgstat.h"
+#include "storage/pbm.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
 #include "storage/predicate.h"
@@ -517,6 +518,7 @@ index_parallelscan_initialize(Relation heapRelation, Relation indexRelation,
 	target->ps_locator = heapRelation->rd_locator;
 	target->ps_indexlocator = indexRelation->rd_locator;
 	target->ps_offset_am = 0;
+	target->pbm_stats = NULL;
 	SerializeSnapshot(snapshot, target->ps_snapshot_data);
 
 	/* aminitparallelscan is optional; assume no-op if not provided by AM */
@@ -664,7 +666,13 @@ index_fetch_heap(IndexScanDesc scan, TupleTableSlot *slot)
 									&scan->xs_heap_continue, &all_dead);
 
 	if (found)
+	{
 		pgstat_count_heap_fetch(scan->indexRelation);
+
+		/* PBM: report the progress of a registered index scan */
+		if (pbm_enabled)
+			pbm_report_index_position(scan);
+	}
 
 	/*
 	 * If we scanned a whole HOT chain and found only dead tuples, tell index

@@ -219,6 +219,9 @@ typedef struct IndexScanDescData
 
 	/* parallel index scan information, in shared memory */
 	struct ParallelIndexScanDescData *parallel_scan;
+
+	/* PBM: statistics of this scan, if registered (NULL otherwise) */
+	struct PbmIdxScan *pbm_stats;
 } IndexScanDescData;
 
 /* Generic structure for parallel scans */
@@ -227,6 +230,7 @@ typedef struct ParallelIndexScanDescData
 	RelFileLocator ps_locator;	/* physical table relation to scan */
 	RelFileLocator ps_indexlocator; /* physical index relation to scan */
 	Size		ps_offset_am;	/* Offset to am-specific structure */
+	struct PbmIdxScan *pbm_stats;	/* PBM: statistics of the scan, if the leader registered it */
 	char		ps_snapshot_data[FLEXIBLE_ARRAY_MEMBER];
 }			ParallelIndexScanDescData;
 
