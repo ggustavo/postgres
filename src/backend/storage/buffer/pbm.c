@@ -15,9 +15,15 @@
 
 #include <time.h>
 
+#include "access/xact.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "storage/pbm_internal.h"
+#include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/hsearch.h"
+#include "utils/memutils.h"
+#include "utils/tuplestore.h"
 
 /* GUC variables (defaults equal to the original implementation) */
 bool		pbm_enabled = false;
@@ -378,4 +384,200 @@ pbm_check_invariants(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_INT64(nbad);
+}
+
+/*-------------------------------------------------------------------------
+ * Registry of the scans registered by this backend (cleanup on abort)
+ *
+ * Scans are unregistered when the executor ends them.  A scan whose
+ * transaction (or subtransaction) aborts is never ended, so its entries in
+ * the shared maps would stay forever.  The backend therefore remembers each
+ * registration (only the shared entry and its id: the local scan state may
+ * already be gone) and drops what is left when the transaction aborts.
+ *-------------------------------------------------------------------------
+ */
+typedef struct PbmRegEntry
+{
+	int			kind;
+	void	   *ptr;
+	uint64		id;
+	SubTransactionId subid;
+} PbmRegEntry;
+
+static PbmRegEntry *pbm_reg = NULL;
+static int	pbm_reg_len = 0;
+static int	pbm_reg_cap = 0;
+static bool pbm_reg_callbacks = false;
+
+static void
+pbm_reg_cleanup_entry(const PbmRegEntry *e)
+{
+	if (e->kind == PBM_REG_SCAN)
+		pbm_scan_abort_cleanup((PbmScan *) e->ptr, e->id);
+	else
+		pbm_idx_abort_cleanup((PbmIdxScan *) e->ptr, e->id);
+}
+
+static void
+pbm_xact_callback(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+		case XACT_EVENT_COMMIT:
+		case XACT_EVENT_PARALLEL_COMMIT:
+		case XACT_EVENT_PREPARE:
+			break;
+		default:
+			return;
+	}
+
+#ifdef USE_ASSERT_CHECKING
+	if (event != XACT_EVENT_ABORT && event != XACT_EVENT_PARALLEL_ABORT && pbm_reg_len > 0)
+		elog(WARNING, "PBM: %d scans still registered at the end of the transaction", pbm_reg_len);
+#endif
+
+	/* nothing outlives the transaction */
+	for (int i = pbm_reg_len - 1; i >= 0; i--)
+		pbm_reg_cleanup_entry(&pbm_reg[i]);
+	pbm_reg_len = 0;
+}
+
+static void
+pbm_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					 SubTransactionId parentSubid, void *arg)
+{
+	if (event != SUBXACT_EVENT_ABORT_SUB)
+		return;
+
+	/* the aborted subtransaction and its children have ids >= mySubid */
+	while (pbm_reg_len > 0 && pbm_reg[pbm_reg_len - 1].subid >= mySubid)
+	{
+		pbm_reg_cleanup_entry(&pbm_reg[pbm_reg_len - 1]);
+		pbm_reg_len--;
+	}
+}
+
+/* Make room for one more entry; may fail with out of memory, so call it first */
+void
+pbm_registry_reserve(void)
+{
+	if (!pbm_reg_callbacks)
+	{
+		RegisterXactCallback(pbm_xact_callback, NULL);
+		RegisterSubXactCallback(pbm_subxact_callback, NULL);
+		pbm_reg_callbacks = true;
+	}
+
+	if (pbm_reg_len < pbm_reg_cap)
+		return;
+
+	if (pbm_reg == NULL)
+	{
+		pbm_reg_cap = 16;
+		pbm_reg = MemoryContextAlloc(TopMemoryContext, sizeof(PbmRegEntry) * pbm_reg_cap);
+	}
+	else
+	{
+		pbm_reg = repalloc(pbm_reg, sizeof(PbmRegEntry) * pbm_reg_cap * 2);
+		pbm_reg_cap *= 2;
+	}
+}
+
+/* Remember a registration; pbm_registry_reserve() was called before, so it cannot fail */
+void
+pbm_registry_add(int kind, void *ptr, uint64 id)
+{
+	PbmRegEntry *e;
+
+	Assert(pbm_reg_len < pbm_reg_cap);
+	e = &pbm_reg[pbm_reg_len++];
+	e->kind = kind;
+	e->ptr = ptr;
+	e->id = id;
+	e->subid = GetCurrentSubTransactionId();
+}
+
+void
+pbm_registry_remove(void *ptr, uint64 id)
+{
+	for (int i = pbm_reg_len - 1; i >= 0; i--)
+	{
+		if (pbm_reg[i].ptr == ptr && pbm_reg[i].id == id)
+		{
+			memmove(&pbm_reg[i], &pbm_reg[i + 1],
+					sizeof(PbmRegEntry) * (pbm_reg_len - i - 1));
+			pbm_reg_len--;
+			return;
+		}
+	}
+}
+
+/*-------------------------------------------------------------------------
+ * SQL function pbm_stats(): counters of the eviction and of the maps
+ *-------------------------------------------------------------------------
+ */
+static void
+pbm_stats_row(ReturnSetInfo *rsinfo, const char *name, int64 value)
+{
+	Datum		values[2];
+	bool		nulls[2] = {false, false};
+
+	values[0] = CStringGetTextDatum(name);
+	values[1] = Int64GetDatum(value);
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+Datum
+pbm_stats(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	int32		nidx;
+	int32		nscans;
+
+	if (!pbm_enabled)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pbm_enabled is off")));
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	pbm_stats_row(rsinfo, "samples", pg_atomic_read_u64(&pbm->n_samples));
+	pbm_stats_row(rsinfo, "evictions_invalid", pg_atomic_read_u64(&pbm->n_ev_invalid));
+	pbm_stats_row(rsinfo, "evictions_not_requested", pg_atomic_read_u64(&pbm->n_ev_not_requested));
+	pbm_stats_row(rsinfo, "evictions_best", pg_atomic_read_u64(&pbm->n_ev_best));
+	pbm_stats_row(rsinfo, "evictions_stack", pg_atomic_read_u64(&pbm->n_ev_stack));
+	pbm_stats_row(rsinfo, "evictions_random", pg_atomic_read_u64(&pbm->n_ev_random));
+	pbm_stats_row(rsinfo, "stack_pushed", pg_atomic_read_u64(&pbm->n_stack_pushed));
+	pbm_stats_row(rsinfo, "stack_stale", pg_atomic_read_u64(&pbm->n_stack_stale));
+
+	pbm_stats_row(rsinfo, "abort_cleanups", pg_atomic_read_u64(&pbm->n_abort_cleanups));
+
+	SpinLockAcquire(&pbm->victim_lock);
+	nidx = pbm->nvictims;
+	SpinLockRelease(&pbm->victim_lock);
+	pbm_stats_row(rsinfo, "stack_size", nidx);
+
+	LWLockAcquire(PbmScansLock, LW_SHARED);
+	nscans = pbm->nscans_used;
+	LWLockRelease(PbmScansLock);
+	pbm_stats_row(rsinfo, "scans_used", nscans);
+	pbm_stats_row(rsinfo, "scans_max", pbm_max_scans);
+
+	SpinLockAcquire(&pbm->idxscan_pool_lock);
+	nidx = pbm->nidxscans_used;
+	SpinLockRelease(&pbm->idxscan_pool_lock);
+	pbm_stats_row(rsinfo, "index_scans_used", nidx);
+	pbm_stats_row(rsinfo, "index_scans_max", pbm_max_concurrent_idx_scans);
+
+	pbm_stats_row(rsinfo, "scan_list_elems_free", pg_atomic_read_u32(&pbm->elem_avail));
+	pbm_stats_row(rsinfo, "scan_list_elems_max", PBM_SCAN_LIST_ELEMS);
+	pbm_stats_row(rsinfo, "block_group_segments_used", hash_get_num_entries(pbm_bg_map));
+	pbm_stats_row(rsinfo, "block_group_segments_max", pbm_max_bg_segments);
+	pbm_stats_row(rsinfo, "block_group_overflows", pg_atomic_read_u64(&pbm->n_bg_overflow));
+	pbm_stats_row(rsinfo, "index_relations_used",
+				  pbm_idxrel_map ? hash_get_num_entries(pbm_idxrel_map) : 0);
+
+	return (Datum) 0;
 }

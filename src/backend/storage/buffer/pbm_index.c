@@ -123,6 +123,8 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 		return;
 	accesses_per_block = exp_accesses / nblocks;
 
+	pbm_registry_reserve();
+
 	stats = pbm_alloc_idxscan();
 	if (stats == NULL)
 		return;
@@ -159,6 +161,7 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 	stats->leading_scan_delay = PBM_NOT_REQUESTED;
 
 	/* attach to the scan */
+	pbm_registry_add(PBM_REG_IDX, stats, id);
 	scandesc->pbm_stats = stats;
 	if (pscan != NULL)
 		pscan->pbm_stats = stats;
@@ -222,6 +225,27 @@ pbm_unregister_index_scan(IndexScanDesc scandesc)
 	LWLockRelease(&stats->rel_entry->lock);
 
 	scandesc->pbm_stats = NULL;
+	pbm_registry_remove(stats, stats->id);
+	pbm_free_idxscan(stats);
+}
+
+/* An aborted transaction left the entry registered: drop it (no speed update) */
+void
+pbm_idx_abort_cleanup(PbmIdxScan *stats, uint64 id)
+{
+	if (stats->id != id)
+		return;
+
+	pg_atomic_fetch_add_u64(&pbm->n_abort_cleanups, 1);
+	pbm_idx_unregister_leading_scan(stats);
+
+	LWLockAcquire(&stats->rel_entry->lock, LW_EXCLUSIVE);
+	dlist_delete(&stats->dlist);
+	LWLockRelease(&stats->rel_entry->lock);
+
+	if (pbm_debug_trace)
+		elog(LOG, "PBMTRACE IUNREG id=%" PRIu64 " aborted", id);
+
 	pbm_free_idxscan(stats);
 }
 
@@ -484,19 +508,19 @@ pbm_report_index_rescan(IndexScanDesc scandesc)
 
 /* "Rate" (1 / time between accesses) of a block for an uncorrelated index scan (original idx_scan_est_lambda) */
 static double
-pbm_idx_est_lambda(const uint64 blk_idx, PbmIdxScan *entry)
+pbm_idx_est_lambda(const PbmIdxSnap *entry)
 {
 	double		est_lambda;
-	const double est_speed = pbm_u64_to_double(pg_atomic_read_u64(&entry->est_speed));	/* tuples / ns */
+	const double est_speed = entry->est_speed;	/* tuples / ns */
 
 	if (pbm_idx_scan_num_counts > 0)
 	{
 		bool		sane;
 		const uint64 nblocks = entry->nblocks;
-		const uint64 cur_bucket_accesses = pg_atomic_read_u32(&entry->counts[blk_idx]);
-		const uint64 cur_total_accesses = pg_atomic_read_u64(&entry->total_count);
+		const uint64 cur_bucket_accesses = entry->bucket_count;
+		const uint64 cur_total_accesses = entry->total_count;
 		const uint64 blocks_in_bucket = nblocks / pbm_idx_scan_num_counts
-			+ (blk_idx < (nblocks % pbm_idx_scan_num_counts) ? 1 : 0);
+			+ (entry->bucket_idx < (nblocks % pbm_idx_scan_num_counts) ? 1 : 0);
 		double		est_cur_block_accesses;
 		double		est_remaining_block_accesses;
 		double		est_final_total_accesses;
@@ -534,16 +558,16 @@ pbm_idx_est_lambda(const uint64 blk_idx, PbmIdxScan *entry)
 
 /* When a "sequential index scan" will next reach the block (original idx_seq_next_access) */
 static uint64
-pbm_idx_seq_next_access(const BlockNumber blk, PbmIdxScan *entry)
+pbm_idx_seq_next_access(const BlockNumber blk, const PbmIdxSnap *entry)
 {
-	const BlockNumber idx_cur_blk = pg_atomic_read_u32(&entry->cur_blk);
-	const BlockNumber max_blk_prev_key = pg_atomic_read_u32(&entry->max_blk_prev_key);
-	const BlockNumber first_blk_cur_key = pg_atomic_read_u32(&entry->first_blk_cur_key);
-	const uint64 idx_count_this_loop = pg_atomic_read_u64(&entry->count_this_loop);
-	const uint64 idx_count_this_key = pg_atomic_read_u64(&entry->count_this_key);
-	double		tup_density = pbm_u64_to_double(pg_atomic_read_u64(&entry->tuple_density));
+	const BlockNumber idx_cur_blk = entry->cur_blk;
+	const BlockNumber max_blk_prev_key = entry->max_blk_prev_key;
+	const BlockNumber first_blk_cur_key = entry->first_blk_cur_key;
+	const uint64 idx_count_this_loop = entry->count_this_loop;
+	const uint64 idx_count_this_key = entry->count_this_key;
+	double		tup_density = entry->tuple_density;
 	const double rel_tuples_per_block = entry->rel_tuples_per_block;
-	const double est_speed = pbm_u64_to_double(pg_atomic_read_u64(&entry->est_speed));
+	const double est_speed = entry->est_speed;
 
 	/* the scan has not started: we know nothing about what it will do */
 	if (idx_cur_blk == InvalidBlockNumber)
@@ -634,7 +658,7 @@ pbm_idx_seq_next_access(const BlockNumber blk, PbmIdxScan *entry)
  * relation (original BlockTimeToNextIndexAccess).  A time, not an instant.
  */
 uint64
-pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested)
+pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested, PbmTraceIdx *trace)
 {
 	const uint64 b_idx = pbm_idx_scan_num_counts > 0 ? blk % pbm_idx_scan_num_counts : blk;
 	double		lambda = 0.;
@@ -644,6 +668,9 @@ pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested)
 
 	*requested = false;
 
+	if (trace != NULL)
+		memset(trace, 0, offsetof(PbmTraceIdx, scans));
+
 	/* ignored if disabled */
 	if (!pbm_evict_use_idx_scan || rel == NULL)
 		return PBM_NOT_REQUESTED;
@@ -652,11 +679,40 @@ pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested)
 	LWLockAcquire(&rel->lock, LW_SHARED);
 	dlist_foreach(it, &rel->dlist)
 	{
-		PbmIdxScan *entry = dlist_container(PbmIdxScan, dlist, it.cur);
+		PbmIdxScan *e = dlist_container(PbmIdxScan, dlist, it.cur);
+		PbmIdxSnap	sn;
+		const PbmIdxSnap *entry = &sn;
 
 		/* an initially small table that grew during the scan */
-		if (blk >= entry->nblocks)
+		if (blk >= e->nblocks)
 			continue;
+
+		/* read the fields the estimators use, once */
+		sn.scan_id = e->id;
+		sn.nblocks = e->nblocks;
+		sn.correlation = e->correlation;
+		sn.plan_rows = e->plan_rows;
+		sn.plan_loops = e->plan_loops;
+		sn.accesses_per_block = e->accesses_per_block;
+		sn.rel_tuples_per_block = e->rel_tuples_per_block;
+		sn.est_speed = pbm_u64_to_double(pg_atomic_read_u64(&e->est_speed));
+		sn.cur_blk = pg_atomic_read_u32(&e->cur_blk);
+		sn.max_blk_prev_key = pg_atomic_read_u32(&e->max_blk_prev_key);
+		sn.first_blk_cur_key = pg_atomic_read_u32(&e->first_blk_cur_key);
+		sn.count_this_loop = pg_atomic_read_u64(&e->count_this_loop);
+		sn.count_this_key = pg_atomic_read_u64(&e->count_this_key);
+		sn.tuple_density = pbm_u64_to_double(pg_atomic_read_u64(&e->tuple_density));
+		sn.total_count = pg_atomic_read_u64(&e->total_count);
+		sn.bucket_idx = b_idx;
+		sn.bucket_count = (pbm_idx_scan_num_counts > 0 ? pg_atomic_read_u32(&e->counts[b_idx]) : 0);
+
+		if (trace != NULL)
+		{
+			if (trace->nscans < PBM_TRACE_MAX_IDXSCANS)
+				trace->scans[trace->nscans++] = sn;
+			else
+				trace->trunc = true;
+		}
 
 		/* high correlation: treat as sequential; otherwise assume a geometric distribution */
 		if (entry->correlation > PBM_IDX_CORRELATION_LIMIT)
@@ -675,7 +731,7 @@ pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested)
 			 * Geometric distribution: with several scans the rate of the
 			 * minimum is the sum of the individual rates.
 			 */
-			lambda += pbm_idx_est_lambda(b_idx, entry);
+			lambda += pbm_idx_est_lambda(entry);
 			has_lambda = true;
 			*requested = true;
 		}

@@ -31,9 +31,23 @@ typedef struct PbmSample
 
 /*
  * Trace of the eviction decisions (pbm_debug_trace, only for the replica test
- * T7 of the plan).  One "PBMTRACE S" line per sample taken, closed by one
- * "PBMTRACE V" line with the victim and the reason.
+ * T7 of the plan).  Every line starts with "PBMTRACE <kind> pid=<backend>".
+ * A decision is the sequence of lines of one backend that ends with a "V"
+ * line.  For each sample taken:
+ *
+ *	G   group state: cached estimate in/out, number of scans in the group
+ *	GE  one scan of the group (list element and scan entry fields) and its time
+ *	I   number of index scans of the relation
+ *	IE  one index scan entry (the fields the estimator reads)
+ *	S   the sample: tag, access statistics, trailing marker, times, estimate
+ *
+ * then "F" for samples that could not be taken at the end (pinned or reused),
+ * "K"/"P" for the victim stack, and "V" for the victim.  Doubles are printed
+ * with 17 digits, so they read back exactly.
  */
+static PbmTraceBg pbm_trbg;
+static PbmTraceIdx pbm_tridx;
+
 static void
 pbm_trace_sample(uint64 now, BufferDesc *buf, const BufferTag *tag,
 				 const PbmFreqSnap *snap, uint64 trailing,
@@ -41,10 +55,39 @@ pbm_trace_sample(uint64 now, BufferDesc *buf, const BufferTag *tag,
 				 uint64 t_freq, int naccesses, uint64 next_access,
 				 bool requested)
 {
-	elog(LOG, "PBMTRACE S now=%" PRIu64 " buf=%d tag=%u/%u/%u/%d/%u n=%d avg=%.17g last=%" PRIu64
+	const PbmTraceBg *g = &pbm_trbg;
+	const PbmTraceIdx *x = &pbm_tridx;
+
+	elog(LOG, "PBMTRACE G pid=%d buf=%d cached=%d empty=%d trunc=%d inv_in=%" PRIu64 " next_in=%" PRIu64
+		 " inv_out=%" PRIu64 " next_out=%" PRIu64 " n=%d",
+		 MyProcPid, buf->buf_id, g->cached, g->empty, g->trunc, g->invalid_at_in, g->next_access_in,
+		 g->invalid_at_out, g->next_access_out, g->nscans);
+	for (int i = 0; i < g->nscans; i++)
+	{
+		const PbmTraceScan *e = &g->scans[i];
+
+		elog(LOG, "PBMTRACE GE pid=%d buf=%d scan=%" PRIu64 " behind=%u par=%d nblocks=%u start=%u nworkers=%u chunk=%u"
+			 " nalloced=%" PRIu64 " scanned=%u speed=%.17g t=%" PRIu64,
+			 MyProcPid, buf->buf_id, e->scan_id, e->blocks_behind, e->is_parallel, e->nblocks, e->start_block,
+			 e->nworkers, e->chunk_size, e->nalloced, e->blocks_scanned, (double) e->est_speed, e->t);
+	}
+	elog(LOG, "PBMTRACE I pid=%d buf=%d trunc=%d n=%d", MyProcPid, buf->buf_id, x->trunc, x->nscans);
+	for (int i = 0; i < x->nscans; i++)
+	{
+		const PbmIdxSnap *e = &x->scans[i];
+
+		elog(LOG, "PBMTRACE IE pid=%d buf=%d scan=%" PRIu64 " nblocks=%u corr=%.17g rows=%.17g loops=%.17g apb=%.17g"
+			 " rtpb=%.17g speed=%.17g cur=%u maxprev=%u firstcur=%u cnt_loop=%" PRIu64 " cnt_key=%" PRIu64
+			 " density=%.17g total=%" PRIu64 " bucket=%" PRIu64 " bucket_cnt=%u",
+			 MyProcPid, buf->buf_id, e->scan_id, e->nblocks, e->correlation, e->plan_rows, e->plan_loops,
+			 e->accesses_per_block, e->rel_tuples_per_block, e->est_speed, e->cur_blk, e->max_blk_prev_key,
+			 e->first_blk_cur_key, e->count_this_loop, e->count_this_key, e->tuple_density, e->total_count,
+			 e->bucket_idx, e->bucket_count);
+	}
+	elog(LOG, "PBMTRACE S pid=%d now=%" PRIu64 " buf=%d tag=%u/%u/%u/%d/%u n=%d avg=%.17g last=%" PRIu64
 		 " trailing=%" PRIu64 " t_seq=%" PRIu64 " rs=%d t_idx=%" PRIu64 " ri=%d t_freq=%" PRIu64
 		 " nf=%d next=%" PRIu64 " req=%d",
-		 now, buf->buf_id,
+		 MyProcPid, now, buf->buf_id,
 		 tag->spcOid, tag->dbOid, tag->relNumber, (int) tag->forkNum, tag->blockNum,
 		 snap->n, snap->avg, snap->last, trailing,
 		 t_seq, req_seq, t_idx, req_idx, t_freq, naccesses, next_access, requested);
@@ -53,14 +96,22 @@ pbm_trace_sample(uint64 now, BufferDesc *buf, const BufferTag *tag,
 static void
 pbm_trace_victim(BufferDesc *buf, const char *reason)
 {
-	elog(LOG, "PBMTRACE V buf=%d reason=%s", buf->buf_id, reason);
+	elog(LOG, "PBMTRACE V pid=%d buf=%d reason=%s", MyProcPid, buf->buf_id, reason);
+}
+
+/* Statistics of pbm_stats() */
+static inline void
+pbm_count(pg_atomic_uint64 *counter, uint64 n)
+{
+	if (n > 0)
+		pg_atomic_fetch_add_u64(counter, n);
 }
 
 /* Victim stack traces: "K" = pushed, "P" = popped (ok) or discarded (stale) */
 static void
 pbm_trace_stack(const char *what, int buf_id, const BufferTag *tag, const char *result)
 {
-	elog(LOG, "PBMTRACE %s buf=%d tag=%u/%u/%u/%d/%u%s%s", what, buf_id,
+	elog(LOG, "PBMTRACE %s pid=%d buf=%d tag=%u/%u/%u/%d/%u%s%s", what, MyProcPid, buf_id,
 		 tag->spcOid, tag->dbOid, tag->relNumber, (int) tag->forkNum, tag->blockNum,
 		 result ? " result=" : "", result ? result : "");
 }
@@ -141,10 +192,14 @@ pbm_stack_push(PbmVictim *v, int n)
 	}
 	SpinLockRelease(&pbm->victim_lock);
 
-	if (pbm_debug_trace)
-		for (int i = 0; i < n; i++)
-			if (v[i].buf_id >= 0)
-				pbm_trace_stack("K", v[i].buf_id, &v[i].tag, NULL);
+	for (int i = 0; i < n; i++)
+	{
+		if (v[i].buf_id < 0)
+			continue;
+		pbm_count(&pbm->n_stack_pushed, 1);
+		if (pbm_debug_trace)
+			pbm_trace_stack("K", v[i].buf_id, &v[i].tag, NULL);
+	}
 }
 
 /* Pop the top entry; false if the stack is empty */
@@ -237,7 +292,11 @@ pbm_stack_get(uint64 *buf_state)
 		if (pbm_debug_trace)
 			pbm_trace_stack("P", v.buf_id, &v.tag, ok ? "ok" : "stale");
 		if (ok)
+		{
+			pbm_count(&pbm->n_ev_stack, 1);
 			return buf;
+		}
+		pbm_count(&pbm->n_stack_stale, 1);
 	}
 	return NULL;
 }
@@ -337,6 +396,7 @@ pbm_evict_sample(uint64 *buf_state)
 	int			n_selected = 0;
 	int64		pinned_streak = 0;
 	int			n_evicted = 0;
+	int			n_drawn = 0;		/* unpinned buffers drawn, for pbm_stats() */
 
 	while (n_selected < pbm_evict_num_samples)
 	{
@@ -380,6 +440,7 @@ pbm_evict_sample(uint64 *buf_state)
 			continue;
 		}
 		pinned_streak = 0;
+		n_drawn++;
 
 		/* no valid page (so no block group): just use the buffer */
 		if (!(state & BM_TAG_VALID))
@@ -389,6 +450,8 @@ pbm_evict_sample(uint64 *buf_state)
 			Assert(meta->bg == NULL);
 			old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
 			*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+			pbm_count(&pbm->n_samples, n_drawn);
+			pbm_count(&pbm->n_ev_invalid, 1);
 			if (pbm_debug_trace)
 				pbm_trace_victim(buf, "invalid");
 			return buf;
@@ -404,8 +467,10 @@ pbm_evict_sample(uint64 *buf_state)
 
 		/* times to next access; "next access" here is a time, not an instant */
 		now = pbm_now_ns();
-		bg_next_consumption = pbm_bg_time_to_next(bgdata, &requested_seq, now);
-		idx_next_consumption = pbm_idx_time_to_next(iscan, tag.blockNum, &requested_idx);
+		bg_next_consumption = pbm_bg_time_to_next(bgdata, &requested_seq, now,
+												  pbm_debug_trace ? &pbm_trbg : NULL);
+		idx_next_consumption = pbm_idx_time_to_next(iscan, tag.blockNum, &requested_idx,
+													pbm_debug_trace ? &pbm_tridx : NULL);
 		buffer_est_inter_access = pbm_buffer_est_inter_access(meta, now, &naccesses,
 															  &last_access,
 															  pbm_debug_trace ? &snap : NULL);
@@ -455,10 +520,14 @@ pbm_evict_sample(uint64 *buf_state)
 			{
 				if (pbm_evict_whole_group)
 					pbm_evict_rest_of_group(bgdata, buf);
+				pbm_count(&pbm->n_samples, n_drawn);
+				pbm_count(&pbm->n_ev_not_requested, 1);
 				if (pbm_debug_trace)
 					pbm_trace_victim(buf, "not_requested");
 				return buf;
 			}
+			if (pbm_debug_trace)
+				pbm_trace_stack("F", buf->buf_id, &tag, NULL);
 			continue;
 		}
 
@@ -503,6 +572,8 @@ pbm_evict_sample(uint64 *buf_state)
 
 				if (pbm_evict_whole_group)
 					pbm_evict_rest_of_group(bg, buf);
+				pbm_count(&pbm->n_samples, n_drawn);
+				pbm_count(&pbm->n_ev_best, 1);
 				if (pbm_debug_trace)
 					pbm_trace_victim(buf, "best");
 				return buf;
@@ -522,13 +593,18 @@ pbm_evict_sample(uint64 *buf_state)
 			}
 		}
 		else
+		{
 			UnlockBufHdr(buf);
+			if (pbm_debug_trace)
+				pbm_trace_stack("F", buf->buf_id, &samples[0].tag, NULL);
+		}
 
 		/* stacked, or pinned/reused by someone else: next best */
 		bh_pop(samples, n_selected);
 		--n_selected;
 	}
 
+	pbm_count(&pbm->n_samples, n_drawn);
 	return NULL;
 }
 
@@ -566,7 +642,12 @@ pbm_get_victim(uint64 *buf_state)
 
 		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
 			pbm_try_pin(buf, NULL, buf_state))
+		{
+			pbm_count(&pbm->n_ev_random, 1);
+			if (pbm_debug_trace)
+				pbm_trace_victim(buf, "random");
 			return buf;
+		}
 
 		if (++pinned_streak >= 2 * (int64) NBuffers)
 			elog(ERROR, "no unpinned buffers available");

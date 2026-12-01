@@ -355,6 +355,9 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	if (ngroups <= 1 || rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
 		return NULL;
 
+	/* room to remember the registration, before anything is registered */
+	pbm_registry_reserve();
+
 	if (!pbm_reserve_scan_elems(ngroups))
 		return NULL;
 
@@ -412,9 +415,11 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 			 scan->id, scan->rlocator.relNumber, startblock, nblocks, is_parallel, nworkers);
 
 	/* the scan remembers its entry and its position */
+	pbm_registry_add(PBM_REG_SCAN, scan, scan->id);
 	local->scan = scan;
 	local->last_report_time = pbm_now_ns();
 	local->last_pos = startblock;
+	local->wrapped = false;
 	pbm_bgit_init(&local->bg_it, &scan->rlocator, scan->fork);
 	local->bg_it.entry = first_seg;
 
@@ -496,8 +501,21 @@ pbm_unregister_scan(PbmLocalScan *local)
 	{
 		/* everything before last_pos was removed when the scan passed it */
 		if (scan->nblocks > 0)
-			pbm_remove_scan_range_circular(&local->bg_it, scan,
-										   PBM_BLOCK_GROUP(local->last_pos), end);
+		{
+			const BlockNumber start = PBM_BLOCK_GROUP(local->last_pos);
+
+			/*
+			 * A scan that started in the middle of the table (synchronized
+			 * scan) and has not left its first block group has start == end
+			 * and would remove nothing, although its whole range is still
+			 * registered (the original leaves these entries behind).  Only
+			 * once it wrapped around is start == end "done".
+			 */
+			if (start == end && end != upper && !local->wrapped)
+				pbm_remove_scan_range(&local->bg_it, scan, 0, upper);
+			else
+				pbm_remove_scan_range_circular(&local->bg_it, scan, start, end);
+		}
 	}
 	else if (upper > 0)
 	{
@@ -530,8 +548,43 @@ pbm_unregister_scan(PbmLocalScan *local)
 	if (pbm_debug_trace)
 		elog(LOG, "PBMTRACE UNREG id=%" PRIu64 " scanned=%u", scan->id, stats.blocks_scanned);
 
+	pbm_registry_remove(scan, scan->id);
 	pbm_free_scan(scan);
 	local->scan = NULL;
+}
+
+/*
+ * The transaction (or subtransaction) that registered the scan aborted
+ * without ending it.  The local state of the scan may be gone, so remove the
+ * scan from every block group of its relation and free its entry.  'id'
+ * tells if the entry is still the same one.
+ */
+void
+pbm_scan_abort_cleanup(PbmScan *scan, uint64 id)
+{
+	BlockNumber upper;
+
+	if (scan->id != id)
+		return;
+
+	pg_atomic_fetch_add_u64(&pbm->n_abort_cleanups, 1);
+	upper = (scan->nblocks > 0 ? PBM_BLOCK_GROUP(scan->nblocks - 1) + 1 : 0);
+	if (upper > 0)
+	{
+		PbmBgIterator it;
+
+		pbm_bgit_init(&it, &scan->rlocator, scan->fork);
+		pbm_remove_scan_range(&it, scan, 0, upper);
+	}
+
+#ifdef USE_ASSERT_CHECKING
+	pbm_assert_scan_unregistered(scan);
+#endif
+
+	if (pbm_debug_trace)
+		elog(LOG, "PBMTRACE UNREG id=%" PRIu64 " aborted", id);
+
+	pbm_free_scan(scan);
 }
 
 /*
@@ -557,7 +610,10 @@ pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos)
 	if (pos > local->last_pos)
 		blocks = pos - local->last_pos;
 	else
+	{
 		blocks = pos + scan->nblocks - local->last_pos;	/* wrapped around to the start */
+		local->wrapped = true;
+	}
 	local->last_report_time = cur_time;
 	local->last_pos = pos;
 
@@ -736,6 +792,8 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP || nblocks == 0)
 		return;
 
+	pbm_registry_reserve();
+
 	if (parallel)
 		it = tbm_begin_iterate(tbm, dsa, tbm_prepare_shared_iterate(tbm));
 	else
@@ -836,6 +894,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 		elog(LOG, "PBMTRACE REG id=%" PRIu64 " rel=%u start=0 nblocks=%u bitmap_groups=%d",
 			 scan->id, scan->rlocator.relNumber, nblocks, len);
 
+	pbm_registry_add(PBM_REG_SCAN, scan, scan->id);
 	local->scan = scan;
 	local->last_pos = 0;
 	local->last_report_time = pbm_now_ns();
@@ -898,7 +957,7 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
  * stored in blocks, by the block group shift once more here; we keep it.
  */
 static uint64
-pbm_scan_time_to_next(const PbmScanListElem *elem)
+pbm_scan_time_to_next(const PbmScanListElem *elem, PbmTraceScan *tr)
 {
 	PbmScan    *s = elem->scan;
 	const BlockNumber blocks_behind = PBM_GROUP_TO_FIRST_BLOCK(elem->blocks_behind);
@@ -942,6 +1001,21 @@ pbm_scan_time_to_next(const PbmScanListElem *elem)
 		res = (long) ((float) blocks_remaining / worker_speed);
 	}
 
+	if (tr != NULL)
+	{
+		tr->scan_id = s->id;
+		tr->blocks_behind = elem->blocks_behind;
+		tr->is_parallel = s->is_parallel;
+		tr->nblocks = s->nblocks;
+		tr->start_block = s->start_block;
+		tr->nworkers = s->nworkers;
+		tr->chunk_size = s->chunk_size;
+		tr->nalloced = nalloced;
+		tr->blocks_scanned = stats.blocks_scanned;
+		tr->est_speed = stats.est_speed;
+		tr->t = (uint64) res;
+	}
+
 	return (uint64) res;
 }
 
@@ -951,7 +1025,7 @@ pbm_scan_time_to_next(const PbmScanListElem *elem)
  * *requested tells whether any scan wants the group.
  */
 uint64
-pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now)
+pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now, PbmTraceBg *trace)
 {
 	uint64		min_next_access = PBM_NOT_REQUESTED;
 	slist_iter	iter;
@@ -965,8 +1039,16 @@ pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now)
 	/* a recent enough cached estimate is used directly */
 	invalid_at = pg_atomic_read_u64(&bg->est_invalid_at);
 	next_access = pg_atomic_read_u64(&bg->est_next_access);
+	if (trace != NULL)
+	{
+		memset(trace, 0, offsetof(PbmTraceBg, scans));
+		trace->invalid_at_in = invalid_at;
+		trace->next_access_in = next_access;
+	}
 	if (now <= invalid_at)
 	{
+		if (trace != NULL)
+			trace->cached = true;
 		*requested = (next_access != PBM_NOT_REQUESTED);
 		if (next_access <= now)
 			return 1;
@@ -979,13 +1061,25 @@ pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now)
 	if (slist_is_empty(&bg->scans_list))
 	{
 		SpinLockRelease(&bg->scan_lock);
+		if (trace != NULL)
+			trace->empty = true;
 		return PBM_NOT_REQUESTED;
 	}
 
 	slist_foreach(iter, &bg->scans_list)
 	{
 		PbmScanListElem *elem = slist_container(PbmScanListElem, snode, iter.cur);
-		const uint64 t = pbm_scan_time_to_next(elem);
+		PbmTraceScan *te = NULL;
+		uint64		t;
+
+		if (trace != NULL)
+		{
+			if (trace->nscans < PBM_TRACE_MAX_SCANS)
+				te = &trace->scans[trace->nscans++];
+			else
+				trace->trunc = true;
+		}
+		t = pbm_scan_time_to_next(elem, te);
 
 		if (t != PBM_NOT_REQUESTED && t < min_next_access)
 		{
@@ -1004,6 +1098,12 @@ pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now)
 		pg_atomic_write_u64(&bg->est_next_access, now + min_next_access);
 
 	pg_atomic_write_u64(&bg->est_invalid_at, now + pbm_bg_naest_max_age_ns);
+
+	if (trace != NULL)
+	{
+		trace->next_access_out = *requested ? now + min_next_access : PBM_NOT_REQUESTED;
+		trace->invalid_at_out = now + pbm_bg_naest_max_age_ns;
+	}
 
 	return min_next_access;
 }

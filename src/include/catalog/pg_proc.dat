@@ -12662,4 +12662,10 @@
   proname => 'pbm_check_invariants', provolatile => 'v', prorettype => 'int8',
   proargtypes => '', prosrc => 'pbm_check_invariants' },
 
+{ oid => '8231', descr => 'PBM: counters of the eviction and of the scan maps',
+  proname => 'pbm_stats', prorows => '20', proretset => 't', provolatile => 'v',
+  prorettype => 'record', proargtypes => '',
+  proallargtypes => '{text,int8}', proargmodes => '{o,o}',
+  proargnames => '{name,value}', prosrc => 'pbm_stats' },
+
 ]

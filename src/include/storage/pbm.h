@@ -101,6 +101,7 @@ typedef struct PbmLocalScan
 	struct PbmScan *scan;		/* NULL = not registered */
 	uint64		last_report_time;
 	BlockNumber last_pos;
+	bool		wrapped;		/* the scan went around to the start of the table */
 	PbmBgIterator bg_it;
 
 	/* bitmap scans only: the groups of the bitmap and the current one */

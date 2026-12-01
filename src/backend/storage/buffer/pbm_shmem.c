@@ -147,6 +147,16 @@ PbmShmemInit(void *arg)
 	/* Overflow block group */
 	pbm_init_block_group(&pbm->overflow_group);
 	pg_atomic_init_u64(&pbm->n_bg_overflow, 0);
+	pg_atomic_init_u64(&pbm->n_samples, 0);
+	pg_atomic_init_u64(&pbm->n_ev_invalid, 0);
+	pg_atomic_init_u64(&pbm->n_ev_not_requested, 0);
+	pg_atomic_init_u64(&pbm->n_ev_best, 0);
+	pg_atomic_init_u64(&pbm->n_ev_stack, 0);
+	pg_atomic_init_u64(&pbm->n_ev_random, 0);
+	pg_atomic_init_u64(&pbm->n_stack_pushed, 0);
+	pg_atomic_init_u64(&pbm->n_stack_stale, 0);
+	pg_atomic_init_u64(&pbm->n_abort_cleanups, 0);
+	pbm->nidxscans_used = 0;
 
 	/* Victim stack */
 	SpinLockInit(&pbm->victim_lock);
@@ -297,6 +307,8 @@ pbm_alloc_idxscan(void)
 	}
 	else if (pbm->idxscan_next_unused < pbm_max_concurrent_idx_scans)
 		s = (PbmIdxScan *) (pbm_idxscans + (Size) pbm->idxscan_next_unused++ * pbm->idxscan_stride);
+	if (s != NULL)
+		pbm->nidxscans_used++;
 	SpinLockRelease(&pbm->idxscan_pool_lock);
 
 	return s;
@@ -311,5 +323,6 @@ pbm_free_idxscan(PbmIdxScan *stats)
 	SpinLockAcquire(&pbm->idxscan_pool_lock);
 	stats->next_free = pbm->idxscan_free_head;
 	pbm->idxscan_free_head = idx;
+	pbm->nidxscans_used--;
 	SpinLockRelease(&pbm->idxscan_pool_lock);
 }

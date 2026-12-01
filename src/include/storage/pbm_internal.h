@@ -311,6 +311,18 @@ typedef struct PbmShared
 	PbmBlockGroup overflow_group;
 	pg_atomic_uint64 n_bg_overflow;
 
+	/* counters of pbm_stats() (only updated when pbm_enabled) */
+	pg_atomic_uint64 n_samples;			/* buffers sampled (unpinned draws) */
+	pg_atomic_uint64 n_ev_invalid;		/* victims without a valid page */
+	pg_atomic_uint64 n_ev_not_requested;	/* first unrequested sample */
+	pg_atomic_uint64 n_ev_best;			/* best sample */
+	pg_atomic_uint64 n_ev_stack;		/* taken from the victim stack */
+	pg_atomic_uint64 n_ev_random;		/* random buffer (no sample usable) */
+	pg_atomic_uint64 n_stack_pushed;
+	pg_atomic_uint64 n_stack_stale;		/* stacked buffers found pinned/reused */
+	pg_atomic_uint64 n_abort_cleanups;	/* scans dropped by an aborted transaction */
+	int32		nidxscans_used;			/* idxscan_pool_lock */
+
 	/* victim stack */
 	slock_t		victim_lock;
 	int32		nvictims;
@@ -411,12 +423,90 @@ extern uint64 pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now,
 										  int *n_accesses, uint64 *last_access,
 										  PbmFreqSnap *snap);
 
+/*
+ * Inputs and outputs of the estimators, recorded when pbm_debug_trace is on
+ * (the replica test T7 of the plan feeds them to the original functions).
+ * Fixed size: the estimators must not allocate memory while holding a lock.
+ */
+#define PBM_TRACE_MAX_SCANS		64
+#define PBM_TRACE_MAX_IDXSCANS	16
+
+typedef struct PbmTraceScan
+{
+	uint64		scan_id;
+	uint32		blocks_behind;	/* as stored in the list element (in groups) */
+	bool		is_parallel;
+	uint32		nblocks;
+	uint32		start_block;
+	uint32		nworkers;
+	uint32		chunk_size;
+	uint64		nalloced;
+	uint32		blocks_scanned;
+	float		est_speed;
+	uint64		t;				/* result of the element */
+} PbmTraceScan;
+
+typedef struct PbmTraceBg
+{
+	bool		cached;			/* the cached estimate was used */
+	bool		empty;			/* no scans in the group */
+	bool		trunc;			/* more scans than PBM_TRACE_MAX_SCANS */
+	uint64		invalid_at_in;
+	uint64		next_access_in;
+	uint64		invalid_at_out;	/* what was cached (when not cached) */
+	uint64		next_access_out;
+	int			nscans;
+	PbmTraceScan scans[PBM_TRACE_MAX_SCANS];
+} PbmTraceBg;
+
+/* Snapshot of the fields of an index scan entry that the estimators read */
+typedef struct PbmIdxSnap
+{
+	uint64		scan_id;
+	uint32		nblocks;
+	double		correlation;
+	double		plan_rows;
+	double		plan_loops;
+	double		accesses_per_block;
+	double		rel_tuples_per_block;
+	double		est_speed;
+	uint32		cur_blk;
+	uint32		max_blk_prev_key;
+	uint32		first_blk_cur_key;
+	uint64		count_this_loop;
+	uint64		count_this_key;
+	double		tuple_density;
+	uint64		total_count;
+	uint64		bucket_idx;		/* index of the bucket of the block */
+	uint32		bucket_count;	/* counts[bucket_idx] (only with pbm_idx_scan_num_counts > 0) */
+} PbmIdxSnap;
+
+typedef struct PbmTraceIdx
+{
+	bool		trunc;
+	int			nscans;
+	PbmIdxSnap	scans[PBM_TRACE_MAX_IDXSCANS];
+} PbmTraceIdx;
+
 /* pbm_scan.c */
-extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now);
+extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now,
+								  PbmTraceBg *trace);
 
 /* pbm_index.c */
 extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);
-extern uint64 pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested);
+extern uint64 pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested,
+								   PbmTraceIdx *trace);
+
+/* pbm_scan.c, pbm_index.c: cleanup of an entry left over by an aborted transaction */
+extern void pbm_scan_abort_cleanup(PbmScan *scan, uint64 id);
+extern void pbm_idx_abort_cleanup(PbmIdxScan *stats, uint64 id);
+
+/* pbm.c: registry of the scans this backend has registered */
+#define PBM_REG_SCAN	0
+#define PBM_REG_IDX		1
+extern void pbm_registry_reserve(void);
+extern void pbm_registry_add(int kind, void *ptr, uint64 id);
+extern void pbm_registry_remove(void *ptr, uint64 id);
 
 /* pbm_shmem.c */
 extern PbmScanListElem *pbm_alloc_scan_elem(void);
