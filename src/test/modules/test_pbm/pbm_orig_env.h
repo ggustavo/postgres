@@ -180,7 +180,11 @@ typedef struct IndexScanStatsEntry
 	double		tuple_density;
 	double		est_speed;
 	uint64		trailing_delay;
-	uint16		counts[1];		/* pbm_idx_scan_num_counts > 0 is not supported by the replay */
+	/* position reports (pbm_orig_report.c); the replay does not use them */
+	slock_t		stats_lock;
+	unsigned long last_stats_update_t;
+	uint64		last_stats_update_count;
+	uint16		counts[64];		/* pbm_idx_scan_num_counts <= 64 */
 } IndexScanStatsEntry;
 
 typedef struct IndexScanHashEntry

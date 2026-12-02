@@ -433,7 +433,7 @@ pbm_report_index_position(IndexScanDesc scandesc)
 	{
 		BlockNumber prev = pg_atomic_exchange_u32(&stats->cur_blk, blk);
 
-		if (blk < prev)
+		if (pbm_idx_new_key(blk, prev))
 		{
 			BlockNumber prev_first;
 			uint64		prev_count;
@@ -442,18 +442,14 @@ pbm_report_index_position(IndexScanDesc scandesc)
 			/* a new key: track the previous block range */
 			pg_atomic_write_u32(&stats->max_blk_prev_key, prev);
 			prev_first = pg_atomic_exchange_u32(&stats->first_blk_cur_key, blk);
-			prev_range = (prev - prev_first) + 1;
+			prev_range = pbm_idx_prev_range(prev, prev_first);
 			prev_count = pg_atomic_exchange_u64(&stats->count_this_key, 0);
 
 			if (prev_count > 4)
 			{
-				double		prev_density = (double) prev_count / (double) prev_range;
 				double		density = pbm_u64_to_double(pg_atomic_read_u64(&stats->tuple_density));
 
-				if (density == 0.)
-					density = prev_density;
-				else
-					density = density * 0.8 + prev_density * 0.2;
+				density = pbm_idx_density(density, prev_count, prev_range);
 				pg_atomic_write_u64(&stats->tuple_density, pbm_double_to_u64(density));
 			}
 		}
@@ -465,7 +461,7 @@ pbm_report_index_position(IndexScanDesc scandesc)
 	 * Update the speed estimate every 512 tuples, and at tuples 10 and 100
 	 * at the start of the scan.
 	 */
-	if (cur_cnt % 512 == 0 || cur_cnt == 100 || cur_cnt == 10)
+	if (pbm_idx_speed_due(cur_cnt))
 	{
 		SpinLockAcquire(&stats->stats_lock);
 		if (cur_cnt > stats->last_stats_update_count)
@@ -475,7 +471,7 @@ pbm_report_index_position(IndexScanDesc scandesc)
 			uint64		tuples_elapsed = cur_cnt - stats->last_stats_update_count;
 
 			pg_atomic_write_u64(&stats->est_speed,
-								pbm_double_to_u64((double) tuples_elapsed / (double) t_elapsed));
+								pbm_double_to_u64(pbm_idx_speed(tuples_elapsed, t_elapsed)));
 			stats->last_stats_update_count = cur_cnt;
 			stats->last_stats_update_t = t;
 		}

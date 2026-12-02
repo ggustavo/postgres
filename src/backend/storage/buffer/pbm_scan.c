@@ -669,54 +669,39 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 	PbmScan    *scan = pbscan->pbm_scan;
 	const bool	is_leader = (local->scan != NULL);
 	BlockNumber nblocks;
-	BlockNumber last_in_rel;
 	BlockNumber last_reported;
 	BlockNumber blocks_elapsed;
-	BlockNumber lo,
+	uint32		lo,
 				hi;
 	uint64		cur_time;
-	uint64		t_elapsed;
+	float		delta_speed;
+	bool		speed_changed;
 
 	if (scan == NULL || scan->id != pbscan->pbm_scan_id)
 		return;
 
 	nblocks = scan->nblocks;
-	last_in_rel = PBM_BLOCK_GROUP(nblocks - 1) + 1;
 
 	cur_time = pbm_now_ns();
-	t_elapsed = cur_time - pw->pbm_last_report_time;
 
-	last_reported = pw->pbm_last_reported_pos;
-	blocks_elapsed = ++pw->pbm_scanned_since_last_report;
-
-	/* update the participant's data */
-	pw->pbm_last_report_time = cur_time;
-	pw->pbm_last_reported_pos = new_page;
-	pw->pbm_scanned_since_last_report = 0;
+	/* update the participant's data and decide about its speed */
+	speed_changed = pbm_par_worker_report(&pw->pbm_last_reported_pos,
+										  &pw->pbm_scanned_since_last_report,
+										  &pw->pbm_last_report_time,
+										  &pw->pbm_worker_speed,
+										  cur_time, new_page,
+										  &last_reported, &blocks_elapsed,
+										  &delta_speed);
 
 	/* total number of blocks scanned so far */
 	pg_atomic_fetch_add_u32(&pbscan->pbm_nscanned, blocks_elapsed);
 
-	/* update the speed of this participant only if enough blocks have passed */
-	if (blocks_elapsed >= (1 << PBM_BLOCK_GROUP_SHIFT))
+	if (speed_changed)
 	{
-		float		speed = (float) blocks_elapsed / (float) t_elapsed;
-		float		old_speed = pw->pbm_worker_speed;
-
-		/* only update the overall speed if it changed at least 10% */
-		float		rel_diff = (old_speed == 0.0f ? 0.f : (speed - old_speed) / old_speed);
-
-		if (old_speed == 0.0f || rel_diff > 0.1 || rel_diff < -0.1)
-		{
-			float		delta_speed = speed - old_speed;
-
-			pw->pbm_worker_speed = speed;
-
-			/* the overall speed is the sum of the participants' */
-			SpinLockAcquire(&pbscan->pbm_speed_lk);
-			pbscan->pbm_est_scan_speed += delta_speed;
-			SpinLockRelease(&pbscan->pbm_speed_lk);
-		}
+		/* the overall speed is the sum of the participants' */
+		SpinLockAcquire(&pbscan->pbm_speed_lk);
+		pbscan->pbm_est_scan_speed += delta_speed;
+		SpinLockRelease(&pbscan->pbm_speed_lk);
 	}
 
 	/* the leader also publishes the statistics of the scan */
@@ -725,10 +710,9 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 		uint64		nalloced = pg_atomic_read_u64(&pbscan->phs_nallocated);
 		PbmScanStats stats;
 
-		stats.est_speed = pbscan->pbm_est_scan_speed;
 		stats.blocks_scanned = pg_atomic_read_u32(&pbscan->pbm_nscanned);
-		if (stats.est_speed == 0.f)
-			stats.est_speed = pbm_u32_to_float(pg_atomic_read_u32(&pbm->initial_est_speed));
+		stats.est_speed = pbm_par_leader_speed(pbscan->pbm_est_scan_speed,
+											   pbm_u32_to_float(pg_atomic_read_u32(&pbm->initial_est_speed)));
 		pbm_scan_stats_write(scan, stats);
 
 		pg_atomic_write_u64(&scan->nalloced, nalloced);
@@ -737,22 +721,9 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 
 	/*
 	 * Remove the scan from the block groups passed: blocks
-	 * [last_reported, cur_page].  A group can be split between two chunks:
-	 * leave it to the participant that has its first block, unless the
-	 * previous report ended in the middle of it.
+	 * [last_reported, cur_page].
 	 */
-	lo = PBM_BLOCK_GROUP(last_reported);
-	if (last_reported != PBM_GROUP_TO_FIRST_BLOCK(lo))
-	{
-		lo += 1;
-
-		/* wrap around */
-		if (lo >= last_in_rel)
-			lo = 0;
-	}
-
-	/* + 1 because the range is open at the end */
-	hi = PBM_BLOCK_GROUP(cur_page) + 1;
+	pbm_par_removal_range(last_reported, cur_page, nblocks, &lo, &hi);
 
 	pbm_remove_scan_range_circular(&local->bg_it, scan, lo, hi);
 }
@@ -923,22 +894,18 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
 	Assert(scan != NULL);
 
 	/* still in the first group of the bitmap: nothing has been passed yet */
-	if (local->bm_len == 0 || bg == local->bm_groups[0].group)
+	if (pbm_bitmap_nothing_passed(local->bm_groups, local->bm_len, bg))
 		return;
 
 	cur_time = pbm_now_ns();
 	elapsed = cur_time - local->last_report_time;
 
 	/* number of blocks that have been passed */
-	while (i < local->bm_len && bg > local->bm_groups[i].group)
-	{
-		cnt += local->bm_groups[i].nblocks;
-		i += 1;
-	}
+	i = pbm_bitmap_passed(local->bm_groups, local->bm_len, i, bg, &cnt);
 
 	stats = pbm_scan_stats_read(scan);
 	stats.blocks_scanned += cnt;
-	stats.est_speed = (float) cnt / (float) elapsed;
+	stats.est_speed = pbm_scan_speed(cnt, elapsed);
 	pbm_scan_stats_write(scan, stats);
 
 	local->last_report_time = cur_time;

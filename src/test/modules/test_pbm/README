@@ -24,3 +24,15 @@ Unit test of the updates (R2-G5): test_pbm_replay --unit runs the original
 update_buffer_recent_access() and update_scan_speed_estimate() (pbm_orig_update.c,
 copied unchanged) and the inline functions of storage/pbm_update.h that the server
 uses, on the same random sequences, and requires bit-for-bit equal results.
+
+The stack of empty buffers (pbm_empty_stack): buffers taken from it are not
+sampling decisions; the trace marks them "PBMTRACE E" and the replay ignores
+them (it prints how many).
+
+Unit test of the position reports (R5b): test_pbm_replay --unit also runs the
+reports of index, bitmap and parallel sequential scans of the original
+(pbm_orig_report.c, copied unchanged) and the inline functions of
+storage/pbm_update.h that the server runs on the same random sequences
+(pbm_unit_scans.c), and requires equal results bit for bit.  The atomics and
+locks that the port wraps around the arithmetic are not covered.
+

@@ -20,6 +20,7 @@
 
 #include "common/relpath.h"
 #include "storage/block.h"
+#include "storage/pbm_update.h"
 #include "storage/relfilelocator.h"
 #include "utils/relcache.h"
 
@@ -96,13 +97,6 @@ typedef struct PbmBgIterator
 	uint32		seg;
 	struct PbmBgSegment *entry;
 } PbmBgIterator;
-
-/* Bitmap scans: block groups the bitmap will visit, with the number of blocks in each */
-typedef struct PbmBmGroup
-{
-	uint32		group;
-	uint32		nblocks;
-} PbmBmGroup;
 
 typedef struct PbmLocalScan
 {

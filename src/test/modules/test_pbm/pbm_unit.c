@@ -76,6 +76,7 @@ same_float(float a, float b)
 }
 
 extern int	pbm_unit_test(void);
+extern long pbm_unit_scan_reports(void);
 
 int
 pbm_unit_test(void)
@@ -167,6 +168,9 @@ pbm_unit_test(void)
 
 	printf("unit test: %ld access updates in 10000 sequences, %ld speed updates, %ld mismatches\n",
 		   naccess, nspeed, nfail);
+
+	/* ---- position reports of index, bitmap and parallel scans (R5b) ---- */
+	nfail += pbm_unit_scan_reports();
 	printf("%s\n", nfail == 0 ? "unit test: PASS" : "unit test: FAIL");
 	return nfail == 0 ? 0 : 1;
 }
