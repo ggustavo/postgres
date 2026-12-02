@@ -440,7 +440,8 @@ void
 pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 					  PbmLocalScan *local)
 {
-	(void) pbm_register_common(rel, startblock, nblocks, false, 0, local);
+	if (pbm_register_common(rel, startblock, nblocks, false, 0, local) != NULL)
+		pbm_val_add(PBMV_REG_SEQ, 1);	/* EXP-08-PBM-VALIDADE */
 }
 
 /*
@@ -460,6 +461,10 @@ pbm_register_parallel_seq_scan(Relation rel, struct ParallelBlockTableScanDescDa
 	if (pbscan->phs_numblock != InvalidBlockNumber)
 		return;
 
+	/* EXP-08-PBM-VALIDADE: C3 (a), the original registers with the start block unset */
+	if (pbscan->phs_startblock == InvalidBlockNumber)
+		pbm_val_add(PBMV_C3_PAR_STARTBLOCK_UNSET, 1);
+
 	table_block_parallelscan_startblock_init(rel, &tmp, pbscan,
 											 InvalidBlockNumber, InvalidBlockNumber);
 
@@ -467,6 +472,12 @@ pbm_register_parallel_seq_scan(Relation rel, struct ParallelBlockTableScanDescDa
 							   true, nworkers + 1, local);
 	if (scan == NULL)
 		return;
+
+	/* EXP-08-PBM-VALIDADE: C3 (b), the original does not zero these on a rescan */
+	pbm_val_add(PBMV_C3_PAR_REGS, 1);
+	pbm_val_add(PBMV_REG_PAR_SEQ, 1);
+	if (pg_atomic_read_u32(&pbscan->pbm_nscanned) != 0 || pbscan->pbm_est_scan_speed != 0.0f)
+		pbm_val_add(PBMV_C3_PAR_RESET_NONZERO, 1);
 
 	/* a new scan: the progress and the speed start from zero */
 	pg_atomic_write_u32(&pbscan->pbm_nscanned, 0);
@@ -504,6 +515,8 @@ pbm_unregister_scan(PbmLocalScan *local)
 	}
 	else if (!scan->is_parallel)
 	{
+		pbm_val_add(PBMV_C7_SEQ_UNREGS, 1);	/* EXP-08-PBM-VALIDADE */
+
 		/* everything before last_pos was removed when the scan passed it */
 		if (scan->nblocks > 0)
 		{
@@ -517,7 +530,10 @@ pbm_unregister_scan(PbmLocalScan *local)
 			 * once it wrapped around is start == end "done".
 			 */
 			if (start == end && end != upper && !local->wrapped)
+			{
+				pbm_val_add(PBMV_C7_MIDTABLE_NOWRAP, 1);	/* EXP-08-PBM-VALIDADE: C7 acts */
 				pbm_remove_scan_range(&local->bg_it, scan, 0, upper);
+			}
 			else
 				pbm_remove_scan_range_circular(&local->bg_it, scan, start, end);
 		}
@@ -573,6 +589,7 @@ pbm_scan_abort_cleanup(PbmScan *scan, uint64 id)
 		return;
 
 	pg_atomic_fetch_add_u64(&pbm->n_abort_cleanups, 1);
+	pbm_val_add(PBMV_E1_SCAN_CLEANUPS, 1);	/* EXP-08-PBM-VALIDADE */
 	upper = (scan->nblocks > 0 ? PBM_BLOCK_GROUP(scan->nblocks - 1) + 1 : 0);
 	if (upper > 0)
 	{
@@ -874,6 +891,8 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	local->bm_groups = vec;
 	local->bm_len = len;
 	local->bm_idx = 0;
+
+	pbm_val_add(PBMV_REG_BITMAP, 1);	/* EXP-08-PBM-VALIDADE */
 }
 
 /*

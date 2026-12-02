@@ -53,6 +53,66 @@ extern PGDLLIMPORT uint64 pbm_bg_naest_max_age_ns;
 
 extern void assign_pbm_bg_naest_max_age(double newval, void *extra);
 
+/*
+ * EXP-08-PBM-VALIDADE (test version only, never part of the baseline):
+ * counters that only observe.  They change no decision of the PBM.  They are
+ * read with pbm_validade_stats().  Updated only when pbm_enabled is on.
+ */
+typedef enum PbmValId
+{
+	PBMV_E1_SCAN_CLEANUPS,		/* E1: seq/bitmap scans dropped by an aborted transaction */
+	PBMV_E1_IDX_CLEANUPS,		/* E1: index scans dropped by an aborted transaction */
+	PBMV_C7_SEQ_UNREGS,			/* non-parallel scans unregistered (seq and bitmap included) */
+	PBMV_C7_MIDTABLE_NOWRAP,	/* C7: started mid-table, did not leave the first group: whole range removed */
+	PBMV_C3_PAR_REGS,			/* C3: parallel seq scans registered */
+	PBMV_C3_PAR_STARTBLOCK_UNSET,	/* C3(a): start block still unset at registration (the original registers it unset) */
+	PBMV_C3_PAR_RESET_NONZERO,	/* C3(b): progress or speed of an earlier run was not zero at registration */
+	PBMV_N8_IDX_PAR_INIT,		/* N8: index_parallelscan_initialize() calls (pbm_stats zeroed) */
+	PBMV_N8_IDX_PAR_LOOKUP_NULL,	/* N8: parallel index report where the leader did not register (original: uninitialized pointer) */
+	PBMV_N8_IDX_PAR_LOOKUP_OK,	/* parallel index reports with the entry registered */
+	PBMV_REG_SEQ,
+	PBMV_REG_PAR_SEQ,
+	PBMV_REG_BITMAP,
+	PBMV_REG_IDX,
+	PBMV_REG_IDX_PAR,
+	PBMV_TR_ROUNDS,				/* eviction rounds by sampling */
+	PBMV_TR_SAMPLES,			/* samples evaluated (valid page) */
+	PBMV_TR_SAMPLES_TRAILING,	/* samples that take the trailing branch */
+	PBMV_TR_SAMPLES_TRAILING_CHANGED,	/* ... and the trailing value lowered the estimate or made it "requested" */
+	PBMV_TR_ROUNDS_TRAILING,	/* rounds with at least one trailing sample */
+	PBMV_EMPTY_ALLOC_COLLISION,	/* empty buffer origin: BufferAlloc collision */
+	PBMV_EMPTY_EXTEND_COLLISION,	/* ExtendBufferedRelShared collision */
+	PBMV_EMPTY_INVALIDATE,		/* InvalidateBuffer */
+	PBMV_EMPTY_START,			/* buffers empty at start */
+	PBMV_NCOUNTERS
+} PbmValId;
+
+/*
+ * T3: distance in blocks from the head of the read-ahead (the farthest block
+ * pinned) to (a) the block the scan consumed and (b) the position the scan
+ * reported; (c) the depth: number of blocks the read stream holds ahead of the
+ * consumed one, counted in blocks of the stream (not in table distance, which
+ * parallel scans inflate by jumping to the next chunk).  Histograms of 21 log2 buckets (bucket 0: d = 0; bucket k: d in
+ * [2^(k-1), 2^k - 1]; bucket 20: d >= 2^19), plus n, sum, max, neg (head
+ * behind the reference, not counted) and inv (no head: the stream already
+ * reached the end of the scan, not counted).  Kinds: serial seq, parallel seq,
+ * bitmap.
+ */
+#define PBMV_T3_KINDS 3
+#define PBMV_T3_NBUCKETS 21
+#define PBMV_T3_STRIDE (PBMV_T3_NBUCKETS + 5)
+#define PBMV_T3_N		PBMV_T3_NBUCKETS
+#define PBMV_T3_SUM		(PBMV_T3_NBUCKETS + 1)
+#define PBMV_T3_MAX		(PBMV_T3_NBUCKETS + 2)
+#define PBMV_T3_NEG		(PBMV_T3_NBUCKETS + 3)
+#define PBMV_T3_INV		(PBMV_T3_NBUCKETS + 4)
+#define PBMV_T3_REFS 3			/* consumed block, reported position, depth in stream blocks */
+#define PBMV_T3_TOTAL	(PBMV_T3_KINDS * PBMV_T3_REFS * PBMV_T3_STRIDE)
+
+extern void pbm_val_add(PbmValId id, uint64 n);
+extern void pbm_val_t3(int kind, BlockNumber head, BlockNumber consumed,
+					   BlockNumber reported, BlockNumber nblocks, uint32 depth);
+
 struct BufferDesc;
 
 /*

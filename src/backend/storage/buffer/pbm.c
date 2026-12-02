@@ -18,6 +18,7 @@
 #include "access/xact.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "port/pg_bitutils.h"
 #include "storage/pbm_internal.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
@@ -585,6 +586,186 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "index_relation_overflows", pg_atomic_read_u64(&pbm->n_idxrel_overflow));
 	pbm_stats_row(rsinfo, "index_relations_used",
 				  pbm_idxrel_map ? hash_get_num_entries(pbm_idxrel_map) : 0);
+
+	return (Datum) 0;
+}
+
+/*-------------------------------------------------------------------------
+ * EXP-08-PBM-VALIDADE: observation counters (test version only).  They read
+ * and write nothing that a decision uses.
+ *-------------------------------------------------------------------------
+ */
+
+void
+pbm_val_add(PbmValId id, uint64 n)
+{
+	if (!pbm_enabled || pbm == NULL)
+		return;
+	pg_atomic_fetch_add_u64(&pbm->val[id], n);
+}
+
+/* distance from 'ref' forward to 'head'; false if head is behind (no wrap) */
+static inline bool
+pbm_t3_dist(BlockNumber head, BlockNumber ref, BlockNumber nblocks, uint64 *d)
+{
+	if (head >= ref)
+		*d = head - ref;
+	else if (nblocks > 0 && ref < nblocks)
+		*d = (uint64) head + nblocks - ref;	/* the scan wrapped around the table */
+	else
+		return false;
+	return true;
+}
+
+static void
+pbm_t3_add(int slot_base, uint64 d)
+{
+	int			bucket = (d == 0) ? 0 : Min(1 + pg_leftmost_one_pos64(d), PBMV_T3_NBUCKETS - 1);
+	uint64		cur;
+
+	pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + slot_base + bucket], 1);
+	pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + slot_base + PBMV_T3_N], 1);
+	pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + slot_base + PBMV_T3_SUM], d);
+
+	cur = pg_atomic_read_u64(&pbm->val[PBMV_NCOUNTERS + slot_base + PBMV_T3_MAX]);
+	while (d > cur &&
+		   !pg_atomic_compare_exchange_u64(&pbm->val[PBMV_NCOUNTERS + slot_base + PBMV_T3_MAX],
+										   &cur, d))
+		;
+}
+
+/*
+ * One sample: the scan consumed block 'consumed', its last reported position
+ * is 'reported', and the farthest block pinned by its read stream is 'head'.
+ * nblocks = 0: no wrap (bitmap scans, ascending).
+ */
+void
+pbm_val_t3(int kind, BlockNumber head, BlockNumber consumed,
+		   BlockNumber reported, BlockNumber nblocks, uint32 depth)
+{
+	uint64		d;
+	int			base_cons = (kind * PBMV_T3_REFS) * PBMV_T3_STRIDE;
+	int			base_rep = (kind * PBMV_T3_REFS + 1) * PBMV_T3_STRIDE;
+	int			base_depth = (kind * PBMV_T3_REFS + 2) * PBMV_T3_STRIDE;
+
+	if (!pbm_enabled || pbm == NULL)
+		return;
+
+	/* depth in blocks of the stream: always known */
+	pbm_t3_add(base_depth, depth);
+
+	if (head == InvalidBlockNumber)
+	{
+		pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + base_cons + PBMV_T3_INV], 1);
+		pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + base_rep + PBMV_T3_INV], 1);
+		return;
+	}
+
+	if (consumed != InvalidBlockNumber)
+	{
+		if (pbm_t3_dist(head, consumed, nblocks, &d))
+			pbm_t3_add(base_cons, d);
+		else
+			pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + base_cons + PBMV_T3_NEG], 1);
+	}
+	if (reported != InvalidBlockNumber)
+	{
+		if (pbm_t3_dist(head, reported, nblocks, &d))
+			pbm_t3_add(base_rep, d);
+		else
+			pg_atomic_fetch_add_u64(&pbm->val[PBMV_NCOUNTERS + base_rep + PBMV_T3_NEG], 1);
+	}
+}
+
+static const char *const pbm_val_names[PBMV_NCOUNTERS] = {
+	[PBMV_E1_SCAN_CLEANUPS] = "e1_scan_cleanups",
+	[PBMV_E1_IDX_CLEANUPS] = "e1_idx_cleanups",
+	[PBMV_C7_SEQ_UNREGS] = "c7_seq_unregs",
+	[PBMV_C7_MIDTABLE_NOWRAP] = "c7_midtable_nowrap",
+	[PBMV_C3_PAR_REGS] = "c3_par_regs",
+	[PBMV_C3_PAR_STARTBLOCK_UNSET] = "c3_par_startblock_unset",
+	[PBMV_C3_PAR_RESET_NONZERO] = "c3_par_reset_nonzero",
+	[PBMV_N8_IDX_PAR_INIT] = "n8_idx_par_init",
+	[PBMV_N8_IDX_PAR_LOOKUP_NULL] = "n8_idx_par_lookup_null",
+	[PBMV_N8_IDX_PAR_LOOKUP_OK] = "n8_idx_par_lookup_ok",
+	[PBMV_REG_SEQ] = "reg_seq",
+	[PBMV_REG_PAR_SEQ] = "reg_par_seq",
+	[PBMV_REG_BITMAP] = "reg_bitmap",
+	[PBMV_REG_IDX] = "reg_idx",
+	[PBMV_REG_IDX_PAR] = "reg_idx_par",
+	[PBMV_TR_ROUNDS] = "trailing_rounds",
+	[PBMV_TR_SAMPLES] = "trailing_samples_evaluated",
+	[PBMV_TR_SAMPLES_TRAILING] = "trailing_samples_trailing",
+	[PBMV_TR_SAMPLES_TRAILING_CHANGED] = "trailing_samples_changed",
+	[PBMV_TR_ROUNDS_TRAILING] = "trailing_rounds_with_trailing",
+	[PBMV_EMPTY_ALLOC_COLLISION] = "empty_origin_alloc_collision",
+	[PBMV_EMPTY_EXTEND_COLLISION] = "empty_origin_extend_collision",
+	[PBMV_EMPTY_INVALIDATE] = "empty_origin_invalidate",
+	[PBMV_EMPTY_START] = "empty_origin_start",
+};
+
+/*
+ * SQL function pbm_validade_stats(): the observation counters of
+ * EXP-08-PBM-VALIDADE as (name, value) rows.  T3 rows are named
+ * t3_<seq|par|bmp>_<cons|rep|depth>_<b00..b20|n|sum|max|neg|inv|p95_upper|ge128>;
+ * p95_upper is the exclusive upper bound of the log2 bucket that holds the
+ * 95th percentile (the p95 is below 128 blocks iff p95_upper <= 128), ge128 the
+ * number of samples with distance >= 128.
+ */
+Datum
+pbm_validade_stats(PG_FUNCTION_ARGS)
+{
+	static const char *const kinds[PBMV_T3_KINDS] = {"seq", "par", "bmp"};
+	static const char *const refs[PBMV_T3_REFS] = {"cons", "rep", "depth"};
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	if (!pbm_enabled)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pbm_enabled is off")));
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	for (int i = 0; i < PBMV_NCOUNTERS; i++)
+		pbm_stats_row(rsinfo, pbm_val_names[i], pg_atomic_read_u64(&pbm->val[i]));
+
+	for (int k = 0; k < PBMV_T3_KINDS; k++)
+		for (int r = 0; r < PBMV_T3_REFS; r++)
+		{
+			const int	base = PBMV_NCOUNTERS + (k * PBMV_T3_REFS + r) * PBMV_T3_STRIDE;
+			uint64		n = pg_atomic_read_u64(&pbm->val[base + PBMV_T3_N]);
+			uint64		cum = 0;
+			uint64		ge128 = 0;
+			int			p95_bucket = -1;
+			char		name[64];
+
+			for (int b = 0; b < PBMV_T3_NBUCKETS; b++)
+			{
+				uint64		c = pg_atomic_read_u64(&pbm->val[base + b]);
+
+				snprintf(name, sizeof(name), "t3_%s_%s_b%02d", kinds[k], refs[r], b);
+				pbm_stats_row(rsinfo, name, c);
+				cum += c;
+				if (p95_bucket < 0 && n > 0 && cum * 100 >= n * 95)
+					p95_bucket = b;
+				if (b >= 8)
+					ge128 += c;
+			}
+			snprintf(name, sizeof(name), "t3_%s_%s_n", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, n);
+			snprintf(name, sizeof(name), "t3_%s_%s_sum", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, pg_atomic_read_u64(&pbm->val[base + PBMV_T3_SUM]));
+			snprintf(name, sizeof(name), "t3_%s_%s_max", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, pg_atomic_read_u64(&pbm->val[base + PBMV_T3_MAX]));
+			snprintf(name, sizeof(name), "t3_%s_%s_neg", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, pg_atomic_read_u64(&pbm->val[base + PBMV_T3_NEG]));
+			snprintf(name, sizeof(name), "t3_%s_%s_inv", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, pg_atomic_read_u64(&pbm->val[base + PBMV_T3_INV]));
+			snprintf(name, sizeof(name), "t3_%s_%s_p95_upper", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, p95_bucket < 0 ? 0 : (int64) 1 << p95_bucket);
+			snprintf(name, sizeof(name), "t3_%s_%s_ge128", kinds[k], refs[r]);
+			pbm_stats_row(rsinfo, name, ge128);
+		}
 
 	return (Datum) 0;
 }

@@ -2315,7 +2315,10 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		 * free list, so the PBM keeps it in its stack of empty buffers.
 		 */
 		if (pbm_enabled)
+		{
+			pbm_val_add(PBMV_EMPTY_ALLOC_COLLISION, 1);	/* EXP-08-PBM-VALIDADE */
 			pbm_empty_push(victim_buf_hdr);
+		}
 
 		*foundPtr = true;
 
@@ -2484,7 +2487,10 @@ retry:
 
 	/* PBM: the buffer has no page now (the PG19 has no free list) */
 	if (pbm_enabled)
+	{
+		pbm_val_add(PBMV_EMPTY_INVALIDATE, 1);	/* EXP-08-PBM-VALIDADE */
 		pbm_empty_push(buf);
+	}
 }
 
 /*
@@ -2994,7 +3000,10 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 
 			/* PBM: the victim buffer was given up without a page */
 			if (pbm_enabled)
+			{
+				pbm_val_add(PBMV_EMPTY_EXTEND_COLLISION, 1);	/* EXP-08-PBM-VALIDADE */
 				pbm_empty_push(victim_buf_hdr);
+			}
 
 			buffers[i] = BufferDescriptorGetBuffer(existing_hdr);
 			buf_block = BufHdrGetBlock(existing_hdr);

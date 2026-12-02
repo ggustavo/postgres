@@ -12668,4 +12668,10 @@
   proallargtypes => '{text,int8}', proargmodes => '{o,o}',
   proargnames => '{name,value}', prosrc => 'pbm_stats' },
 
+{ oid => '8232', descr => 'PBM validity version: observation counters (EXP-08-PBM-VALIDADE)',
+  proname => 'pbm_validade_stats', prorows => '200', proretset => 't', provolatile => 'v',
+  prorettype => 'record', proargtypes => '',
+  proallargtypes => '{text,int8}', proargmodes => '{o,o}',
+  proargnames => '{name,value}', prosrc => 'pbm_validade_stats' },
+
 ]

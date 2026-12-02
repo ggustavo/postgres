@@ -2553,6 +2553,12 @@ BitmapHeapScanNextBlock(TableScanDesc scan,
 
 	/* PBM: the scan consumed this block (not the stream, which reads ahead) */
 	pbm_report_bitmap_position(&hscan->rs_pbm, block);
+
+	/* EXP-08-PBM-VALIDADE (T3): distance of the read-ahead head, observation only */
+	hscan->rs_pbm_cons_n++;
+	if (pbm_enabled && hscan->rs_pbm.scan != NULL)
+		pbm_val_t3(2, hscan->rs_prefetch_block, block, hscan->rs_pbm.last_pos, 0,
+				   hscan->rs_pbm_head_n - hscan->rs_pbm_cons_n);
 	buffer = hscan->rs_cbuf;
 	snapshot = scan->rs_snapshot;
 

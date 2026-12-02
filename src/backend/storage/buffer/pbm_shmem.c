@@ -167,6 +167,8 @@ PbmShmemInit(void *arg)
 	pg_atomic_init_u64(&pbm->n_stack_stale, 0);
 	pg_atomic_init_u64(&pbm->n_abort_cleanups, 0);
 	pg_atomic_init_u64(&pbm->n_trace_seen, 0);
+	for (int i = 0; i < PBMV_NCOUNTERS + PBMV_T3_TOTAL; i++)
+		pg_atomic_init_u64(&pbm->val[i], 0);	/* EXP-08-PBM-VALIDADE */
 	pbm->nidxscans_used = 0;
 
 	/* Stack of empty buffers */
@@ -207,6 +209,7 @@ PbmShmemInit(void *arg)
 	{
 		for (int i = NBuffers - 1; i >= 0; i--)
 			pbm_empty_push(GetBufferDescriptor(i));
+		pg_atomic_write_u64(&pbm->val[PBMV_EMPTY_START], NBuffers);	/* EXP-08-PBM-VALIDADE */
 	}
 
 	/* The two hash tables start empty (ShmemRequestHash created them) */

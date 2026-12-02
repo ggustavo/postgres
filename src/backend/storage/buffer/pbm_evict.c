@@ -527,6 +527,9 @@ pbm_evict_sample(uint64 *buf_state)
 	int64		pinned_streak = 0;
 	int			n_evicted = 0;
 	int			n_drawn = 0;		/* unpinned buffers drawn, for pbm_stats() */
+	bool		round_trailing = false; /* EXP-08-PBM-VALIDADE */
+
+	pbm_val_add(PBMV_TR_ROUNDS, 1);
 
 	while (n_selected < pbm_evict_num_samples)
 	{
@@ -620,6 +623,21 @@ pbm_evict_sample(uint64 *buf_state)
 			next_access = Min(next_access, buffer_est_inter_access);
 			/* requested, so it is not used immediately below */
 			requested = true;
+		}
+		/* EXP-08-PBM-VALIDADE: observation only */
+		pbm_val_add(PBMV_TR_SAMPLES, 1);
+		if (has_trailing)
+		{
+			uint64		tr_val = pbm_fix_trailing_units ? trailing - now : trailing;
+
+			pbm_val_add(PBMV_TR_SAMPLES_TRAILING, 1);
+			if (!round_trailing)
+			{
+				round_trailing = true;
+				pbm_val_add(PBMV_TR_ROUNDS_TRAILING, 1);
+			}
+			if (!requested || tr_val < next_access)
+				pbm_val_add(PBMV_TR_SAMPLES_TRAILING_CHANGED, 1);
 		}
 		if (has_trailing)
 		{

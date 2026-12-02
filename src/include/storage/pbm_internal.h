@@ -363,6 +363,9 @@ typedef struct PbmShared
 	pg_atomic_uint64 n_trace_seen;		/* eviction decisions seen by the thinning of pbm_debug_trace */
 	int32		nidxscans_used;			/* idxscan_pool_lock */
 
+	/* EXP-08-PBM-VALIDADE: observation counters (PbmValId, then the T3 histograms) */
+	pg_atomic_uint64 val[PBMV_NCOUNTERS + PBMV_T3_TOTAL];
+
 	/*
 	 * Stack of empty buffers (no page, no pin), replacing the free list of the
 	 * original; only used with pbm_empty_stack.  empty_ids (a separate shared

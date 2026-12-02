@@ -173,6 +173,9 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 	if (pscan != NULL)
 		pscan->pbm_stats = stats;
 
+	/* EXP-08-PBM-VALIDADE: observation only */
+	pbm_val_add(pscan != NULL ? PBMV_REG_IDX_PAR : PBMV_REG_IDX, 1);
+
 	/* store the entry in the map */
 	stats->rel_entry = entry;
 	LWLockAcquire(&entry->lock, LW_EXCLUSIVE);
@@ -244,6 +247,7 @@ pbm_idx_abort_cleanup(PbmIdxScan *stats, uint64 id)
 		return;
 
 	pg_atomic_fetch_add_u64(&pbm->n_abort_cleanups, 1);
+	pbm_val_add(PBMV_E1_IDX_CLEANUPS, 1);	/* EXP-08-PBM-VALIDADE */
 	pbm_idx_unregister_leading_scan(stats);
 
 	LWLockAcquire(&stats->rel_entry->lock, LW_EXCLUSIVE);
@@ -391,6 +395,11 @@ pbm_index_scan_buf_marker(IndexScanDesc scandesc, PbmIdxScan *stats)
 static PbmIdxScan *
 pbm_idxscan_entry(IndexScanDesc scandesc, bool *is_leader_or_not_parallel)
 {
+	/* EXP-08-PBM-VALIDADE: N8, observation only */
+	if (scandesc->parallel_scan != NULL)
+		pbm_val_add(scandesc->parallel_scan->pbm_stats != NULL ?
+					PBMV_N8_IDX_PAR_LOOKUP_OK : PBMV_N8_IDX_PAR_LOOKUP_NULL, 1);
+
 	if (scandesc->parallel_scan != NULL && scandesc->parallel_scan->pbm_stats != NULL)
 	{
 		/* registered parallel scan */

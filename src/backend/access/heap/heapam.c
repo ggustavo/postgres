@@ -404,6 +404,8 @@ heap_scan_stream_read_next_parallel(ReadStream *stream,
 																	scan->rs_base.rs_parallel);
 	}
 
+	if (scan->rs_prefetch_block != InvalidBlockNumber)
+		scan->rs_pbm_head_n++;	/* EXP-08-PBM-VALIDADE */
 	return scan->rs_prefetch_block;
 }
 
@@ -429,6 +431,8 @@ heap_scan_stream_read_next_serial(ReadStream *stream,
 														   scan->rs_prefetch_block,
 														   scan->rs_dir);
 
+	if (scan->rs_prefetch_block != InvalidBlockNumber)
+		scan->rs_pbm_head_n++;	/* EXP-08-PBM-VALIDADE */
 	return scan->rs_prefetch_block;
 }
 
@@ -465,6 +469,10 @@ bitmapheap_stream_read_next(ReadStream *pgsr, void *private_data,
 		if (!IsolationIsSerializable() &&
 			tbmres->blockno >= hscan->rs_nblocks)
 			continue;
+
+		/* EXP-08-PBM-VALIDADE (T3): head of the read-ahead (bitmap scans never use rs_prefetch_block) */
+		hscan->rs_prefetch_block = tbmres->blockno;
+		hscan->rs_pbm_head_n++;
 
 		return tbmres->blockno;
 	}
@@ -619,6 +627,8 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 	 */
 	scan->rs_dir = ForwardScanDirection;
 	scan->rs_prefetch_block = InvalidBlockNumber;
+	scan->rs_pbm_head_n = 0;	/* EXP-08-PBM-VALIDADE */
+	scan->rs_pbm_cons_n = 0;
 
 	/* page-at-a-time fields are always invalid when not rs_inited */
 
@@ -963,6 +973,27 @@ heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 			heap_pbm_report_parallel(scan, prev_block, scan->rs_cblock);
 		else
 			pbm_report_seq_position(&scan->rs_pbm, scan->rs_cblock);
+
+		/* EXP-08-PBM-VALIDADE (T3): distance of the read-ahead head, observation only */
+		scan->rs_pbm_cons_n++;
+		if (pbm_enabled && scan->rs_base.rs_flags & SO_TYPE_SEQSCAN)
+		{
+			if (scan->rs_base.rs_parallel != NULL)
+			{
+				ParallelBlockTableScanDesc pbscan =
+					(ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
+				ParallelBlockTableScanWorker pw = scan->rs_parallelworkerdata;
+
+				if (pbscan->pbm_scan != NULL && pw->pbm_inited)
+					pbm_val_t3(1, scan->rs_prefetch_block, scan->rs_cblock,
+							   pw->pbm_last_reported_pos, pbscan->phs_nblocks,
+							   scan->rs_pbm_head_n - scan->rs_pbm_cons_n);
+			}
+			else if (scan->rs_pbm.scan != NULL)
+				pbm_val_t3(0, scan->rs_prefetch_block, scan->rs_cblock,
+						   scan->rs_pbm.last_pos, scan->rs_nblocks,
+						   scan->rs_pbm_head_n - scan->rs_pbm_cons_n);
+		}
 	}
 	else if (scan->rs_base.rs_parallel != NULL && prev_block != InvalidBlockNumber)
 	{

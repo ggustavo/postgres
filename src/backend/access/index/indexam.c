@@ -519,6 +519,8 @@ index_parallelscan_initialize(Relation heapRelation, Relation indexRelation,
 	target->ps_indexlocator = indexRelation->rd_locator;
 	target->ps_offset_am = 0;
 	target->pbm_stats = NULL;
+	if (pbm_enabled)
+		pbm_val_add(PBMV_N8_IDX_PAR_INIT, 1);	/* EXP-08-PBM-VALIDADE */
 	SerializeSnapshot(snapshot, target->ps_snapshot_data);
 
 	/* aminitparallelscan is optional; assume no-op if not provided by AM */

@@ -92,6 +92,10 @@ typedef struct HeapScanDescData
 	ScanDirection rs_dir;
 	BlockNumber rs_prefetch_block;
 
+	/* EXP-08-PBM-VALIDADE (T3): blocks returned by the read stream callback / consumed */
+	uint32		rs_pbm_head_n;
+	uint32		rs_pbm_cons_n;
+
 	/*
 	 * For parallel scans to store page allocation data.  NULL when not
 	 * performing a parallel scan.
