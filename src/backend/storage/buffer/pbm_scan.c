@@ -359,11 +359,15 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	pbm_registry_reserve();
 
 	if (!pbm_reserve_scan_elems(ngroups))
+	{
+		pg_atomic_fetch_add_u64(&pbm->n_scan_overflow, 1);
 		return NULL;
+	}
 
 	scan = pbm_alloc_scan();
 	if (scan == NULL)
 	{
+		pg_atomic_fetch_add_u64(&pbm->n_scan_overflow, 1);
 		pbm_unreserve_scan_elems(ngroups);
 		return NULL;
 	}
@@ -383,6 +387,7 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	first_seg = pbm_init_bg_segments(&scan->rlocator, scan->fork, nblocks);
 	if (first_seg == NULL)
 	{
+		pg_atomic_fetch_add_u64(&pbm->n_scan_overflow, 1);
 		pbm_free_scan(scan);
 		pbm_unreserve_scan_elems(ngroups);
 		return NULL;
@@ -830,6 +835,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 
 	if (!pbm_reserve_scan_elems(len))
 	{
+		pg_atomic_fetch_add_u64(&pbm->n_scan_overflow, 1);
 		pfree(vec);
 		return;
 	}
@@ -837,6 +843,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	scan = pbm_alloc_scan();
 	if (scan == NULL)
 	{
+		pg_atomic_fetch_add_u64(&pbm->n_scan_overflow, 1);
 		pbm_unreserve_scan_elems(len);
 		pfree(vec);
 		return;
@@ -857,6 +864,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	seg = pbm_init_bg_segments(&scan->rlocator, scan->fork, nblocks);
 	if (seg == NULL)
 	{
+		pg_atomic_fetch_add_u64(&pbm->n_scan_overflow, 1);
 		pbm_free_scan(scan);
 		pbm_unreserve_scan_elems(len);
 		pfree(vec);

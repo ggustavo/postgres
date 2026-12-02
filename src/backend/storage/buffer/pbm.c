@@ -576,6 +576,9 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "block_group_segments_used", hash_get_num_entries(pbm_bg_map));
 	pbm_stats_row(rsinfo, "block_group_segments_max", pbm_max_bg_segments);
 	pbm_stats_row(rsinfo, "block_group_overflows", pg_atomic_read_u64(&pbm->n_bg_overflow));
+	pbm_stats_row(rsinfo, "scan_overflows", pg_atomic_read_u64(&pbm->n_scan_overflow));
+	pbm_stats_row(rsinfo, "index_scan_overflows", pg_atomic_read_u64(&pbm->n_idxscan_overflow));
+	pbm_stats_row(rsinfo, "index_relation_overflows", pg_atomic_read_u64(&pbm->n_idxrel_overflow));
 	pbm_stats_row(rsinfo, "index_relations_used",
 				  pbm_idxrel_map ? hash_get_num_entries(pbm_idxrel_map) : 0);
 

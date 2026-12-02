@@ -56,6 +56,10 @@ pbm_idxrel_get_or_create(const RelFileLocator *rlocator)
 			LWLockInitialize(&entry->lock, pbm->tranche_idx_rel);
 		}
 		LWLockRelease(PbmIdxScansLock);
+
+		/* the map is full: this relation has no index scan entry */
+		if (entry == NULL)
+			pg_atomic_fetch_add_u64(&pbm->n_idxrel_overflow, 1);
 	}
 
 	return entry;
@@ -127,7 +131,10 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 
 	stats = pbm_alloc_idxscan();
 	if (stats == NULL)
+	{
+		pg_atomic_fetch_add_u64(&pbm->n_idxscan_overflow, 1);
 		return;
+	}
 
 	id = pg_atomic_fetch_add_u64(&pbm->next_scan_id, 1);
 

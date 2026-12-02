@@ -310,6 +310,9 @@ typedef struct PbmShared
 	 */
 	PbmBlockGroup overflow_group;
 	pg_atomic_uint64 n_bg_overflow;
+	pg_atomic_uint64 n_scan_overflow;	/* scans not registered: a pool or the block group map was full */
+	pg_atomic_uint64 n_idxscan_overflow;	/* index scans not registered: the pool was full */
+	pg_atomic_uint64 n_idxrel_overflow;	/* relations without index scan entry: the map was full */
 
 	/* counters of pbm_stats() (only updated when pbm_enabled) */
 	pg_atomic_uint64 n_samples;			/* buffers sampled (unpinned draws) */

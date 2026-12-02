@@ -147,6 +147,9 @@ PbmShmemInit(void *arg)
 	/* Overflow block group */
 	pbm_init_block_group(&pbm->overflow_group);
 	pg_atomic_init_u64(&pbm->n_bg_overflow, 0);
+	pg_atomic_init_u64(&pbm->n_scan_overflow, 0);
+	pg_atomic_init_u64(&pbm->n_idxscan_overflow, 0);
+	pg_atomic_init_u64(&pbm->n_idxrel_overflow, 0);
 	pg_atomic_init_u64(&pbm->n_samples, 0);
 	pg_atomic_init_u64(&pbm->n_ev_invalid, 0);
 	pg_atomic_init_u64(&pbm->n_ev_not_requested, 0);
