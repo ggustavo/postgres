@@ -19,3 +19,8 @@ Run:    test_pbm_replay [--num-samples=N] [--lru=on|off] [--use-freq=on|off]
 Exit status 0 = all compared decisions equal.  Decisions that use the victim
 stack (pbm_evict_num_victims > 1, whole block group) are not replayed here (test
 T6 covers them).  Not built by the top-level make; not part of the server binary.
+
+Unit test of the updates (R2-G5): test_pbm_replay --unit runs the original
+update_buffer_recent_access() and update_scan_speed_estimate() (pbm_orig_update.c,
+copied unchanged) and the inline functions of storage/pbm_update.h that the server
+uses, on the same random sequences, and requires bit-for-bit equal results.

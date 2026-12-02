@@ -306,47 +306,14 @@ pbm_on_access(BufferDesc *buf)
 {
 	PbmBufferMeta *meta = pbm_buffer_meta(buf);
 	uint64		now;
-	double		since_last;
-	double		new_avg;
 
 	Assert(pbm_enabled);
 
 	now = pbm_now_ns();
 
 	SpinLockAcquire(&meta->slock);
-
-	/* no inter-access time without a previous access */
-	if (meta->nrecent_accesses == 0)
-	{
-		meta->last_access = now;
-		meta->nrecent_accesses = 1;
-		SpinLockRelease(&meta->slock);
-		return;
-	}
-
-	/* time since the previous access */
-	if (now >= meta->last_access)
-	{
-		since_last = (double) (now - meta->last_access);
-		meta->last_access = now;
-	}
-	else
-		since_last = (double) (meta->last_access - now);
-
-	if (meta->nrecent_accesses <= PBM_BUFFER_NUM_EXACT)
-	{
-		new_avg = (meta->avg_recent_inter_access * (meta->nrecent_accesses - 1) + since_last) /
-			meta->nrecent_accesses;
-		meta->nrecent_accesses += 1;
-	}
-	else
-	{
-		const double alpha = 1. / (PBM_BUFFER_NUM_EXACT + 1);
-
-		new_avg = meta->avg_recent_inter_access * (1 - alpha) + since_last * alpha;
-	}
-	meta->avg_recent_inter_access = new_avg;
-
+	pbm_buffer_access_update(&meta->nrecent_accesses, &meta->avg_recent_inter_access,
+							 &meta->last_access, now);
 	SpinLockRelease(&meta->slock);
 }
 

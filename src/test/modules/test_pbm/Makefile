@@ -8,13 +8,13 @@ PGFILEDESC = "test_pbm_replay - replays PBM eviction traces against the original
 PGAPPICON = win32
 
 PROGRAM = test_pbm_replay
-OBJS = test_pbm_replay.o pbm_orig_est.o pbm_orig_evict.o $(WIN32RES)
+OBJS = test_pbm_replay.o pbm_orig_est.o pbm_orig_evict.o pbm_orig_update.o pbm_unit.o $(WIN32RES)
 
 PG_CPPFLAGS = -I$(srcdir)
 PG_LIBS_INTERNAL = $(libpq_pgport)
 
 # the copied original code has its own style of comments and unused helpers
-pbm_orig_est.o pbm_orig_evict.o: CFLAGS += -Wno-comment -Wno-unused-function -Wno-missing-prototypes
+pbm_orig_est.o pbm_orig_evict.o pbm_orig_update.o: CFLAGS += -Wno-comment -Wno-unused-function -Wno-missing-prototypes
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

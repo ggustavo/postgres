@@ -612,20 +612,14 @@ pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos)
 
 	cur_time = pbm_now_ns();
 	elapsed = cur_time - local->last_report_time;
-	if (pos > local->last_pos)
-		blocks = pos - local->last_pos;
-	else
-	{
-		blocks = pos + scan->nblocks - local->last_pos;	/* wrapped around to the start */
-		local->wrapped = true;
-	}
+	blocks = pbm_seq_blocks_since(pos, local->last_pos, scan->nblocks, &local->wrapped);
 	local->last_report_time = cur_time;
 	local->last_pos = pos;
 
 	/* speed of the last interval only, no smoothing (as the original) */
 	stats = pbm_scan_stats_read(scan);
 	stats.blocks_scanned += blocks;
-	stats.est_speed = (float) blocks / (float) elapsed;
+	stats.est_speed = pbm_scan_speed(blocks, elapsed);
 	pbm_scan_stats_write(scan, stats);
 
 	/* remove the scan from the block groups [prev_group, cur_group) */

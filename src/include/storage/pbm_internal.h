@@ -23,6 +23,7 @@
 #include "storage/buf_internals.h"
 #include "storage/lwlock.h"
 #include "storage/pbm.h"
+#include "storage/pbm_update.h"
 #include "storage/relfilelocator.h"
 #include "storage/spin.h"
 #include "utils/hsearch.h"
@@ -73,7 +74,6 @@
 #define PBM_NS_PER_SEC				(UINT64CONST(1000) * PBM_NS_PER_MS)
 
 /* Number of exactly averaged inter-access times, then geometric average */
-#define PBM_BUFFER_NUM_EXACT		4
 
 /* Minimum number of average accesses per block to track an index scan */
 #define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f

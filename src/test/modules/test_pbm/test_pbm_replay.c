@@ -23,6 +23,7 @@
  *	    --max-age-s=S     pbm_bg_naest_max_age_s (default 10)
  *	    --min-decisions=N exit with failure if fewer decisions were compared
  *	    --show=N          print the first N mismatches (default 10)
+ *	    --unit            unit test of the frequency and speed updates (pbm_unit.c); no log needed
  *
  *-------------------------------------------------------------------------
  */
@@ -789,6 +790,8 @@ onoff(const char *v)
 	return strcmp(v, "on") == 0 || strcmp(v, "true") == 0 || strcmp(v, "1") == 0;
 }
 
+extern int	pbm_unit_test(void);
+
 int
 main(int argc, char **argv)
 {
@@ -796,6 +799,12 @@ main(int argc, char **argv)
 	char	   *line = NULL;
 	size_t		cap = 0;
 	int			nfiles = 0;
+
+	for (int i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], "--unit") == 0)
+			return pbm_unit_test();
+	}
 
 	for (int i = 1; i < argc; i++)
 	{
