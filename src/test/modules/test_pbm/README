@@ -1,0 +1,21 @@
+test_pbm: replay test T7 of the PBM-sampling port (baseline, not a contribution)
+
+test_pbm_replay reads the trace that the server writes with pbm_debug_trace = on
+(lines "PBMTRACE ..." of the server log), rebuilds each eviction decision and
+applies the code of the original implementation (postgres-pbm, branch
+pbm_part4, commit 4c71828, PostgreSQL 14.3) to the same state.  The estimates
+and the victim must be equal to what the port computed.
+
+  pbm_orig_est.c    original estimators, copied unchanged (see the header of the file)
+  pbm_orig_evict.c  original victim choice and sort, copied unchanged
+  pbm_orig_env.h    type adapters of the original (only types and stubs)
+  test_pbm_replay.c trace reader, simulation of the buffer layer, comparison
+
+Build:  make -C src/test/modules/test_pbm
+Run:    test_pbm_replay [--num-samples=N] [--lru=on|off] [--use-freq=on|off]
+                        [--use-idx=on|off] [--max-age-s=S] [--min-decisions=N]
+                        server.log [server.log...]
+
+Exit status 0 = all compared decisions equal.  Decisions that use the victim
+stack (pbm_evict_num_victims > 1, whole block group) are not replayed here (test
+T6 covers them).  Not built by the top-level make; not part of the server binary.
