@@ -353,8 +353,14 @@ ExecReScanSeqScan(SeqScanState *node)
 	scan = node->ss.ss_currentScanDesc;
 
 	if (scan != NULL)
+	{
 		table_rescan(scan,		/* scan desc */
 					 NULL);		/* new scan keys */
+
+		/* PBM: the rescan unregistered the scan; register it again */
+		if (pbm_enabled)
+			heap_pbm_register_seq_rescan(scan);
+	}
 
 	ExecScanReScan((ScanState *) node);
 }

@@ -356,6 +356,7 @@ typedef struct PruneFreezeResult
 
 
 extern void heap_pbm_register_parallel(TableScanDesc sscan, int nworkers);
+extern void heap_pbm_register_seq_rescan(TableScanDesc sscan);
 extern void heap_pbm_unregister_bitmap(TableScanDesc sscan);
 extern void heap_pbm_register_bitmap(TableScanDesc sscan, struct TIDBitmap *tbm,
 									 struct dsa_area *dsa, bool parallel);

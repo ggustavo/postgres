@@ -286,6 +286,25 @@ heap_pbm_register_parallel(TableScanDesc sscan, int nworkers)
 }
 
 /*
+ * PBM: the executor restarted a (non-parallel) sequential scan: register it
+ * again (the rescan unregistered it), as the original does in
+ * ExecReScanSeqScan.
+ */
+void
+heap_pbm_register_seq_rescan(TableScanDesc sscan)
+{
+	HeapScanDesc scan = (HeapScanDesc) sscan;
+
+	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
+		!(sscan->rs_flags & SO_TYPE_SEQSCAN) || sscan->rs_parallel != NULL)
+		return;
+
+	Assert(scan->rs_pbm.scan == NULL);
+	pbm_register_seq_scan(sscan->rs_rd, scan->rs_startblock, scan->rs_nblocks,
+						  &scan->rs_pbm);
+}
+
+/*
  * PBM: the executor found the end of a bitmap scan: unregister it (original:
  * end of BitmapHeapNext).  Does nothing if the scan is not registered.
  */
@@ -618,12 +637,17 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 		pgstat_count_heap_scan(scan->rs_base.rs_rd);
 
 	/*
-	 * PBM: register the sequential scan; the start block is known now.  The
-	 * parallel scans are registered by the leader (see
-	 * heap_scan_stream_read_next_parallel).
+	 * PBM: register the sequential scan at its start; the start block is
+	 * known now.  Like the original (table_beginscan and
+	 * table_beginscan_strat), this registers neither the scans of the catalogs
+	 * (table_beginscan_catalog sets SO_TEMP_SNAPSHOT) nor the rescans: those
+	 * are registered by the executor (heap_pbm_register_seq_rescan).  The
+	 * parallel scans are registered by the leader.
 	 */
 	Assert(scan->rs_pbm.scan == NULL);
-	if (pbm_enabled && (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN) &&
+	if (pbm_enabled && !keep_startblock &&
+		(scan->rs_base.rs_flags & SO_TYPE_SEQSCAN) &&
+		!(scan->rs_base.rs_flags & SO_TEMP_SNAPSHOT) &&
 		scan->rs_base.rs_parallel == NULL)
 		pbm_register_seq_scan(scan->rs_base.rs_rd, scan->rs_startblock,
 							  scan->rs_nblocks, &scan->rs_pbm);
