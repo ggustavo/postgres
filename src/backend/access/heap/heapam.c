@@ -286,6 +286,22 @@ heap_pbm_register_parallel(TableScanDesc sscan, int nworkers)
 }
 
 /*
+ * PBM: the executor found the end of a bitmap scan: unregister it (original:
+ * end of BitmapHeapNext).  Does nothing if the scan is not registered.
+ */
+void
+heap_pbm_unregister_bitmap(TableScanDesc sscan)
+{
+	HeapScanDesc scan = (HeapScanDesc) sscan;
+
+	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
+		!(sscan->rs_flags & SO_TYPE_BITMAPSCAN))
+		return;
+
+	heap_pbm_unregister(scan, false);
+}
+
+/*
  * PBM: register a bitmap scan once the bitmap is known (called from the
  * executor; 'dsa' and 'parallel' tell how to iterate the bitmap).
  */

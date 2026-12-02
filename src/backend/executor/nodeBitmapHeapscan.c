@@ -227,6 +227,11 @@ BitmapHeapNext(BitmapHeapScanState *node)
 	/*
 	 * if we get here it means we are at the end of the scan..
 	 */
+
+	/* PBM: the bitmap scan is over: unregister it (as the original does here) */
+	if (pbm_enabled)
+		heap_pbm_unregister_bitmap(node->ss.ss_currentScanDesc);
+
 	return ExecClearTuple(slot);
 }
 
