@@ -321,6 +321,7 @@ typedef struct PbmShared
 	pg_atomic_uint64 n_stack_pushed;
 	pg_atomic_uint64 n_stack_stale;		/* stacked buffers found pinned/reused */
 	pg_atomic_uint64 n_abort_cleanups;	/* scans dropped by an aborted transaction */
+	pg_atomic_uint64 n_trace_seen;		/* eviction decisions seen by the thinning of pbm_debug_trace */
 	int32		nidxscans_used;			/* idxscan_pool_lock */
 
 	/* victim stack */

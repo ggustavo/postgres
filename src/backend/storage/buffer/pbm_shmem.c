@@ -156,6 +156,7 @@ PbmShmemInit(void *arg)
 	pg_atomic_init_u64(&pbm->n_stack_pushed, 0);
 	pg_atomic_init_u64(&pbm->n_stack_stale, 0);
 	pg_atomic_init_u64(&pbm->n_abort_cleanups, 0);
+	pg_atomic_init_u64(&pbm->n_trace_seen, 0);
 	pbm->nidxscans_used = 0;
 
 	/* Victim stack */
