@@ -28,6 +28,39 @@
 #include "utils/hsearch.h"
 
 /*-------------------------------------------------------------------------
+ * Locks and their order
+ *
+ * Outermost first; a lock may only be taken while holding the ones above it,
+ * never the other way round.
+ *
+ *	buffer mapping partition lock (LWLock, bufmgr)
+ *	  -> PbmBlocksLock, PbmIdxScansLock (LWLocks; taken by pbm_on_new_buffer
+ *	     while the partition lock is held)
+ *	PbmBlocksLock (block group map), PbmScansLock (scan map and the initial
+ *	speed), PbmIdxScansLock (map of index scan entries), PbmIdxRel.lock (the
+ *	index scans of one relation): leaf LWLocks, nothing but memory accesses and
+ *	hash table operations on a fixed size table happen under them.
+ *
+ *	buffer header lock (BM_LOCKED, held by pbm_on_evict)
+ *	  -> PbmBlockGroup.buf_lock, PbmBufferMeta.slock, PbmBufferMeta.idx_slock
+ *	     (nothing is taken under these three but plain stores)
+ *	PbmBlockGroup.scan_lock (only arithmetic and the trace buffer under it;
+ *	the list element is freed after the lock is released),
+ *	pbm->elem_lock, pbm->idxscan_pool_lock, pbm->victim_lock,
+ *	PbmIdxScan.stats_lock, PbmIdxScan.leading_scan_lock, the speed lock of a
+ *	parallel scan: leaf spinlocks.
+ *
+ * No LWLock is taken, and nothing that can ereport() or allocate memory is
+ * called, while a spinlock or the buffer header lock is held (an Assert that
+ * fails does not count).  Code that has to look at a buffer's block group chain
+ * reads the chain under buf_lock, releases it, and only then takes the header
+ * lock of each buffer (pbm_evict_rest_of_group), so the two are never nested
+ * in the wrong order.  Nothing here runs from the completion callbacks of
+ * asynchronous I/O or from a signal handler.
+ *-------------------------------------------------------------------------
+ */
+
+/*-------------------------------------------------------------------------
  * Constants (same values as the original pbm_config.h / pbm_internal.h)
  *-------------------------------------------------------------------------
  */
