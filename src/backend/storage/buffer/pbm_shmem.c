@@ -23,6 +23,7 @@
 
 PbmShared  *pbm = NULL;
 PbmBufferMeta *pbm_meta = NULL;
+int32	   *pbm_empty_ids = NULL;
 PbmScan    *pbm_scans = NULL;
 PbmScanListElem *pbm_elems = NULL;
 char	   *pbm_idxscans = NULL;
@@ -61,6 +62,12 @@ PbmShmemRequest(void *arg)
 					   .size = NBuffers * sizeof(PbmBufferMeta),
 					   .alignment = 64,
 					   .ptr = (void **) &pbm_meta);
+
+	if (pbm_empty_stack)
+		ShmemRequestStruct(.name = "PBM Empty Buffer Stack",
+						   .size = (Size) NBuffers * sizeof(int32),
+						   .alignment = 64,
+						   .ptr = (void **) &pbm_empty_ids);
 
 	ShmemRequestStruct(.name = "PBM Scans",
 					   .size = (Size) pbm_max_scans * sizeof(PbmScan),
@@ -162,6 +169,13 @@ PbmShmemInit(void *arg)
 	pg_atomic_init_u64(&pbm->n_trace_seen, 0);
 	pbm->nidxscans_used = 0;
 
+	/* Stack of empty buffers */
+	SpinLockInit(&pbm->empty_lock);
+	pg_atomic_init_u32(&pbm->nempty, 0);
+	pg_atomic_init_u64(&pbm->n_empty_pushes, 0);
+	pg_atomic_init_u64(&pbm->n_empty_pops, 0);
+	pg_atomic_init_u64(&pbm->n_empty_discards, 0);
+
 	/* Victim stack */
 	SpinLockInit(&pbm->victim_lock);
 	pbm->nvictims = 0;
@@ -183,6 +197,16 @@ PbmShmemInit(void *arg)
 		m->nrecent_accesses = 0;
 		m->avg_recent_inter_access = 0.0;
 		m->last_access = PBM_NOT_REQUESTED;
+	}
+
+	/*
+	 * Every buffer starts empty: stack them so that buffer 0 is popped first
+	 * (the original started with all buffers on the free list).
+	 */
+	if (pbm_empty_stack)
+	{
+		for (int i = NBuffers - 1; i >= 0; i--)
+			pbm_empty_push(GetBufferDescriptor(i));
 	}
 
 	/* The two hash tables start empty (ShmemRequestHash created them) */

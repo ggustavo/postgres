@@ -40,6 +40,7 @@ extern PGDLLIMPORT bool pbm_evict_use_idx_scan;
 extern PGDLLIMPORT int pbm_idx_scan_num_counts;
 extern PGDLLIMPORT bool pbm_lru_if_not_requested;
 extern PGDLLIMPORT bool pbm_fix_trailing_units;
+extern PGDLLIMPORT bool pbm_empty_stack;
 extern PGDLLIMPORT int pbm_max_scans;
 extern PGDLLIMPORT int pbm_max_bg_segments;
 extern PGDLLIMPORT int pbm_max_idx_rels;
@@ -67,6 +68,14 @@ struct BufferDesc;
 extern void pbm_on_new_buffer(struct BufferDesc *buf);
 extern void pbm_on_evict(struct BufferDesc *buf);
 extern void pbm_on_access(struct BufferDesc *buf);
+
+/*
+ * pbm_empty_push: the buffer has no page and no pin (collision of BufferAlloc
+ *		or ExtendBufferedRelShared, InvalidateBuffer); remember it so that
+ *		pbm_get_victim() uses it first (the free list of the original).  Does
+ *		nothing without pbm_empty_stack.  No buffer lock may be held.
+ */
+extern void pbm_empty_push(struct BufferDesc *buf);
 
 /* Victim choice for StrategyGetBuffer() when pbm_enabled (pbm_evict.c) */
 extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);

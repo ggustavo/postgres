@@ -2310,6 +2310,13 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
 
+		/*
+		 * PBM: the victim buffer was given up without a page; the PG19 has no
+		 * free list, so the PBM keeps it in its stack of empty buffers.
+		 */
+		if (pbm_enabled)
+			pbm_empty_push(victim_buf_hdr);
+
 		*foundPtr = true;
 
 		if (!valid)
@@ -2474,6 +2481,10 @@ retry:
 	 * Done with mapping lock.
 	 */
 	LWLockRelease(oldPartitionLock);
+
+	/* PBM: the buffer has no page now (the PG19 has no free list) */
+	if (pbm_enabled)
+		pbm_empty_push(buf);
 }
 
 /*
@@ -2980,6 +2991,10 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 
 			LWLockRelease(partition_lock);
 			UnpinBuffer(victim_buf_hdr);
+
+			/* PBM: the victim buffer was given up without a page */
+			if (pbm_enabled)
+				pbm_empty_push(victim_buf_hdr);
 
 			buffers[i] = BufferDescriptorGetBuffer(existing_hdr);
 			buf_block = BufHdrGetBlock(existing_hdr);

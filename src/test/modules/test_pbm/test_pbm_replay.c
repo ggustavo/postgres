@@ -325,6 +325,7 @@ replay_record_sample(int buf_id, uint64 next_access_time, uint64 last_access)
 
 /* ---- comparison ---- */
 static long n_lines = 0, n_decisions = 0, n_compared = 0, n_samples = 0;
+static long n_empty_pops = 0, n_empty_discards = 0;
 static long n_skip_nosamples = 0, n_skip_batch = 0, n_skip_trunc = 0, n_skip_chunk = 0, n_skip_nov = 0;
 static long n_bad_decisions = 0, n_bad_est = 0, n_bad_victim = 0, n_bad_flow = 0;
 static long c_seq_req = 0, c_idx_req = 0, c_freq = 0, c_trailing = 0, c_cached = 0, c_par = 0;
@@ -770,6 +771,16 @@ handle_line(const Tokens *t)
 		if (ps->dec.nev < MAX_EV)
 			ps->dec.ev[ps->dec.nev++] = (int) tu(t, "buf");
 	}
+	else if (strcmp(k, "E") == 0)
+	{
+		/* buffer from the stack of empty buffers: not a sampling decision, ignored */
+		const char *r = tget(t, "result");
+
+		if (r != NULL && strcmp(r, "ok") == 0)
+			n_empty_pops++;
+		else
+			n_empty_discards++;
+	}
 	else if (strcmp(k, "K") == 0 || strcmp(k, "P") == 0)
 		ps->dec.batch = 1;
 	else if (strcmp(k, "V") == 0)
@@ -874,6 +885,7 @@ main(int argc, char **argv)
 	printf("  skipped, truncated trace:         %ld\n", n_skip_trunc);
 	printf("  skipped, chunk size unknown:      %ld\n", n_skip_chunk);
 	printf("  skipped, incomplete:              %ld\n", n_skip_nov);
+	printf("  ignored, from the empty stack:    %ld (discarded entries %ld)\n", n_empty_pops, n_empty_discards);
 	printf("decisions replayed and compared:   %ld\n", n_compared);
 	printf("  victims: best %ld, not_requested %ld, invalid %ld, random %ld\n",
 		   c_reason[0], c_reason[1], c_reason[2], c_reason[3]);

@@ -2387,6 +2387,14 @@
   boot_val => 'false',
 },
 
+{ name => 'pbm_empty_stack', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
+  short_desc => 'With PBM enabled, takes empty buffers from a stack before sampling (free list of the original).',
+  long_desc => 'Has no effect when pbm_enabled is off.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_empty_stack',
+  boot_val => 'true',
+},
+
 { name => 'pbm_enabled', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
   short_desc => 'Uses the predictive buffer manager (sampling) to choose buffer victims.',
   flags => 'GUC_NOT_IN_SAMPLE',

@@ -274,6 +274,9 @@ typedef struct PbmBufferMeta
 	/* true while the buffer has an entry in the victim stack; pbm->victim_lock */
 	bool		on_stack;
 
+	/* true while the buffer is in the stack of empty buffers; pbm->empty_lock */
+	bool		in_empty_stack;
+
 	pg_atomic_uint64 trailing_idx_next_access;
 
 	/* access frequency statistics, protected by slock */
@@ -360,6 +363,18 @@ typedef struct PbmShared
 	pg_atomic_uint64 n_trace_seen;		/* eviction decisions seen by the thinning of pbm_debug_trace */
 	int32		nidxscans_used;			/* idxscan_pool_lock */
 
+	/*
+	 * Stack of empty buffers (no page, no pin), replacing the free list of the
+	 * original; only used with pbm_empty_stack.  empty_ids (a separate shared
+	 * array of NBuffers entries) and the marks in PbmBufferMeta are protected
+	 * by empty_lock; nempty can also be peeked without the lock.
+	 */
+	slock_t		empty_lock;
+	pg_atomic_uint32 nempty;
+	pg_atomic_uint64 n_empty_pushes;
+	pg_atomic_uint64 n_empty_pops;
+	pg_atomic_uint64 n_empty_discards;	/* popped but no longer empty or pinned */
+
 	/* victim stack */
 	slock_t		victim_lock;
 	int32		nvictims;
@@ -370,6 +385,7 @@ typedef struct PbmShared
 /* Shared areas (pointers set by the shmem machinery in every process) */
 extern PGDLLIMPORT PbmShared *pbm;
 extern PGDLLIMPORT PbmBufferMeta *pbm_meta;
+extern PGDLLIMPORT int32 *pbm_empty_ids;
 extern PGDLLIMPORT PbmScan *pbm_scans;
 extern PGDLLIMPORT PbmScanListElem *pbm_elems;
 extern PGDLLIMPORT char *pbm_idxscans;

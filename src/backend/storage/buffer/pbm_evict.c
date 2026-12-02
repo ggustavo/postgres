@@ -194,6 +194,99 @@ pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state)
 }
 
 /*
+ * Stack of empty buffers (D1 of REVIEW-5): the free list of the original
+ * (p4 freelist.c:337-341, check_free_list), which the PG19 removed.  A shared
+ * vector of buffer ids with a mark per buffer (no duplicates), protected by
+ * pbm->empty_lock.  Entries are hints: a stacked buffer can be pinned or get a
+ * page before it is popped, so pbm_empty_pop() checks it with the buffer
+ * header locked (as the original does with the free list) and drops it if it
+ * is no longer empty.  Never called with a buffer header lock held.
+ */
+void
+pbm_empty_push(BufferDesc *buf)
+{
+	PbmBufferMeta *meta;
+	bool		pushed = false;
+	uint32		n;
+
+	if (!pbm_enabled || !pbm_empty_stack)
+		return;
+
+	meta = pbm_buffer_meta(buf);
+	SpinLockAcquire(&pbm->empty_lock);
+	if (!meta->in_empty_stack)
+	{
+		n = pg_atomic_read_u32(&pbm->nempty);
+		Assert(n < (uint32) NBuffers);
+		pbm_empty_ids[n] = buf->buf_id;
+		meta->in_empty_stack = true;
+		pg_atomic_write_u32(&pbm->nempty, n + 1);
+		pushed = true;
+	}
+	SpinLockRelease(&pbm->empty_lock);
+
+	if (pushed)
+		pg_atomic_fetch_add_u64(&pbm->n_empty_pushes, 1);
+}
+
+/*
+ * Pop empty buffers until one is still empty and unpinned; return it pinned
+ * (not yet tracked) or NULL if the stack is exhausted.
+ */
+static BufferDesc *
+pbm_empty_pop(uint64 *buf_state)
+{
+	if (!pbm_empty_stack)
+		return NULL;
+
+	/* cheap test without the lock: nothing stacked, nothing to do */
+	while (pg_atomic_read_u32(&pbm->nempty) > 0)
+	{
+		BufferDesc *buf;
+		int32		id = -1;
+		uint32		n;
+		uint64		state;
+		uint64		old_state;
+
+		SpinLockAcquire(&pbm->empty_lock);
+		n = pg_atomic_read_u32(&pbm->nempty);
+		if (n > 0)
+		{
+			id = pbm_empty_ids[n - 1];
+			pbm_meta[id].in_empty_stack = false;
+			pg_atomic_write_u32(&pbm->nempty, n - 1);
+		}
+		SpinLockRelease(&pbm->empty_lock);
+		if (id < 0)
+			break;
+
+		buf = GetBufferDescriptor(id);
+		state = LockBufHdr(buf);
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 || (state & BM_TAG_VALID))
+		{
+			UnlockBufHdr(buf);
+			pg_atomic_fetch_add_u64(&pbm->n_empty_discards, 1);
+			if (pbm_tracing)
+				elog(LOG, "PBMTRACE E pid=%d buf=%d result=discard", MyProcPid, id);
+			continue;
+		}
+
+		/* no page, so no block group */
+		Assert(pbm_meta[id].bg == NULL);
+		old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+		*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+		pg_atomic_fetch_add_u64(&pbm->n_empty_pops, 1);
+
+		/* not a sampling decision: the replay (T7) must ignore it */
+		pbm_trace_uncount();
+		if (pbm_tracing)
+			elog(LOG, "PBMTRACE E pid=%d buf=%d result=ok", MyProcPid, id);
+		return buf;
+	}
+	return NULL;
+}
+
+/*
  * Victim stack (5.7 of the plan): a circular vector of (buf_id, tag) shared
  * by all backends, protected by pbm->victim_lock.  It replaces the free list
  * of the original: stacked buffers are not invalidated, they are just
@@ -659,6 +752,11 @@ pbm_get_victim(uint64 *buf_state)
 	int64		pinned_streak = 0;
 
 	pbm_trace_begin();
+
+	/* empty buffers first, as the free list of the original */
+	buf = pbm_empty_pop(buf_state);
+	if (buf != NULL)
+		return buf;
 
 	/* buffers stacked by an earlier round (5.7 of the plan) come first */
 	buf = pbm_stack_get(buf_state);

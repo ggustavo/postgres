@@ -36,6 +36,7 @@ bool		pbm_evict_use_idx_scan = true;
 int			pbm_idx_scan_num_counts = 0;
 bool		pbm_lru_if_not_requested = true;
 bool		pbm_fix_trailing_units = false;
+bool		pbm_empty_stack = true;
 int			pbm_max_scans = 1024;
 int			pbm_max_bg_segments = 4096;
 int			pbm_max_idx_rels = 1024;
@@ -349,6 +350,38 @@ pbm_check_invariants(PG_FUNCTION_ARGS)
 		UnlockBufHdr(buf);
 	}
 
+	/*
+	 * The stack of empty buffers: every buffer with the mark is in the vector
+	 * exactly once and every entry of the vector has the mark.
+	 */
+	if (pbm_empty_stack)
+	{
+		int32		n;
+		int64		nmarked = 0;
+
+		SpinLockAcquire(&pbm->empty_lock);
+		n = (int32) pg_atomic_read_u32(&pbm->nempty);
+		if (n < 0 || n > NBuffers)
+			nbad++;
+		else
+		{
+			for (int32 i = 0; i < n; i++)
+			{
+				int32		id = pbm_empty_ids[i];
+
+				if (id < 0 || id >= NBuffers || !pbm_meta[id].in_empty_stack)
+					nbad++;
+			}
+			for (int i = 0; i < NBuffers; i++)
+				if (pbm_meta[i].in_empty_stack)
+					nmarked++;
+			/* marked entries are distinct (the mark is set once): their number is n */
+			if (nmarked != n)
+				nbad++;
+		}
+		SpinLockRelease(&pbm->empty_lock);
+	}
+
 	PG_RETURN_INT64(nbad);
 }
 
@@ -517,6 +550,11 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "evictions_random", pg_atomic_read_u64(&pbm->n_ev_random));
 	pbm_stats_row(rsinfo, "stack_pushed", pg_atomic_read_u64(&pbm->n_stack_pushed));
 	pbm_stats_row(rsinfo, "stack_stale", pg_atomic_read_u64(&pbm->n_stack_stale));
+
+	pbm_stats_row(rsinfo, "empty_stack_pushes", pg_atomic_read_u64(&pbm->n_empty_pushes));
+	pbm_stats_row(rsinfo, "empty_stack_pops", pg_atomic_read_u64(&pbm->n_empty_pops));
+	pbm_stats_row(rsinfo, "empty_stack_discards", pg_atomic_read_u64(&pbm->n_empty_discards));
+	pbm_stats_row(rsinfo, "empty_stack_size", pg_atomic_read_u32(&pbm->nempty));
 
 	pbm_stats_row(rsinfo, "abort_cleanups", pg_atomic_read_u64(&pbm->n_abort_cleanups));
 
