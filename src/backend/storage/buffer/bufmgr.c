@@ -3362,12 +3362,13 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			if (pbm_orig_bgw_active)
+			if (pbm_enabled)
 			{
 				/*
 				 * PBM, original rules: a pin does not raise usage_count (the
 				 * original compiled the increase out unless the CLOCK mode
-				 * was selected, p4 bufmgr.c:1774-1792).
+				 * was selected, p4 bufmgr.c:1774-1792).  A new tag still gets
+				 * usage_count 1 in BufferAlloc, as in the original.
 				 */
 			}
 			else if (strategy == NULL)
@@ -4210,12 +4211,12 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	buf_state = LockBufHdr(bufHdr);
 
 	/*
-	 * With the original PBM rules (pbm_orig_bgw_active) every unpinned buffer
-	 * counts as reusable (p4 bufmgr.c:2595-2602); otherwise only those with
-	 * usage_count 0, as in the CLOCK.
+	 * With PBM every unpinned buffer counts as reusable, as in the original
+	 * (p4 bufmgr.c:2595-2602); otherwise only those with usage_count 0, as in
+	 * the CLOCK.
 	 */
 	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-		(pbm_orig_bgw_active || BUF_STATE_GET_USAGECOUNT(buf_state) == 0))
+		(pbm_enabled || BUF_STATE_GET_USAGECOUNT(buf_state) == 0))
 	{
 		result |= BUF_REUSABLE;
 	}

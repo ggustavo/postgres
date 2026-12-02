@@ -2493,21 +2493,6 @@
   max => '65536',
 },
 
-{ name => 'pbm_original_bgwriter', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
-  short_desc => 'With PBM enabled, uses the original PBM rules for usage_count and the background writer (confirmation experiment).',
-  long_desc => 'When on (and pbm_enabled is on), PinBuffer does not raise usage_count and SyncOneBuffer treats every unpinned buffer as reusable, as in the original PBM implementation.  Has no effect when pbm_enabled is off.',
-  flags => 'GUC_NOT_IN_SAMPLE',
-  variable => 'pbm_original_bgwriter',
-  boot_val => 'false',
-},
-
-{ name => 'pbm_use_access_strategies', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
-  short_desc => 'Keeps buffer access strategy rings when PBM is enabled.',
-  flags => 'GUC_NOT_IN_SAMPLE',
-  variable => 'pbm_use_access_strategies',
-  boot_val => 'true',
-},
-
 { name => 'plan_cache_mode', type => 'enum', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Controls the planner\'s selection of custom or generic plan.',
   long_desc => 'Prepared statements can have custom and generic plans, and the planner will attempt to choose which is better.  This can be set to override the default behavior.',

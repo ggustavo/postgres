@@ -531,8 +531,8 @@ GetAccessStrategyWithSize(BufferAccessStrategyType btype, int ring_size_kb)
 
 	Assert(ring_size_kb >= 0);
 
-	/* PBM without access strategies reproduces the original: no rings */
-	if (pbm_enabled && !pbm_use_access_strategies)
+	/* PBM reproduces the original: no access strategy rings */
+	if (pbm_enabled)
 		return NULL;
 
 	/* Figure out how many buffers ring_size_kb is */
