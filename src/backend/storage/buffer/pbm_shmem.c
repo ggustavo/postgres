@@ -48,6 +48,12 @@ pbm_idxscan_stride(void)
 static void
 PbmShmemRequest(void *arg)
 {
+	/* the only place that combines the two GUCs (both are PGC_POSTMASTER) */
+	pbm_orig_bgw_active = pbm_enabled && pbm_original_bgwriter;
+	if (pbm_original_bgwriter && !pbm_enabled)
+		ereport(WARNING,
+				(errmsg("pbm_original_bgwriter has no effect because pbm_enabled is off")));
+
 	if (!pbm_enabled)
 		return;
 

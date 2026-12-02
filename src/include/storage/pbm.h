@@ -40,6 +40,14 @@ extern PGDLLIMPORT bool pbm_evict_use_idx_scan;
 extern PGDLLIMPORT int pbm_idx_scan_num_counts;
 extern PGDLLIMPORT bool pbm_lru_if_not_requested;
 extern PGDLLIMPORT bool pbm_use_access_strategies;
+extern PGDLLIMPORT bool pbm_original_bgwriter;
+
+/*
+ * pbm_enabled && pbm_original_bgwriter, computed once at postmaster start
+ * (PbmShmemRequest).  Only this flag is read by PinBuffer and SyncOneBuffer:
+ * it is false whenever pbm_enabled is off.
+ */
+extern PGDLLIMPORT bool pbm_orig_bgw_active;
 extern PGDLLIMPORT bool pbm_fix_trailing_units;
 extern PGDLLIMPORT int pbm_max_scans;
 extern PGDLLIMPORT int pbm_max_bg_segments;
