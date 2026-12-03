@@ -47,6 +47,8 @@ extern PGDLLIMPORT int pbm_max_bg_segments;
 extern PGDLLIMPORT int pbm_max_idx_rels;
 extern PGDLLIMPORT int pbm_max_concurrent_idx_scans;
 extern PGDLLIMPORT bool pbm_debug_trace;
+extern PGDLLIMPORT bool pbm_debug_events;
+extern PGDLLIMPORT int pbm_debug_events_every;
 
 /* Derived from pbm_bg_naest_max_age_s by the GUC assign hook */
 extern PGDLLIMPORT uint64 pbm_bg_naest_max_age_ns;
@@ -112,6 +114,22 @@ typedef enum PbmValId
 extern void pbm_val_add(PbmValId id, uint64 n);
 extern void pbm_val_t3(int kind, BlockNumber head, BlockNumber consumed,
 					   BlockNumber reported, BlockNumber nblocks, uint32 depth);
+
+/*
+ * EXP-08-PBM-VALIDADE, T1 (test version only): with pbm_debug_events on, every
+ * input of the PBM that changes its state is written, in order, to
+ * $PGDATA/pbm_events.txt (one line per event), and every pbm_debug_events_every
+ * events the whole state of the PBM is written in a canonical text form.  The
+ * program test_pbm_state replays the events on the original code and compares
+ * the states.  Nothing here changes a decision of the PBM.
+ */
+extern void pbm_ev_begin(void);
+extern void pbm_ev_note_time(uint64 t);
+extern void pbm_ev_emit(const char *kind, const char *fmt,...) pg_attribute_printf(2, 3);
+#define PBM_EV_BEGIN() \
+	do { if (unlikely(pbm_debug_events)) pbm_ev_begin(); } while (0)
+#define PBM_EV(kind, ...) \
+	do { if (unlikely(pbm_debug_events)) pbm_ev_emit((kind), __VA_ARGS__); } while (0)
 
 struct BufferDesc;
 

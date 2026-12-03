@@ -36,3 +36,26 @@ storage/pbm_update.h that the server runs on the same random sequences
 (pbm_unit_scans.c), and requires equal results bit for bit.  The atomics and
 locks that the port wraps around the arithmetic are not covered.
 
+
+State replay (EXP-08-PBM-VALIDADE, T1): test_pbm_state replays the events that the
+server wrote (pbm_debug_events = on, file $PGDATA/pbm_events.txt) on the WHOLE
+original pbm.c (postgres-pbm pbm_part4, PostgreSQL 14.3, not copied or modified:
+compiled from the original tree) with the original headers, and compares the state
+of the original with the snapshots of the port's state that the server wrote every
+pbm_debug_events_every events (block groups with their scan lists and buffer
+chains, scans, buffers with their statistics and index markers, index scans,
+global speeds; floating point values as hexadecimal bits).
+  Server side:  src/backend/storage/buffer/pbm_events.c (events and snapshots);
+                emission points in pbm.c, pbm_scan.c, pbm_index.c
+  Harness:      test_pbm_state.c (stubs for shared memory, hash tables, locks, the
+                clock (the time of the event), scan descriptors, bitmap iterator)
+Build:  test/modules/test_pbm/build_state.sh [builddir]   (configures the original
+        tree in a separate directory with --with-pbmblockshift=7, the value of the port)
+Run:    test_pbm_state [--show N] [--scans-only] pbm_events.txt
+Run the server with ONE client and no autovacuum, from an empty buffer pool (the
+events must cover everything since the start); with several processes (parallel
+queries, parallel index builds) the order of the lines is not the order of the
+changes, see the header of test_pbm_state.c (--scans-only and the masks).
+pbm_events_snapshot() (SQL) writes a snapshot when no other process works.
+Differences that are intended in the port (A1) are counted and listed at the end of
+the report, not hidden: E1 (abort cleanup), C7 (mid-table synchronized scans).

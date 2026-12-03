@@ -7,6 +7,7 @@ backend_sources += files(
   'freelist.c',
   'localbuf.c',
   'pbm.c',
+  'pbm_events.c',
   'pbm_evict.c',
   'pbm_index.c',
   'pbm_scan.c',

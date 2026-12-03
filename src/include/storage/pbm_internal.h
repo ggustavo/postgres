@@ -365,6 +365,8 @@ typedef struct PbmShared
 
 	/* EXP-08-PBM-VALIDADE: observation counters (PbmValId, then the T3 histograms) */
 	pg_atomic_uint64 val[PBMV_NCOUNTERS + PBMV_T3_TOTAL];
+	/* EXP-08-PBM-VALIDADE T1: sequence number of the events written */
+	pg_atomic_uint64 ev_seq;
 
 	/*
 	 * Stack of empty buffers (no page, no pin), replacing the free list of the
@@ -552,6 +554,10 @@ extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now
 extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);
 extern uint64 pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested,
 								   PbmTraceIdx *trace);
+
+/* pbm_events.c (T1) */
+extern void pbm_ev_snapshot_if_pending(void);
+extern void pbm_ev_snapshot_now(void);
 
 /* pbm_scan.c, pbm_index.c: cleanup of an entry left over by an aborted transaction */
 extern void pbm_scan_abort_cleanup(PbmScan *scan, uint64 id);

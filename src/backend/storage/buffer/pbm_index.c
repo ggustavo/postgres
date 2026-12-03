@@ -109,6 +109,8 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 
 	Assert(pbm_enabled);
 
+	PBM_EV_BEGIN();
+
 	/* not registered if disabled or if there will be too few accesses */
 	if (!pbm_evict_use_idx_scan || exp_accesses < PBM_IDX_MIN_REGISTER_ACCESSES)
 		return;
@@ -185,6 +187,13 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 	if (pbm_debug_trace)
 		elog(LOG, "PBMTRACE IREG id=%" PRIu64 " rel=%u rows=%.17g loops=%.17g corr=%.17g tuples=%.17g nblocks=%u parallel=%d",
 			 id, rel->rd_locator.relNumber, rows, loops, idx_corr, rel_tuples, nblocks, pscan != NULL);
+
+	/* T1: the planner values as hexadecimal bits (exact) */
+	PBM_EV("IR", "id=%" PRIu64 " rel=%u.%u.%u rows=%016" PRIx64 " loops=%016" PRIx64
+		   " corr=%016" PRIx64 " tuples=%016" PRIx64 " nblocks=%u par=%d",
+		   id, rel->rd_locator.spcOid, rel->rd_locator.dbOid, rel->rd_locator.relNumber,
+		   pbm_double_to_u64(rows), pbm_double_to_u64(loops), pbm_double_to_u64(idx_corr),
+		   pbm_double_to_u64(rel_tuples), nblocks, pscan != NULL);
 }
 
 /* Inform the leading scan that this one stops trailing it (original index_scan_unregister_leading_scan) */
@@ -236,7 +245,12 @@ pbm_unregister_index_scan(IndexScanDesc scandesc)
 
 	scandesc->pbm_stats = NULL;
 	pbm_registry_remove(stats, stats->id);
-	pbm_free_idxscan(stats);
+	{
+		const uint64 ev_id = stats->id;
+
+		pbm_free_idxscan(stats);
+		PBM_EV("IU", "id=%" PRIu64, ev_id);	/* EXP-08-PBM-VALIDADE T1 */
+	}
 }
 
 /* An aborted transaction left the entry registered: drop it (no speed update) */
@@ -258,6 +272,7 @@ pbm_idx_abort_cleanup(PbmIdxScan *stats, uint64 id)
 		elog(LOG, "PBMTRACE IUNREG id=%" PRIu64 " aborted", id);
 
 	pbm_free_idxscan(stats);
+	PBM_EV("UA", "id=%" PRIu64 " kind=idx", id);	/* EXP-08-PBM-VALIDADE T1 */
 }
 
 /*-------------------------------------------------------------------------
@@ -432,6 +447,8 @@ pbm_report_index_position(IndexScanDesc scandesc)
 	if (stats == NULL)
 		return;
 
+	PBM_EV_BEGIN();
+
 	/* update the statistics of the scan */
 	cur_cnt = pg_atomic_add_fetch_u64(&stats->total_count, 1);
 	if (pbm_idx_scan_num_counts > 0)
@@ -490,6 +507,18 @@ pbm_report_index_position(IndexScanDesc scandesc)
 	/* trailing scans: write and check the marker on the buffer */
 	if (stats->plan_rows >= PBM_TRAILING_IDX_MIN_ROWS)
 		pbm_index_scan_buf_marker(scandesc, stats);
+
+	/* EXP-08-PBM-VALIDADE T1 */
+	if (unlikely(pbm_debug_events))
+	{
+		Buffer		cb = ((IndexFetchHeapData *) scandesc->xs_heapfetch)->xs_cbuf;
+
+		pbm_ev_emit("IP", "id=%" PRIu64 " ld=%d blk=%u tup=%u buf=%d idx=%u",
+					stats->id, is_leader_or_not_parallel, blk,
+					(uint32) ItemPointerGetOffsetNumber(&scandesc->xs_heaptid),
+					(BufferIsValid(cb) && !BufferIsLocal(cb)) ? (int) (cb - 1) : -1,
+					scandesc->indexRelation->rd_locator.relNumber);
+	}
 }
 
 /* The scan restarts (original PBM_ReportIndexScanRescan) */
@@ -511,6 +540,8 @@ pbm_report_index_rescan(IndexScanDesc scandesc)
 	pg_atomic_write_u32(&stats->cur_blk, InvalidBlockNumber);
 	pg_atomic_write_u32(&stats->max_blk_prev_key, InvalidBlockNumber);
 	pg_atomic_write_u32(&stats->first_blk_cur_key, InvalidBlockNumber);
+
+	PBM_EV("IC", "id=%" PRIu64, stats->id);	/* EXP-08-PBM-VALIDADE T1 */
 }
 
 /*-------------------------------------------------------------------------

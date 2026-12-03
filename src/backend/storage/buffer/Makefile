@@ -19,6 +19,7 @@ OBJS = \
 	freelist.o \
 	localbuf.o \
 	pbm.o \
+	pbm_events.o \
 	pbm_evict.o \
 	pbm_index.o \
 	pbm_scan.o \

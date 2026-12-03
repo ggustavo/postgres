@@ -2380,6 +2380,22 @@
   assign_hook => 'assign_pbm_bg_naest_max_age',
 },
 
+{ name => 'pbm_debug_events', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Writes the inputs and the state of the PBM to pbm_events.txt (test of the port, T1).',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_debug_events',
+  boot_val => 'false',
+},
+
+{ name => 'pbm_debug_events_every', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Number of PBM events between two writes of the PBM state (pbm_debug_events).',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_debug_events_every',
+  boot_val => '10000',
+  min => '1',
+  max => 'INT_MAX',
+},
+
 { name => 'pbm_debug_trace', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Logs PBM eviction samples and victims (testing).',
   flags => 'GUC_NOT_IN_SAMPLE',

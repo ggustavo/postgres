@@ -22,6 +22,7 @@
 
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "lib/stringinfo.h"
 #include "nodes/tidbitmap.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
@@ -440,8 +441,17 @@ void
 pbm_register_seq_scan(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 					  PbmLocalScan *local)
 {
-	if (pbm_register_common(rel, startblock, nblocks, false, 0, local) != NULL)
+	PbmScan    *sc;
+
+	PBM_EV_BEGIN();
+	sc = pbm_register_common(rel, startblock, nblocks, false, 0, local);
+	if (sc != NULL)
+	{
 		pbm_val_add(PBMV_REG_SEQ, 1);	/* EXP-08-PBM-VALIDADE */
+		PBM_EV("SR", "id=%" PRIu64 " rel=%u.%u.%u start=%u nblocks=%u par=0 nw=0",
+			   sc->id, sc->rlocator.spcOid, sc->rlocator.dbOid, sc->rlocator.relNumber,
+			   startblock, nblocks);
+	}
 }
 
 /*
@@ -460,6 +470,8 @@ pbm_register_parallel_seq_scan(Relation rel, struct ParallelBlockTableScanDescDa
 	/* no range limits for the scans we know */
 	if (pbscan->phs_numblock != InvalidBlockNumber)
 		return;
+
+	PBM_EV_BEGIN();
 
 	/* EXP-08-PBM-VALIDADE: C3 (a), the original registers with the start block unset */
 	if (pbscan->phs_startblock == InvalidBlockNumber)
@@ -484,6 +496,10 @@ pbm_register_parallel_seq_scan(Relation rel, struct ParallelBlockTableScanDescDa
 	pbscan->pbm_est_scan_speed = 0.0f;
 	pbscan->pbm_scan_id = scan->id;
 	pbscan->pbm_scan = scan;
+
+	PBM_EV("SR", "id=%" PRIu64 " rel=%u.%u.%u start=%u nblocks=%u par=1 nw=%u",
+		   scan->id, scan->rlocator.spcOid, scan->rlocator.dbOid, scan->rlocator.relNumber,
+		   pbscan->phs_startblock, pbscan->phs_nblocks, nworkers + 1);
 }
 
 /*
@@ -497,9 +513,15 @@ pbm_unregister_scan(PbmLocalScan *local)
 	BlockNumber upper;
 	BlockNumber end;
 	PbmScanStats stats;
+	uint64		ev_id;
+	bool		ev_bm;
+	bool		ev_c7 = false;
 
 	if (scan == NULL)
 		return;
+
+	ev_id = scan->id;			/* EXP-08-PBM-VALIDADE T1 */
+	ev_bm = (local->bm_groups != NULL);
 
 	upper = (scan->nblocks > 0 ? PBM_BLOCK_GROUP(scan->nblocks - 1) + 1 : 0);
 	end = (scan->start_block == 0 ? upper : PBM_BLOCK_GROUP(scan->start_block));
@@ -532,6 +554,7 @@ pbm_unregister_scan(PbmLocalScan *local)
 			if (start == end && end != upper && !local->wrapped)
 			{
 				pbm_val_add(PBMV_C7_MIDTABLE_NOWRAP, 1);	/* EXP-08-PBM-VALIDADE: C7 acts */
+					ev_c7 = true;
 				pbm_remove_scan_range(&local->bg_it, scan, 0, upper);
 			}
 			else
@@ -570,8 +593,14 @@ pbm_unregister_scan(PbmLocalScan *local)
 		elog(LOG, "PBMTRACE UNREG id=%" PRIu64 " scanned=%u", scan->id, stats.blocks_scanned);
 
 	pbm_registry_remove(scan, scan->id);
-	pbm_free_scan(scan);
-	local->scan = NULL;
+	{
+		const bool	ev_par = scan->is_parallel;
+
+		pbm_free_scan(scan);
+		local->scan = NULL;
+		PBM_EV("UN", "id=%" PRIu64 " bm=%d par=%d c7=%d ck_is=%08x", ev_id, ev_bm, ev_par, ev_c7,
+			   pg_atomic_read_u32(&pbm->initial_est_speed));
+	}
 }
 
 /*
@@ -607,6 +636,7 @@ pbm_scan_abort_cleanup(PbmScan *scan, uint64 id)
 		elog(LOG, "PBMTRACE UNREG id=%" PRIu64 " aborted", id);
 
 	pbm_free_scan(scan);
+	PBM_EV("UA", "id=%" PRIu64 " kind=scan", id);	/* EXP-08-PBM-VALIDADE T1 */
 }
 
 /*
@@ -627,6 +657,7 @@ pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos)
 	Assert(pos != InvalidBlockNumber);
 	Assert(scan != NULL);
 
+	PBM_EV_BEGIN();
 	cur_time = pbm_now_ns();
 	elapsed = cur_time - local->last_report_time;
 	blocks = pbm_seq_blocks_since(pos, local->last_pos, scan->nblocks, &local->wrapped);
@@ -642,6 +673,11 @@ pbm_report_seq_position_internal(PbmLocalScan *local, BlockNumber pos)
 	/* remove the scan from the block groups [prev_group, cur_group) */
 	if (cur_group != prev_group)
 		pbm_remove_scan_range_circular(&local->bg_it, scan, prev_group, cur_group);
+
+	/* EXP-08-PBM-VALIDADE T1: ck_* = values after the event, checked at once by the replay */
+	PBM_EV("SP", "id=%" PRIu64 " pos=%u ck_bs=%u ck_sp=%08x", scan->id, pos,
+		   pbm_scan_stats_read(scan).blocks_scanned,
+		   pbm_float_to_u32(pbm_scan_stats_read(scan).est_speed));
 }
 
 /*
@@ -659,6 +695,7 @@ pbm_parallel_participant_init(PbmLocalScan *local,
 	if (scan == NULL || scan->id != pbscan->pbm_scan_id)
 		return;
 
+	PBM_EV_BEGIN();
 	pw->pbm_last_reported_pos = pos;
 	pw->pbm_last_report_time = pbm_now_ns();
 	pw->pbm_scanned_since_last_report = 0;
@@ -670,6 +707,9 @@ pbm_parallel_participant_init(PbmLocalScan *local,
 	/* the leader remembers the chunk size */
 	if (local->scan != NULL)
 		scan->chunk_size = pw->phsw_chunk_size;
+
+	PBM_EV("PI", "id=%" PRIu64 " pos=%u ld=%d cs=%u", scan->id, pos, local->scan != NULL,
+		   pw->phsw_chunk_size);
 }
 
 /*
@@ -699,6 +739,7 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 
 	nblocks = scan->nblocks;
 
+	PBM_EV_BEGIN();
 	cur_time = pbm_now_ns();
 
 	/* update the participant's data and decide about its speed */
@@ -743,6 +784,11 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 	pbm_par_removal_range(last_reported, cur_page, nblocks, &lo, &hi);
 
 	pbm_remove_scan_range_circular(&local->bg_it, scan, lo, hi);
+
+	PBM_EV("PP", "id=%" PRIu64 " cur=%u new=%u ld=%d nal=%" PRIu64 " cs=%u ck_bs=%u ck_sp=%08x",
+		   scan->id, cur_page, new_page, is_leader, pg_atomic_read_u64(&pbscan->phs_nallocated),
+		   pw->phsw_chunk_size, pbm_scan_stats_read(scan).blocks_scanned,
+		   pbm_float_to_u32(pbm_scan_stats_read(scan).est_speed));
 }
 
 /*-------------------------------------------------------------------------
@@ -778,6 +824,8 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 
 	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP || nblocks == 0)
 		return;
+
+	PBM_EV_BEGIN();
 
 	pbm_registry_reserve();
 
@@ -893,6 +941,19 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	local->bm_idx = 0;
 
 	pbm_val_add(PBMV_REG_BITMAP, 1);	/* EXP-08-PBM-VALIDADE */
+
+	if (unlikely(pbm_debug_events))
+	{
+		StringInfoData vb;
+
+		initStringInfo(&vb);
+		for (int i = 0; i < len; i++)
+			appendStringInfo(&vb, "%s%u:%u", i ? "," : "", vec[i].group, vec[i].nblocks);
+		pbm_ev_emit("BR", "id=%" PRIu64 " rel=%u.%u.%u nblocks=%u len=%d v=%s",
+					scan->id, scan->rlocator.spcOid, scan->rlocator.dbOid, scan->rlocator.relNumber,
+					nblocks, len, vb.data);
+		pfree(vb.data);
+	}
 }
 
 /*
@@ -916,6 +977,7 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
 	if (pbm_bitmap_nothing_passed(local->bm_groups, local->bm_len, bg))
 		return;
 
+	PBM_EV_BEGIN();
 	cur_time = pbm_now_ns();
 	elapsed = cur_time - local->last_report_time;
 
@@ -932,6 +994,10 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
 
 	/* remove the scan from the groups passed */
 	pbm_remove_bitmap_groups(local, bg);
+
+	PBM_EV("BP", "id=%" PRIu64 " pos=%u ck_bs=%u ck_sp=%08x", scan->id, pos,
+		   pbm_scan_stats_read(scan).blocks_scanned,
+		   pbm_float_to_u32(pbm_scan_stats_read(scan).est_speed));
 }
 
 /*-------------------------------------------------------------------------

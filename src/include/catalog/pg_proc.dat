@@ -12674,4 +12674,8 @@
   proallargtypes => '{text,int8}', proargmodes => '{o,o}',
   proargnames => '{name,value}', prosrc => 'pbm_validade_stats' },
 
+{ oid => '8233', descr => 'PBM validity version: write a snapshot of the PBM state to pbm_events.txt (EXP-08-PBM-VALIDADE T1)',
+  proname => 'pbm_events_snapshot', provolatile => 'v', prorettype => 'int8',
+  proargtypes => '', prosrc => 'pbm_events_snapshot' },
+
 ]

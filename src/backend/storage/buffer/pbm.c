@@ -43,6 +43,8 @@ int			pbm_max_bg_segments = 4096;
 int			pbm_max_idx_rels = 1024;
 int			pbm_max_concurrent_idx_scans = 1024;
 bool		pbm_debug_trace = false;
+bool		pbm_debug_events = false;
+int			pbm_debug_events_every = 10000;
 
 uint64		pbm_bg_naest_max_age_ns = 10 * UINT64CONST(1000000000);
 
@@ -64,9 +66,14 @@ pbm_now_ns(void)
 {
 	struct timespec now;
 
+	uint64		t;
+
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	return PBM_NS_PER_SEC * (uint64) (now.tv_sec - pbm->start_time_sec) +
+	t = PBM_NS_PER_SEC * (uint64) (now.tv_sec - pbm->start_time_sec) +
 		(uint64) now.tv_nsec;
+	if (unlikely(pbm_debug_events))
+		pbm_ev_note_time(t);	/* EXP-08-PBM-VALIDADE T1: the replay feeds the same time to the original */
+	return t;
 }
 
 /*-------------------------------------------------------------------------
@@ -178,6 +185,8 @@ pbm_on_new_buffer(BufferDesc *buf)
 	Assert(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) >= 1);
 	Assert(buf->tag.blockNum != InvalidBlockNumber);
 
+	PBM_EV_BEGIN();	/* EXP-08-PBM-VALIDADE T1 */
+
 	/* invariant: a buffer without a valid page has no block group */
 	Assert(meta->bg == NULL);
 	Assert(meta->bg_next == PBM_BG_NOT_IN_LIST && meta->bg_prev == PBM_BG_NOT_IN_LIST);
@@ -209,6 +218,10 @@ pbm_on_new_buffer(BufferDesc *buf)
 
 	/* published last: samplers read it under the buffer header lock */
 	meta->bg = group;
+
+	/* EXP-08-PBM-VALIDADE T1 */
+	PBM_EV("NB", "buf=%d tag=%u.%u.%u.%d.%u", buf->buf_id, rlocator.spcOid, rlocator.dbOid,
+		   rlocator.relNumber, (int) BufTagGetForkNum(&buf->tag), buf->tag.blockNum);
 }
 
 /*
@@ -224,6 +237,8 @@ pbm_on_evict(BufferDesc *buf)
 	Assert(pbm_enabled);
 	/* invariant: a buffer with a valid tag has a block group */
 	Assert(group != NULL);
+
+	PBM_EV_BEGIN();	/* EXP-08-PBM-VALIDADE T1 */
 
 	if (group != NULL && group != &pbm->overflow_group)
 	{
@@ -248,6 +263,8 @@ pbm_on_evict(BufferDesc *buf)
 	meta->bg = NULL;
 	meta->iscan = NULL;
 	pbm_clear_buffer_stats(meta);
+
+	PBM_EV("EV", "buf=%d", buf->buf_id);	/* EXP-08-PBM-VALIDADE T1 */
 }
 
 /*
@@ -310,12 +327,15 @@ pbm_on_access(BufferDesc *buf)
 
 	Assert(pbm_enabled);
 
+	PBM_EV_BEGIN();
 	now = pbm_now_ns();
 
 	SpinLockAcquire(&meta->slock);
 	pbm_buffer_access_update(&meta->nrecent_accesses, &meta->avg_recent_inter_access,
 							 &meta->last_access, now);
 	SpinLockRelease(&meta->slock);
+
+	PBM_EV("AC", "buf=%d", buf->buf_id);	/* EXP-08-PBM-VALIDADE T1 */
 }
 
 /*
