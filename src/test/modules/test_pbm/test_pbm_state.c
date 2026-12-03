@@ -579,7 +579,8 @@ typedef struct Snap
 {
 	uint64		seq;
 	bool		quiet;			/* written by pbm_events_snapshot(): no other process was working */
-	Lines		lines;
+	bool		complete;		/* ENDSNAP seen (a file cut in the middle of a snapshot is not compared) */
+	off_t		off;			/* offset of the line after the SNAP header: lines are read when compared */
 } Snap;
 
 static const char *
@@ -1860,6 +1861,8 @@ main(int argc, char **argv)
 	long		next_snap = 0;
 	long		unsorted = 0;
 	bool		all_equal = true;
+	off_t		pos = 0;
+	long		n_incomplete = 0;
 
 	for (int i = 1; i < argc; i++)
 	{
@@ -1886,6 +1889,7 @@ main(int argc, char **argv)
 
 	while ((len = getline(&line, &cap, f)) > 0)
 	{
+		pos += len;
 		if (line[len - 1] == '\n')
 			line[--len] = '\0';
 
@@ -1893,10 +1897,9 @@ main(int argc, char **argv)
 		{
 			if (strncmp(line, "ENDSNAP", 7) == 0)
 			{
+				cur->complete = true;
 				cur = NULL;
-				continue;
 			}
-			lines_push(&cur->lines, strdup(line));
 			continue;
 		}
 		if (strncmp(line, "CFG ", 4) == 0)
@@ -1920,6 +1923,7 @@ main(int argc, char **argv)
 			memset(cur, 0, sizeof(*cur));
 			cur->seq = strtoull(line + strlen("SNAP seq="), NULL, 10);
 			cur->quiet = (strstr(line, " q=1") != NULL);
+			cur->off = pos;
 			continue;
 		}
 		if (strncmp(line, "E ", 2) == 0)
@@ -1973,7 +1977,11 @@ main(int argc, char **argv)
 			continue;
 		}
 	}
-	fclose(f);
+	if (cur != NULL)
+		cur->complete = false;
+	for (long i = 0; i < nsnap; i++)
+		if (!snaps[i].complete)
+			n_incomplete++;
 
 	for (long i = 1; i < nev; i++)
 		if (evs[i].seq < evs[i - 1].seq)
@@ -2027,9 +2035,25 @@ main(int argc, char **argv)
 			Snap	   *s = &snaps[next_snap];
 			Lines		orig = {NULL, 0, 0};
 			bool		ok;
+			Lines		portl = {NULL, 0, 0};
 
+			if (!s->complete)
+			{
+				next_snap++;
+				continue;
+			}
+			fseeko(f, s->off, SEEK_SET);
+			while ((len = getline(&line, &cap, f)) > 0)
+			{
+				if (line[len - 1] == '\n')
+					line[--len] = '\0';
+				if (strncmp(line, "ENDSNAP", 7) == 0)
+					break;
+				lines_push(&portl, strdup(line));
+			}
 			dump_orig(&orig);
-			ok = compare_snapshot(s->seq, &s->lines, &orig, s->quiet);
+			ok = compare_snapshot(s->seq, &portl, &orig, s->quiet);
+			lines_free(&portl);
 			if (s->quiet)
 			{
 				n_quiet++;
@@ -2057,6 +2081,8 @@ main(int argc, char **argv)
 		   n_quiet_bad, n_snaps_bad);
 	if (masked_lines)
 		printf("lines with the parallel scans' blocks scanned / allocated / scan lists masked (snapshots with participants running): %ld\n", masked_lines);
+	if (n_incomplete)
+		printf("snapshots cut off at the end of the file (not compared): %ld\n", n_incomplete);
 	if (first_bad_seq)
 		printf("first snapshot with a difference: after event %" PRIu64 "\n", first_bad_seq);
 	printf("\n%-18s %12s %10s %10s %10s\n", "section", "lines", "differ", "only port", "only orig");
