@@ -4447,6 +4447,11 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 void
 AtEOXact_Buffers(bool isCommit)
 {
+	/* an ERROR may have left the ring mark set or a notice attached */
+	bac_ring_state = BAC_RING_NO;
+	if (!isCommit)
+		BacNoticeDetachAll();
+
 	CheckForBufferLeaks();
 
 	AtEOXact_LocalBuffers(isCommit);

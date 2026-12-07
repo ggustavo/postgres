@@ -1328,6 +1328,17 @@ BacNoticeAttach(uint64 handle, const RelFileLocator *rlocator)
 	n_local_notices++;
 }
 
+/*
+ * A transaction aborted: its scans never reach BacNoticeEnd().  Forget what
+ * this process was attached to, so later reads of the same relation do not
+ * keep the abandoned notice alive; it stays in use until it expires.
+ */
+void
+BacNoticeDetachAll(void)
+{
+	n_local_notices = 0;
+}
+
 /* The notice that this process's reads of a relation belong to, or 0 */
 static uint64
 BacNoticeOfRelation(const RelFileLocator *rlocator)

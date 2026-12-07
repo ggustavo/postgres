@@ -419,6 +419,7 @@ extern void BacScanSnapshotDrop(void);
 extern uint64 BacNoticeRegister(Relation rel, TIDBitmap *tbm, dsa_area *dsa,
 								bool parallel);
 extern void BacNoticeAttach(uint64 handle, const RelFileLocator *rlocator);
+extern void BacNoticeDetachAll(void);
 extern void BacNoticeEnd(uint64 handle, bool owner);
 extern bool BacRingAdmit(const RelFileLocator *rlocator, BlockNumber blk);
 extern BufferDesc *BacDeadQueueVictim(uint32 now, uint64 *buf_state,
