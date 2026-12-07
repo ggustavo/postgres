@@ -19,6 +19,7 @@
 #include "storage/bac.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
+#include "storage/ipc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
 #include "utils/timestamp.h"
@@ -36,11 +37,14 @@ bool		bac_debug_trace = false;
 bool		bac_extent_stats = true;
 bool		bac_extent_evict = true;
 bool		bac_extent_rate = true;
+bool		bac_scan_predict = true;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
 BacControl *BacCtl = NULL;
 BacExtent  *BacExtentArray = NULL;
+BacScan    *BacScanArray = NULL;
+BacScanLen *BacScanLenArray = NULL;
 
 static uint32 BacExtentTableSize(void);
 static void BacShmemRequest(void *arg);
@@ -69,6 +73,14 @@ BacShmemRequest(void *arg)
 					   .size = mul_size(BacExtentTableSize(), sizeof(BacExtent)),
 					   .ptr = (void **) &BacExtentArray
 		);
+	ShmemRequestStruct(.name = "BAC Scan Table",
+					   .size = mul_size(BAC_SCAN_SLOTS, sizeof(BacScan)),
+					   .ptr = (void **) &BacScanArray
+		);
+	ShmemRequestStruct(.name = "BAC Scan Lengths",
+					   .size = mul_size(BAC_SCAN_LEN_SLOTS, sizeof(BacScanLen)),
+					   .ptr = (void **) &BacScanLenArray
+		);
 }
 
 /*
@@ -90,6 +102,34 @@ BacShmemInit(void *arg)
 	memset(BacMetaArray, 0, mul_size(NBuffers, sizeof(BacMeta)));
 	memset(BacExtentArray, 0, mul_size(BacExtentTableSize(), sizeof(BacExtent)));
 	BacCtl->ext_mask = BacExtentTableSize() - 1;
+	memset(BacScanArray, 0, mul_size(BAC_SCAN_SLOTS, sizeof(BacScan)));
+	for (int i = 0; i < BAC_SCAN_SLOTS; i++)
+		pg_atomic_init_u32(&BacScanArray[i].gen, 0);
+	memset(BacScanLenArray, 0, mul_size(BAC_SCAN_LEN_SLOTS, sizeof(BacScanLen)));
+	for (int i = 0; i < BAC_SCAN_SLOTS / 64; i++)
+		pg_atomic_init_u64(&BacCtl->scan_used[i], 0);
+	pg_atomic_init_u64(&BacCtl->scan_claims, 0);
+	pg_atomic_init_u64(&BacCtl->scan_reused, 0);
+	pg_atomic_init_u64(&BacCtl->scan_restarts, 0);
+	pg_atomic_init_u64(&BacCtl->scan_full, 0);
+	pg_atomic_init_u64(&BacCtl->scan_ended, 0);
+	pg_atomic_init_u64(&BacCtl->scan_obs, 0);
+	pg_atomic_init_u64(&BacCtl->scan_active_sum, 0);
+	pg_atomic_init_u64(&BacCtl->scan_expired_sum, 0);
+	pg_atomic_init_u32(&BacCtl->scan_active_max, 0);
+	pg_atomic_init_u32(&BacCtl->pred_next, 0);
+	pg_atomic_init_u64(&BacCtl->pred_taken, 0);
+	pg_atomic_init_u64(&BacCtl->pred_lost, 0);
+	pg_atomic_init_u64(&BacCtl->pred_n, 0);
+	pg_atomic_init_u64(&BacCtl->pred_sum_t, 0);
+	pg_atomic_init_u64(&BacCtl->pred_sum_real, 0);
+	pg_atomic_init_u64(&BacCtl->pred_sum_abserr, 0);
+	pg_atomic_init_u64(&BacCtl->pred_within, 0);
+	for (int i = 0; i < BAC_PRED_SAMPLES; i++)
+	{
+		pg_atomic_init_u32(&BacCtl->pred[i].state, 0);
+		BacCtl->pred[i].relNumber = InvalidRelFileNumber;
+	}
 
 	pg_atomic_init_u64(&BacCtl->now, 0);
 	pg_atomic_init_u32(&BacCtl->threshold, (uint32) NBuffers);
@@ -377,10 +417,11 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 				for (int i = 0; i < 2; i++)
 					for (int j = 0; j < BAC_NCLASSES; j++)
 						c[i][j] = pg_atomic_read_u64(&BacCtl->vic_class[i][j]);
-				/* order of each list: none, one, multi, stopped, visit */
-				elog(LOG, "BAC classes vic_page=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT " vic_seq=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT,
-					 c[0][0], c[0][1], c[0][2], c[0][3], c[0][4],
-					 c[1][0], c[1][1], c[1][2], c[1][3], c[1][4]);
+				/* order of each list: none, one, multi, stopped, visit, pred */
+				elog(LOG, "BAC classes vic_page=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT " vic_seq=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT,
+					 c[0][0], c[0][1], c[0][2], c[0][3], c[0][4], c[0][5],
+					 c[1][0], c[1][1], c[1][2], c[1][3], c[1][4], c[1][5]);
+				BacScanObserve();
 			}
 			if (unlikely(bac_debug_trace))
 			{
@@ -796,6 +837,494 @@ BacCountSiblings(int evicted, int absent, int pinned, int dirty, int noseq,
 }
 
 /*
+ * G: prediction of the running scans (bac_scan_predict).
+ *
+ * Every read of a read_stream (StartReadBuffers, plural) of a main fork with
+ * the default strategy reports its first block (BacScanAdvance).  Each
+ * process keeps a small local map relation -> slot of the shared scan table;
+ * the first read of a relation takes a slot, the next ones move "cur" and
+ * sample the speed in blocks per unit of virtual time (EWMA, one sample per
+ * BAC_SCAN_SAMPLE of virtual time).  Parallel workers are processes of their
+ * own, so they take their own slots.
+ *
+ * A scan ends without a hook: a slot not updated for NBuffers / 8 of virtual
+ * time has expired, and the next process that needs a slot takes it over; a
+ * process also releases its slots when it exits, and starts its scan anew
+ * when it reads a block behind "cur".  The length of each scan that ends
+ * (cur - start + 1) feeds Lr, the typical scan length of its relation (EWMA
+ * in a small hash table); a scan is assumed to reach start + Lr (or the end
+ * of the relation while Lr is unknown).
+ *
+ * Score of a page of a scan (BacScanAdjust): t = the least (block - cur) /
+ * speed over the running scans of its relation with cur <= block <= reach:
+ * the predicted time until a scan reads it (Belady over the predicted
+ * future).  A page that no scan is predicted to reach scores
+ * 16 * NBuffers + its score without G, so it leaves before every predicted
+ * page, and among those the order without G holds.
+ */
+#define BAC_SCAN_LOCAL		8
+#define BAC_SCAN_SAMPLE		64
+#define BAC_SCAN_PROBES		4
+
+static struct
+{
+	Oid			spcOid;
+	Oid			dbOid;
+	RelFileNumber relNumber;
+	int			slot;
+	uint32		gen;
+}			local_scans[BAC_SCAN_LOCAL];
+static int	n_local_scans = 0;
+static int	next_local_scan = 0;	/* round-robin victim when full */
+static bool scan_exit_registered = false;
+
+static inline uint32
+BacScanExpiry(void)
+{
+	return (uint32) Max(BAC_SCAN_SAMPLE, NBuffers / 8);
+}
+
+static inline uint64
+BacScanRelHash(Oid spcOid, Oid dbOid, RelFileNumber relNumber)
+{
+	uint32		key[3];
+
+	key[0] = spcOid;
+	key[1] = dbOid;
+	key[2] = relNumber;
+	return hash_bytes_extended((const unsigned char *) key, sizeof(key), 0);
+}
+
+/*
+ * bac_debug_trace: one observation of the scan table (at each window of H):
+ * running and expired slots, and a log line with the G counters, the
+ * prediction error and Lr of up to 8 relations.
+ */
+void
+BacScanObserve(void)
+{
+	uint32		now = BacNow();
+	int			active = 0,
+				expired = 0;
+	uint32		max;
+	uint64		obs,
+				n;
+	char		lr[8 * 32];
+	int			len = 0,
+				shown = 0;
+
+	for (int w = 0; w < BAC_SCAN_SLOTS / 64; w++)
+	{
+		uint64		used = pg_atomic_read_u64(&BacCtl->scan_used[w]);
+
+		while (used != 0)
+		{
+			BacScan    *s = &BacScanArray[w * 64 + pg_rightmost_one_pos64(used)];
+
+			used &= used - 1;
+			if (BacElapsed(now, s->last_now) > BacScanExpiry())
+				expired++;
+			else
+				active++;
+		}
+	}
+	obs = pg_atomic_add_fetch_u64(&BacCtl->scan_obs, 1);
+	pg_atomic_fetch_add_u64(&BacCtl->scan_active_sum, active);
+	pg_atomic_fetch_add_u64(&BacCtl->scan_expired_sum, expired);
+	max = pg_atomic_read_u32(&BacCtl->scan_active_max);
+	while ((uint32) active > max &&
+		   !pg_atomic_compare_exchange_u32(&BacCtl->scan_active_max, &max,
+										   (uint32) active))
+		;
+
+	lr[0] = '\0';
+	for (int i = 0; i < BAC_SCAN_LEN_SLOTS && shown < 8; i++)
+	{
+		BacScanLen *e = &BacScanLenArray[i];
+
+		if (e->fingerprint == 0)
+			continue;
+		len += snprintf(lr + len, sizeof(lr) - len, "%s%u:%.0f",
+						shown ? "," : "", e->relNumber, e->len);
+		shown++;
+	}
+
+	n = pg_atomic_read_u64(&BacCtl->pred_n);
+	elog(LOG, "BAC scan active=%d expired=%d active_avg=%.2f active_max=%u expired_avg=%.2f claims=" UINT64_FORMAT " reused=" UINT64_FORMAT " restarts=" UINT64_FORMAT " full=" UINT64_FORMAT " ended=" UINT64_FORMAT " pred_taken=" UINT64_FORMAT " pred_lost=" UINT64_FORMAT " pred_n=" UINT64_FORMAT " pred_avg_t=%.0f pred_avg_real=%.0f pred_avg_abserr=%.0f pred_within=" UINT64_FORMAT " Lr=%s",
+		 active, expired,
+		 (double) pg_atomic_read_u64(&BacCtl->scan_active_sum) / obs,
+		 pg_atomic_read_u32(&BacCtl->scan_active_max),
+		 (double) pg_atomic_read_u64(&BacCtl->scan_expired_sum) / obs,
+		 pg_atomic_read_u64(&BacCtl->scan_claims),
+		 pg_atomic_read_u64(&BacCtl->scan_reused),
+		 pg_atomic_read_u64(&BacCtl->scan_restarts),
+		 pg_atomic_read_u64(&BacCtl->scan_full),
+		 pg_atomic_read_u64(&BacCtl->scan_ended),
+		 pg_atomic_read_u64(&BacCtl->pred_taken),
+		 pg_atomic_read_u64(&BacCtl->pred_lost),
+		 n,
+		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_t) / n : 0,
+		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_real) / n : 0,
+		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_abserr) / n : 0,
+		 pg_atomic_read_u64(&BacCtl->pred_within),
+		 lr);
+}
+
+/* bac_debug_trace: keep a sampled prediction (see BacPredSample) */
+static void
+BacPredSampleTake(RelFileNumber relNumber, BlockNumber blk, uint32 now,
+				  uint32 t)
+{
+	uint32		i = pg_atomic_fetch_add_u32(&BacCtl->pred_next, 1) % BAC_PRED_SAMPLES;
+	BacPredSample *p = &BacCtl->pred[i];
+	uint32		st = pg_atomic_read_u32(&p->state);
+
+	if (st == 1 || st == 3)
+		return;					/* busy */
+	if (!pg_atomic_compare_exchange_u32(&p->state, &st, 1))
+		return;
+	if (st == 2)
+		pg_atomic_fetch_add_u64(&BacCtl->pred_lost, 1);
+	p->relNumber = relNumber;
+	p->blk = blk;
+	p->at = now;
+	p->t = t;
+	pg_write_barrier();
+	pg_atomic_write_u32(&p->state, 2);
+	pg_atomic_fetch_add_u64(&BacCtl->pred_taken, 1);
+}
+
+/* bac_debug_trace: a scan reads [blk, blk + nblocks): match the samples */
+static void
+BacPredSampleMatch(RelFileNumber relNumber, BlockNumber blk, int nblocks,
+				   uint32 now)
+{
+	for (int i = 0; i < BAC_PRED_SAMPLES; i++)
+	{
+		BacPredSample *p = &BacCtl->pred[i];
+		uint32		st = 2;
+		uint32		real,
+					t,
+					err;
+
+		if (pg_atomic_read_u32(&p->state) != 2 || p->relNumber != relNumber ||
+			p->blk < blk || p->blk >= blk + (uint32) nblocks)
+			continue;
+		if (!pg_atomic_compare_exchange_u32(&p->state, &st, 3))
+			continue;
+		pg_read_barrier();
+		if (p->relNumber == relNumber && p->blk >= blk &&
+			p->blk < blk + (uint32) nblocks)
+		{
+			real = BacElapsed(now, p->at);
+			t = p->t;
+			err = real > t ? real - t : t - real;
+			pg_atomic_fetch_add_u64(&BacCtl->pred_n, 1);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_t, t);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_real, real);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_abserr, err);
+			if (err <= Max(t / 2, 64))
+				pg_atomic_fetch_add_u64(&BacCtl->pred_within, 1);
+			pg_atomic_write_u32(&p->state, 0);
+		}
+		else
+			pg_atomic_write_u32(&p->state, 2);
+	}
+}
+
+/* Lr of a relation, 0 if unknown */
+static float
+BacScanLenOf(Oid spcOid, Oid dbOid, RelFileNumber relNumber)
+{
+	uint64		hash = BacScanRelHash(spcOid, dbOid, relNumber);
+	uint32		fingerprint = (uint32) (hash >> 32) | 1;
+
+	for (int i = 0; i < BAC_SCAN_PROBES; i++)
+	{
+		BacScanLen *e = &BacScanLenArray[((uint32) hash + i) & (BAC_SCAN_LEN_SLOTS - 1)];
+
+		if (e->fingerprint == fingerprint)
+			return e->len;
+	}
+	return 0;
+}
+
+/* The scan in slot s ended: feed its length into Lr */
+static void
+BacScanEnded(BacScan *s)
+{
+	uint32		start = s->start;
+	uint32		cur = s->cur;
+	uint64		hash;
+	uint32		fingerprint;
+	float		len;
+	BacScanLen *slot = NULL;
+
+	if (s->relNumber == InvalidRelFileNumber || cur < start)
+		return;
+	hash = BacScanRelHash(s->spcOid, s->dbOid, s->relNumber);
+	fingerprint = (uint32) (hash >> 32) | 1;
+	len = (float) (cur - start) + 1;
+	pg_atomic_fetch_add_u64(&BacCtl->scan_ended, 1);
+	for (int i = 0; i < BAC_SCAN_PROBES; i++)
+	{
+		BacScanLen *e = &BacScanLenArray[((uint32) hash + i) & (BAC_SCAN_LEN_SLOTS - 1)];
+
+		if (e->fingerprint == fingerprint)
+		{
+			e->len = e->len + (float) bac_alpha * (len - e->len);
+			return;
+		}
+		if (slot == NULL && e->fingerprint == 0)
+			slot = e;
+	}
+	if (slot == NULL)			/* all probes taken: replace the first one */
+		slot = &BacScanLenArray[(uint32) hash & (BAC_SCAN_LEN_SLOTS - 1)];
+	slot->len = len;
+	slot->relNumber = s->relNumber;
+	slot->fingerprint = fingerprint;
+}
+
+/* Start a scan at blk in slot s (owned by us) */
+static void
+BacScanStart(BacScan *s, const RelFileLocator *rlocator, BlockNumber blk,
+			 uint32 now)
+{
+	s->spcOid = rlocator->spcOid;
+	s->dbOid = rlocator->dbOid;
+	s->relNumber = rlocator->relNumber;
+	s->start = blk;
+	s->cur = blk;
+	s->anchor_blk = blk;
+	s->anchor_now = now;
+	s->speed = 0;
+	s->last_now = now;
+}
+
+/* Release a slot of ours, if it is still ours */
+static void
+BacScanRelease(int slot, uint32 gen)
+{
+	BacScan    *s = &BacScanArray[slot];
+
+	if (pg_atomic_read_u32(&s->gen) != gen)
+		return;
+	BacScanEnded(s);
+	s->relNumber = InvalidRelFileNumber;
+	pg_atomic_fetch_and_u64(&BacCtl->scan_used[slot / 64],
+							~(UINT64CONST(1) << (slot % 64)));
+}
+
+static void
+BacScanAtExit(int code, Datum arg)
+{
+	if (BacCtl == NULL)
+		return;
+	for (int i = 0; i < n_local_scans; i++)
+		BacScanRelease(local_scans[i].slot, local_scans[i].gen);
+	n_local_scans = 0;
+}
+
+/* Take a free slot, or an expired one; -1 if none */
+static int
+BacScanClaim(uint32 now, uint32 *gen)
+{
+	for (int w = 0; w < BAC_SCAN_SLOTS / 64; w++)
+	{
+		uint64		used = pg_atomic_read_u64(&BacCtl->scan_used[w]);
+
+		while (~used != 0)
+		{
+			int			bit = pg_rightmost_one_pos64(~used);
+			uint64		mask = UINT64CONST(1) << bit;
+			uint64		old = pg_atomic_fetch_or_u64(&BacCtl->scan_used[w], mask);
+
+			if (!(old & mask))
+			{
+				int			slot = w * 64 + bit;
+
+				*gen = pg_atomic_add_fetch_u32(&BacScanArray[slot].gen, 1);
+				pg_atomic_fetch_add_u64(&BacCtl->scan_claims, 1);
+				return slot;
+			}
+			used = old | mask;
+		}
+	}
+
+	for (int i = 0; i < BAC_SCAN_SLOTS; i++)
+	{
+		BacScan    *s = &BacScanArray[i];
+		uint32		g = pg_atomic_read_u32(&s->gen);
+
+		if (BacElapsed(now, s->last_now) <= BacScanExpiry())
+			continue;
+		if (pg_atomic_compare_exchange_u32(&s->gen, &g, g + 1))
+		{
+			BacScanEnded(s);
+			*gen = g + 1;
+			pg_atomic_fetch_add_u64(&BacCtl->scan_reused, 1);
+			return i;
+		}
+	}
+	pg_atomic_fetch_add_u64(&BacCtl->scan_full, 1);
+	return -1;
+}
+
+/*
+ * A read_stream of a relation's main fork, with the default strategy, starts
+ * a read at blk.
+ */
+void
+BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
+{
+	uint32		now = BacNow();
+	int			i;
+	BacScan    *s;
+	int			slot;
+	uint32		gen;
+
+	if (unlikely(bac_debug_trace))
+		BacPredSampleMatch(rlocator->relNumber, blk, nblocks, now);
+
+	for (i = 0; i < n_local_scans; i++)
+	{
+		if (local_scans[i].relNumber == rlocator->relNumber &&
+			local_scans[i].dbOid == rlocator->dbOid &&
+			local_scans[i].spcOid == rlocator->spcOid)
+			break;
+	}
+
+	if (i < n_local_scans &&
+		pg_atomic_read_u32(&BacScanArray[local_scans[i].slot].gen) == local_scans[i].gen)
+	{
+		s = &BacScanArray[local_scans[i].slot];
+		if (blk < s->cur || BacElapsed(now, s->last_now) > BacScanExpiry())
+		{
+			/* a new scan of the same relation by this process */
+			BacScanEnded(s);
+			BacScanStart(s, rlocator, blk, now);
+			pg_atomic_fetch_add_u64(&BacCtl->scan_restarts, 1);
+			return;
+		}
+		if (blk != s->cur)
+			s->cur = blk;
+		if (BacElapsed(now, s->anchor_now) >= BAC_SCAN_SAMPLE)
+		{
+			float		inst = (float) (blk - s->anchor_blk) /
+				(float) BacElapsed(now, s->anchor_now);
+
+			s->speed = s->speed > 0 ?
+				s->speed + (float) bac_alpha * (inst - s->speed) : inst;
+			s->anchor_blk = blk;
+			s->anchor_now = now;
+		}
+		if (s->last_now != now)
+			s->last_now = now;
+		return;
+	}
+
+	/* no slot of ours for this relation: take one */
+	slot = BacScanClaim(now, &gen);
+	if (slot < 0)
+		return;
+	BacScanStart(&BacScanArray[slot], rlocator, blk, now);
+
+	if (!scan_exit_registered)
+	{
+		on_shmem_exit(BacScanAtExit, 0);
+		scan_exit_registered = true;
+	}
+	if (i >= n_local_scans)
+	{
+		if (n_local_scans < BAC_SCAN_LOCAL)
+			i = n_local_scans++;
+		else
+		{
+			/* local map full: release its oldest entry */
+			i = next_local_scan;
+			next_local_scan = (next_local_scan + 1) % BAC_SCAN_LOCAL;
+			BacScanRelease(local_scans[i].slot, local_scans[i].gen);
+		}
+	}
+	local_scans[i].spcOid = rlocator->spcOid;
+	local_scans[i].dbOid = rlocator->dbOid;
+	local_scans[i].relNumber = rlocator->relNumber;
+	local_scans[i].slot = slot;
+	local_scans[i].gen = gen;
+}
+
+/*
+ * Score of a page of a scan with G (see above), given its score without G.
+ * The tag is read without a lock: a race only gives a wrong score.
+ */
+uint32
+BacScanAdjust(int buf_id, uint32 now, uint32 score, bool candidate,
+			  BacClass *cls)
+{
+	BufferDesc *buf = GetBufferDescriptor(buf_id);
+	RelFileNumber relNumber = BufTagGetRelNumber(&buf->tag);
+	Oid			dbOid = buf->tag.dbOid;
+	Oid			spcOid = buf->tag.spcOid;
+	BlockNumber blk = buf->tag.blockNum;
+	uint64		limit = (uint64) NBuffers * 16;
+	double		best = -1;
+	float		len = -1;
+
+	if (BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM)
+	{
+		for (int w = 0; w < BAC_SCAN_SLOTS / 64; w++)
+		{
+			uint64		used = pg_atomic_read_u64(&BacCtl->scan_used[w]);
+
+			while (used != 0)
+			{
+				int			bit = pg_rightmost_one_pos64(used);
+				BacScan    *s = &BacScanArray[w * 64 + bit];
+				uint32		cur;
+				uint32		start;
+				float		speed;
+				double		t;
+
+				used &= used - 1;
+				if (s->relNumber != relNumber || s->dbOid != dbOid ||
+					s->spcOid != spcOid)
+					continue;
+				if (BacElapsed(now, s->last_now) > BacScanExpiry())
+					continue;
+				cur = s->cur;
+				start = s->start;
+				if (blk < cur)
+					continue;
+				if (len < 0)
+					len = BacScanLenOf(spcOid, dbOid, relNumber);
+				if (len > 0 && (double) blk > (double) start + len)
+					continue;
+				speed = s->speed;
+				if (!(speed > 0))
+					speed = 1;	/* unknown yet: a scan that misses */
+				t = (double) (blk - cur) / speed;
+				if (best < 0 || t < best)
+					best = t;
+			}
+		}
+	}
+
+	if (best >= 0)
+	{
+		uint32		t = (uint32) Min(best, (double) (limit - 1));
+		static uint32 predicted = 0;
+
+		*cls = BAC_CLASS_PRED;
+		if (candidate && unlikely(bac_debug_trace) &&
+			(++predicted & 255) == 0)
+			BacPredSampleTake(relNumber, blk, now, t);
+		return t;
+	}
+	/* 64-bit sum, capped at the end */
+	return (uint32) Min(limit + (uint64) score, (uint64) PG_UINT32_MAX);
+}
+
+/*
  * bac_debug_trace: log the predictor state of one page out of 256 that leave
  * the pool, so that nref/gap/err can be checked against the workload.
  */
@@ -866,10 +1395,10 @@ BacTraceInvariants(void)
 		 pg_atomic_read_u64(&BacCtl->evictions),
 		 pg_atomic_read_u64(&BacCtl->inspections),
 		 pinned_victims, BacNow());
-	elog(LOG, "BAC invariants classes none=%d one=%d multi=%d stopped=%d visit=%d",
+	elog(LOG, "BAC invariants classes none=%d one=%d multi=%d stopped=%d visit=%d pred=%d",
 		 classes[BAC_CLASS_NONE], classes[BAC_CLASS_ONE],
 		 classes[BAC_CLASS_MULTI], classes[BAC_CLASS_STOPPED],
-		 classes[BAC_CLASS_VISIT]);
+		 classes[BAC_CLASS_VISIT], classes[BAC_CLASS_PRED]);
 
 	if (H < 64 || (uint64) H > (uint64) NBuffers * 16)
 		elog(WARNING, "BAC invariant violated: threshold %u out of bounds", H);

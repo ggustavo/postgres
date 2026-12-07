@@ -1610,6 +1610,17 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		did_start_io = true;
 	}
 
+	/*
+	 * BAC (G): a read of a read_stream with the default strategy reports the
+	 * position of its scan, hits included.
+	 */
+	if (bac_enabled && allow_forwarding && BacScanPredictOn() &&
+		operation->strategy == NULL &&
+		operation->persistence != RELPERSISTENCE_TEMP &&
+		operation->forknum == MAIN_FORKNUM)
+		BacScanAdvance(&operation->smgr->smgr_rlocator.locator, blockNum,
+					   *nblocks);
+
 	/* BAC: size and alignment of the reads started, for tracing */
 	if (bac_enabled && unlikely(bac_debug_trace) && did_start_io &&
 		operation->persistence != RELPERSISTENCE_TEMP)

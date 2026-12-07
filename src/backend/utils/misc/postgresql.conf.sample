@@ -220,6 +220,7 @@
 #bac_extent_stats = on
 #bac_extent_evict = on
 #bac_extent_rate = on
+#bac_scan_predict = on
 
 # - I/O -
 

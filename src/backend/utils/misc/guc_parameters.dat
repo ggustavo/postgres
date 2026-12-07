@@ -387,6 +387,13 @@
   max => '65536',
 },
 
+{ name => 'bac_scan_predict', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'BAC: scores pages of scans by the predicted time until a running scan reads them.',
+  long_desc => 'Pages that no running scan is predicted to reach are evicted first.',
+  variable => 'bac_scan_predict',
+  boot_val => 'true',
+},
+
 { name => 'bac_target_inspections', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'BAC: number of unpinned buffers compared per eviction; the one with the highest score is evicted.',
   variable => 'bac_target_inspections',

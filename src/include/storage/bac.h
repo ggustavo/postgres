@@ -38,6 +38,7 @@ extern PGDLLIMPORT bool bac_debug_trace;
 extern PGDLLIMPORT bool bac_extent_stats;
 extern PGDLLIMPORT bool bac_extent_evict;
 extern PGDLLIMPORT bool bac_extent_rate;
+extern PGDLLIMPORT bool bac_scan_predict;
 
 /* BacMeta.flags */
 #define BAC_SEQ			0x01	/* loaded by a read of several blocks */
@@ -70,6 +71,12 @@ BacExtentRateOn(void)
 	return bac_extent_rate && !InitializingParallelWorker;
 }
 
+static inline bool
+BacScanPredictOn(void)
+{
+	return bac_scan_predict && !InitializingParallelWorker;
+}
+
 /*
  * Classes of a unit (an extent of a scan, or a page) under bac_extent_rate
  * (see BacUnitScore).
@@ -81,9 +88,10 @@ typedef enum BacClass
 	BAC_CLASS_MULTI,			/* several visits: scored by its rate */
 	BAC_CLASS_STOPPED,			/* several visits, then stopped coming back */
 	BAC_CLASS_VISIT,			/* extent being visited: score 0 */
+	BAC_CLASS_PRED,				/* a running scan will reach it (G) */
 } BacClass;
 
-#define BAC_NCLASSES		5
+#define BAC_NCLASSES		6
 
 /* Score base of the units of one visit: above any mean interval m */
 #define BAC_ONE_VISIT		((uint32) 1 << 30)
@@ -134,6 +142,54 @@ typedef struct BacExtent
 
 StaticAssertDecl(sizeof(BacExtent) == 24, "BacExtent must be 24 bytes");
 
+/*
+ * Slot of the shared table of running scans (G, bac_scan_predict): where a
+ * read_stream of a relation's main fork is and how fast it moves.  Updated
+ * without locks by the owning process only; ownership is "gen equals the
+ * value I got when I claimed it".  Readers accept torn values.
+ */
+#define BAC_SCAN_SLOTS		128
+
+typedef struct BacScan
+{
+	pg_atomic_uint32 gen;		/* bumped by every claim */
+	Oid			spcOid;
+	Oid			dbOid;
+	RelFileNumber relNumber;
+	uint32		start;			/* first block read */
+	uint32		cur;			/* last block read */
+	uint32		anchor_blk;		/* block and time of the last speed sample */
+	uint32		anchor_now;
+	uint32		last_now;		/* virtual time of the last update */
+	float		speed;			/* blocks per unit of virtual time (EWMA) */
+} BacScan;
+
+/* Typical scan length of a relation (G): EWMA over the scans that ended */
+#define BAC_SCAN_LEN_SLOTS	1024
+
+typedef struct BacScanLen
+{
+	uint32		fingerprint;	/* 0 = empty */
+	RelFileNumber relNumber;	/* for tracing */
+	float		len;			/* blocks */
+} BacScanLen;
+
+/*
+ * bac_debug_trace: a sampled prediction of G (1 in 256 predicted candidates),
+ * matched against the next read of the block by a scan.  state: 0 free,
+ * 1 being written, 2 ready, 3 being read.
+ */
+#define BAC_PRED_SAMPLES	64
+
+typedef struct BacPredSample
+{
+	pg_atomic_uint32 state;
+	RelFileNumber relNumber;
+	uint32		blk;
+	uint32		at;				/* virtual time of the prediction */
+	uint32		t;				/* predicted time until the read */
+} BacPredSample;
+
 /* Shared control state */
 typedef struct BacControl
 {
@@ -180,6 +236,29 @@ typedef struct BacControl
 	/* all victims (bac_debug_trace) by class: [seq][BacClass] */
 	pg_atomic_uint64 vic_class[2][BAC_NCLASSES];
 
+	/* Scan table (G) */
+	pg_atomic_uint64 scan_used[BAC_SCAN_SLOTS / 64];	/* slot bitmap */
+	pg_atomic_uint64 scan_claims;	/* slots taken from the free ones */
+	pg_atomic_uint64 scan_reused;	/* expired slots taken over */
+	pg_atomic_uint64 scan_restarts;	/* a process started its scan anew */
+	pg_atomic_uint64 scan_full;	/* no slot available */
+	pg_atomic_uint64 scan_ended;	/* scans fed into the length table */
+
+	/* G trace (bac_debug_trace) */
+	pg_atomic_uint64 scan_obs;	/* observations of the scan table */
+	pg_atomic_uint64 scan_active_sum;	/* running (not expired) scans */
+	pg_atomic_uint64 scan_expired_sum;	/* expired slots still taken */
+	pg_atomic_uint32 scan_active_max;
+	pg_atomic_uint32 pred_next;	/* round robin over the samples */
+	pg_atomic_uint64 pred_taken;	/* samples taken */
+	pg_atomic_uint64 pred_lost;	/* samples overwritten before a read */
+	pg_atomic_uint64 pred_n;		/* samples matched by a read */
+	pg_atomic_uint64 pred_sum_t;
+	pg_atomic_uint64 pred_sum_real;
+	pg_atomic_uint64 pred_sum_abserr;
+	pg_atomic_uint64 pred_within;	/* |real - t| <= max(t / 2, 64) */
+	BacPredSample pred[BAC_PRED_SAMPLES];
+
 	/* Reads started (bac_debug_trace only), see BacCountRead */
 	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
 	pg_atomic_uint64 read_misaligned;	/* first block not a multiple of 16 */
@@ -201,6 +280,8 @@ typedef struct BacControl
 extern PGDLLIMPORT BacMeta *BacMetaArray;
 extern PGDLLIMPORT BacControl *BacCtl;
 extern PGDLLIMPORT BacExtent *BacExtentArray;
+extern PGDLLIMPORT BacScan *BacScanArray;
+extern PGDLLIMPORT BacScanLen *BacScanLenArray;
 
 /* Ages and intervals are capped at 2^31 (half the 32-bit time range) */
 #define BAC_MAX_AGE		((uint32) 0x80000000)
@@ -215,6 +296,11 @@ extern bool BacExtentScore(int buf_id, uint32 now, uint32 *score,
 						   uint32 *age, BacClass *cls);
 extern void BacCountInVisit(void);
 extern void BacTraceVictim(int buf_id, uint32 now);
+extern void BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk,
+						   int nblocks);
+extern uint32 BacScanAdjust(int buf_id, uint32 now, uint32 score,
+							bool candidate, BacClass *cls);
+extern void BacScanObserve(void);
 
 /* Why a read started with fewer than 16 blocks (BacCountRead) */
 typedef enum BacReadCut
@@ -399,17 +485,21 @@ BacPageOwnScore(const BacMeta *m, uint32 now, BacClass *cls)
  * the extent has no entry or bac_extent_stats is off.  For a candidate of the
  * clock sweep, a page of a scan whose extent is being visited (last touch
  * less than BacExtentVisitWindow() ago: a scan is inside it) has score 0, so
- * that the extent is not evicted under the scan.  The tag is read without a
- * lock: a race only gives a wrong score.
+ * that the extent is not evicted under the scan.  With bac_scan_predict, the
+ * score of any other page of a scan is then replaced by its predicted time
+ * until a running scan reaches it, or raised above every predicted page (see
+ * BacScanAdjust).  The tag is read without a lock: a race only gives a wrong
+ * score.
  */
 static inline uint32
 BacUnitScore(int buf_id, uint32 now, bool candidate, BacClass *cls)
 {
 	BacMeta    *m = &BacMetaArray[buf_id];
+	bool		seq = (m->flags & BAC_SEQ) != 0;
 	uint32		score;
 	uint32		age;
 
-	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
+	if (seq && BacExtentStatsOn() &&
 		BacExtentScore(buf_id, now, &score, &age, cls))
 	{
 		if (candidate && age < BacExtentVisitWindow())
@@ -417,9 +507,14 @@ BacUnitScore(int buf_id, uint32 now, bool candidate, BacClass *cls)
 			*cls = BAC_CLASS_VISIT;
 			return 0;
 		}
-		return score;
 	}
-	return BacPageOwnScore(m, now, cls);
+	else
+		score = BacPageOwnScore(m, now, cls);
+
+	/* G: the future of the running scans comes first */
+	if (seq && BacScanPredictOn())
+		score = BacScanAdjust(buf_id, now, score, candidate, cls);
+	return score;
 }
 
 static inline uint32
