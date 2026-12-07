@@ -1381,6 +1381,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 					 bool allow_forwarding)
 {
 	int			actual_nblocks = *nblocks;
+	int			requested_nblocks = *nblocks;
 	int			maxcombine = 0;
 	bool		did_start_io;
 	IOContext	io_context;
@@ -1410,6 +1411,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	for (int i = 0; i < actual_nblocks; ++i)
 	{
 		bool		found;
+		bool		forwarded = false;
 
 		if (allow_forwarding && buffers[i] != InvalidBuffer)
 		{
@@ -1446,6 +1448,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 				bufHdr = GetBufferDescriptor(buffers[i] - 1);
 			Assert(pg_atomic_read_u64(&bufHdr->state) & BM_TAG_VALID);
 			found = pg_atomic_read_u64(&bufHdr->state) & BM_VALID;
+			forwarded = true;
 		}
 		else
 		{
@@ -1501,6 +1504,15 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		}
 		else
 		{
+			/*
+			 * BAC: a page that a read of several blocks brings in with the
+			 * default strategy is a page of a scan (BAC_SEQ).
+			 */
+			if (bac_enabled && !forwarded && requested_nblocks > 1 &&
+				operation->strategy == NULL &&
+				operation->persistence != RELPERSISTENCE_TEMP)
+				BacOnSeqLoad(buffers[i] - 1);
+
 			/*
 			 * Check how many blocks we can cover with the same IO. The smgr
 			 * implementation might e.g. be limited due to a segment boundary.
@@ -2555,6 +2567,92 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	return true;
 }
 
+/*
+ * BAC (bac_extent_evict): after a page of a scan (BAC_SEQ) was evicted, evict
+ * the other pages of its extent too, so that the extent comes back in one
+ * read.  Only unpinned, clean, valid SEQ pages with the same tag are evicted,
+ * by the same steps as EvictUnpinnedBufferInternal() but never writing a
+ * page; the freed buffers stay empty and the clock sweep takes them next.
+ * Called with no LWLock held.
+ */
+static void
+BacEvictExtentSiblings(const BufferTag *victim_tag)
+{
+	BlockNumber first = victim_tag->blockNum -
+		victim_tag->blockNum % BAC_EXTENT_PAGES;
+	int			evicted = 0,
+				absent = 0,
+				pinned = 0,
+				dirty = 0,
+				noseq = 0,
+				changed = 0;
+
+	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
+	{
+		BufferTag	tag = *victim_tag;
+		uint32		hash;
+		LWLock	   *partition_lock;
+		int			buf_id;
+		BufferDesc *desc;
+		uint64		buf_state;
+
+		if (first + i == victim_tag->blockNum)
+			continue;
+		tag.blockNum = first + i;
+
+		hash = BufTableHashCode(&tag);
+		partition_lock = BufMappingPartitionLock(hash);
+		LWLockAcquire(partition_lock, LW_SHARED);
+		buf_id = BufTableLookup(&tag, hash);
+		LWLockRelease(partition_lock);
+		if (buf_id < 0)
+		{
+			absent++;
+			continue;
+		}
+		desc = GetBufferDescriptor(buf_id);
+
+		/* make sure we can pin it, before taking the header lock */
+		ReservePrivateRefCountEntry();
+		ResourceOwnerEnlarge(CurrentResourceOwner);
+
+		buf_state = LockBufHdr(desc);
+		if (!BufferTagsEqual(&desc->tag, &tag) || !(buf_state & BM_VALID))
+		{
+			UnlockBufHdr(desc);
+			changed++;
+			continue;
+		}
+		if (BUF_STATE_GET_REFCOUNT(buf_state) != 0)
+		{
+			UnlockBufHdr(desc);
+			pinned++;
+			continue;
+		}
+		if (buf_state & BM_DIRTY)
+		{
+			UnlockBufHdr(desc);
+			dirty++;
+			continue;
+		}
+		if (!(BacMetaArray[buf_id].flags & BAC_SEQ))
+		{
+			UnlockBufHdr(desc);
+			noseq++;
+			continue;
+		}
+
+		PinBuffer_Locked(desc); /* releases the header lock */
+		if (InvalidateVictimBuffer(desc))
+			evicted++;
+		else
+			changed++;			/* pinned or dirtied meanwhile */
+		UnpinBuffer(desc);
+	}
+
+	BacCountSiblings(evicted, absent, pinned, dirty, noseq, changed);
+}
+
 static Buffer
 GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 {
@@ -2562,6 +2660,8 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	Buffer		buf;
 	uint64		buf_state;
 	bool		from_ring;
+	bool		bac_extent = false;
+	BufferTag	bac_tag;
 
 	/*
 	 * Ensure, before we pin a victim buffer, that there's a free refcount
@@ -2677,11 +2777,21 @@ again:
 	 * can fail because another backend could have pinned or dirtied the
 	 * buffer.
 	 */
+	/* BAC: a page of a scan leaves with its whole extent (see below) */
+	bac_extent = bac_enabled && bac_extent_evict && !from_ring &&
+		(buf_state & BM_TAG_VALID) &&
+		(BacMetaArray[buf_hdr->buf_id].flags & BAC_SEQ);
+	if (bac_extent)
+		bac_tag = buf_hdr->tag;
+
 	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
 	{
 		UnpinBuffer(buf_hdr);
 		goto again;
 	}
+
+	if (bac_extent)
+		BacEvictExtentSiblings(&bac_tag);
 
 	/* a final set of sanity checks */
 #ifdef USE_ASSERT_CHECKING

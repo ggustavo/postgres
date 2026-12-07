@@ -34,6 +34,14 @@ extern PGDLLIMPORT bool bac_bgwriter_aligned;
 extern PGDLLIMPORT double bac_bgwriter_margin;
 extern PGDLLIMPORT int bac_dirty_max_defer;
 extern PGDLLIMPORT bool bac_debug_trace;
+extern PGDLLIMPORT bool bac_extent_stats;
+extern PGDLLIMPORT bool bac_extent_evict;
+
+/* BacMeta.flags */
+#define BAC_SEQ			0x01	/* loaded by a read of several blocks */
+
+/* An extent is 16 consecutive blocks of one fork (128 kB) */
+#define BAC_EXTENT_PAGES	16
 
 /*
  * Per-buffer metadata, in a side array indexed by buf_id (not in BufferDesc).
@@ -47,10 +55,24 @@ typedef struct BacMeta
 	uint32		err;			/* last absolute error of the interval */
 	uint16		nref;			/* accesses since the page was loaded */
 	uint8		defer;			/* times eviction was put off while dirty */
-	uint8		flags;			/* reserved */
+	uint8		flags;			/* BAC_SEQ */
 } BacMeta;
 
 StaticAssertDecl(sizeof(BacMeta) == 16, "BacMeta must be 16 bytes");
+
+/*
+ * Entry of the shared extent table: the reuse history of one extent, kept
+ * also after its pages leave the pool.  fingerprint 0 = empty slot.  Updated
+ * without locks, like BacMeta.
+ */
+typedef struct BacExtent
+{
+	uint32		fingerprint;
+	uint32		last;			/* virtual time of the last visit */
+	uint32		gap;			/* smoothed interval between visits */
+	uint32		err;			/* last absolute error of the interval */
+	uint32		visits;			/* visits (saturated) */
+} BacExtent;
 
 /* Shared control state */
 typedef struct BacControl
@@ -66,6 +88,23 @@ typedef struct BacControl
 	pg_atomic_uint64 pinned_victims;	/* must stay 0 */
 	pg_atomic_uint64 empty_takes;	/* buffers taken with no page in them */
 
+	pg_atomic_uint64 empty_insp;	/* inspections of the empty takes */
+
+	/* Extents (iteration 2), only for tracing */
+	pg_atomic_uint64 seq_loads;	/* pages loaded by multi-block reads */
+	pg_atomic_uint64 ext_found;	/* visits of an extent with an entry */
+	pg_atomic_uint64 ext_new;	/* entries taken from an empty slot */
+	pg_atomic_uint64 ext_replaced;	/* entries that replaced another one */
+	pg_atomic_uint64 ext_evictions;	/* SEQ victims with siblings looked up */
+	pg_atomic_uint64 sib_evicted;
+	pg_atomic_uint64 sib_absent;	/* block not in the pool */
+	pg_atomic_uint64 sib_pinned;
+	pg_atomic_uint64 sib_dirty;
+	pg_atomic_uint64 sib_noseq;
+	pg_atomic_uint64 sib_changed;	/* tag changed, not valid, or lost a race */
+
+	uint32		ext_mask;		/* extent table size - 1 */
+
 	/* Window of H (see BacAfterEviction) */
 	pg_atomic_uint64 win_insp;
 	pg_atomic_uint64 win_score;
@@ -74,6 +113,7 @@ typedef struct BacControl
 
 extern PGDLLIMPORT BacMeta *BacMetaArray;
 extern PGDLLIMPORT BacControl *BacCtl;
+extern PGDLLIMPORT BacExtent *BacExtentArray;
 
 /* Ages and intervals are capped at 2^31 (half the 32-bit time range) */
 #define BAC_MAX_AGE		((uint32) 0x80000000)
@@ -82,6 +122,11 @@ extern void BacTraceUnload(int buf_id);
 extern void BacTraceInvariants(void);
 extern void BacAfterEviction(int inspections, int deferrals, bool fallback,
 							 bool pinned, bool empty, uint32 score);
+extern void BacExtentVisit(const BufferTag *tag);
+extern bool BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score);
+extern void BacOnSeqLoad(int buf_id);
+extern void BacCountSiblings(int evicted, int absent, int pinned, int dirty,
+							 int noseq, int changed);
 
 /*
  * H: moving average of the scores of the evicted pages, used only by the
@@ -142,6 +187,10 @@ BacOnAccess(int buf_id)
 	m->last = now;
 	if (nref < PG_UINT16_MAX)
 		m->nref = nref + 1;
+
+	/* a page of a scan: its extent is visited too */
+	if ((m->flags & BAC_SEQ) && bac_extent_stats)
+		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
 }
 
 /* A new page was loaded into the buffer (its new tag was just written) */
@@ -177,13 +226,13 @@ BacOnInvalidate(int buf_id)
  * broke), score = age.  Pages seen once: score = age.
  */
 static inline uint32
-BacScore(const BacMeta *m, uint32 now)
+BacScoreOf(uint32 last, uint32 gap, uint32 err, uint32 nref, uint32 now)
 {
-	uint32		age = BacElapsed(now, m->last);
+	uint32		age = BacElapsed(now, last);
 
-	if (m->nref >= 2)
+	if (nref >= 2)
 	{
-		uint64		expected = (uint64) m->gap + m->err;
+		uint64		expected = (uint64) gap + err;
 
 		if (expected > BAC_MAX_AGE)
 			expected = BAC_MAX_AGE;
@@ -192,6 +241,30 @@ BacScore(const BacMeta *m, uint32 now)
 		return age;
 	}
 	return age;
+}
+
+static inline uint32
+BacScore(const BacMeta *m, uint32 now)
+{
+	return BacScoreOf(m->last, m->gap, m->err, m->nref, now);
+}
+
+/*
+ * Score of the page in a buffer: for a page of a scan (BAC_SEQ), the score of
+ * its extent, so that the 16 pages of an extent have the same score; the
+ * score of the page itself when the extent has no entry or bac_extent_stats
+ * is off.  The tag is read without a lock: a race only gives a wrong score.
+ */
+static inline uint32
+BacPageScore(int buf_id, uint32 now)
+{
+	BacMeta    *m = &BacMetaArray[buf_id];
+	uint32		score;
+
+	if ((m->flags & BAC_SEQ) && bac_extent_stats &&
+		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score))
+		return score;
+	return BacScore(m, now);
 }
 
 /*
@@ -204,7 +277,7 @@ BacBgwriterReusable(int buf_id, uint64 buf_state)
 {
 	if (!(buf_state & BM_TAG_VALID))
 		return true;
-	return BacScore(&BacMetaArray[buf_id], BacNow()) >
+	return BacPageScore(buf_id, BacNow()) >
 		(uint32) (bac_bgwriter_margin * BacThreshold());
 }
 

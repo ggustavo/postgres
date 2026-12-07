@@ -359,6 +359,18 @@
   boot_val => 'false',
 },
 
+{ name => 'bac_extent_evict', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'BAC: when a page of a scan is evicted, evicts the other clean pages of its 16-block extent too.',
+  variable => 'bac_extent_evict',
+  boot_val => 'true',
+},
+
+{ name => 'bac_extent_stats', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'BAC: scores pages of scans by the reuse history of their 16-block extent.',
+  variable => 'bac_extent_stats',
+  boot_val => 'true',
+},
+
 { name => 'bac_max_inspections', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'BAC: unpinned buffers examined at most when all candidates are dirty pages that can still be put off.',
   long_desc => 'Then the dirty page with the highest score is evicted. Values below bac_target_inspections act as bac_target_inspections.',

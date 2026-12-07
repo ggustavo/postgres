@@ -14,6 +14,8 @@
  */
 #include "postgres.h"
 
+#include "common/hashfn.h"
+#include "port/pg_bitutils.h"
 #include "storage/bac.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
@@ -31,11 +33,15 @@ bool		bac_bgwriter_aligned = true;
 double		bac_bgwriter_margin = 0.75;
 int			bac_dirty_max_defer = 2;
 bool		bac_debug_trace = false;
+bool		bac_extent_stats = true;
+bool		bac_extent_evict = true;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
 BacControl *BacCtl = NULL;
+BacExtent  *BacExtentArray = NULL;
 
+static uint32 BacExtentTableSize(void);
 static void BacShmemRequest(void *arg);
 static void BacShmemInit(void *arg);
 
@@ -58,6 +64,20 @@ BacShmemRequest(void *arg)
 					   .size = mul_size(NBuffers, sizeof(BacMeta)),
 					   .ptr = (void **) &BacMetaArray
 		);
+	ShmemRequestStruct(.name = "BAC Extent Table",
+					   .size = mul_size(BacExtentTableSize(), sizeof(BacExtent)),
+					   .ptr = (void **) &BacExtentArray
+		);
+}
+
+/*
+ * Entries of the extent table: NBuffers / 4 (4 times the extents that fit in
+ * the pool), rounded up to a power of 2, at least 1024.
+ */
+static uint32
+BacExtentTableSize(void)
+{
+	return pg_nextpower2_32(Max((uint32) NBuffers / 4, 1024));
 }
 
 static void
@@ -67,6 +87,8 @@ BacShmemInit(void *arg)
 		return;
 
 	memset(BacMetaArray, 0, mul_size(NBuffers, sizeof(BacMeta)));
+	memset(BacExtentArray, 0, mul_size(BacExtentTableSize(), sizeof(BacExtent)));
+	BacCtl->ext_mask = BacExtentTableSize() - 1;
 
 	pg_atomic_init_u64(&BacCtl->now, 0);
 	pg_atomic_init_u32(&BacCtl->threshold, (uint32) NBuffers);
@@ -76,6 +98,18 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->deferrals, 0);
 	pg_atomic_init_u64(&BacCtl->pinned_victims, 0);
 	pg_atomic_init_u64(&BacCtl->empty_takes, 0);
+	pg_atomic_init_u64(&BacCtl->empty_insp, 0);
+	pg_atomic_init_u64(&BacCtl->seq_loads, 0);
+	pg_atomic_init_u64(&BacCtl->ext_found, 0);
+	pg_atomic_init_u64(&BacCtl->ext_new, 0);
+	pg_atomic_init_u64(&BacCtl->ext_replaced, 0);
+	pg_atomic_init_u64(&BacCtl->ext_evictions, 0);
+	pg_atomic_init_u64(&BacCtl->sib_evicted, 0);
+	pg_atomic_init_u64(&BacCtl->sib_absent, 0);
+	pg_atomic_init_u64(&BacCtl->sib_pinned, 0);
+	pg_atomic_init_u64(&BacCtl->sib_dirty, 0);
+	pg_atomic_init_u64(&BacCtl->sib_noseq, 0);
+	pg_atomic_init_u64(&BacCtl->sib_changed, 0);
 	pg_atomic_init_u64(&BacCtl->win_insp, 0);
 	pg_atomic_init_u64(&BacCtl->win_score, 0);
 	pg_atomic_init_u32(&BacCtl->win_evict, 0);
@@ -111,6 +145,29 @@ static int	local_pinned = 0;
 static int	local_deferrals = 0;
 static int	local_empty = 0;
 static uint64 local_score = 0;
+static uint64 local_empty_insp = 0;
+
+/* extent counters of this backend, flushed with the others */
+static struct
+{
+	uint64		seq_loads,
+				ext_found,
+				ext_new,
+				ext_replaced,
+				ext_evictions,
+				sib_evicted,
+				sib_absent,
+				sib_pinned,
+				sib_dirty,
+				sib_noseq,
+				sib_changed;
+} local_ext;
+
+#define BAC_FLUSH_EXT(field) \
+	do { \
+		if (local_ext.field) \
+			pg_atomic_fetch_add_u64(&BacCtl->field, local_ext.field); \
+	} while (0)
 
 void
 BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
@@ -128,6 +185,7 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 	{
 		/* not a decision of the policy: kept out of the window of H */
 		local_empty++;
+		local_empty_insp += inspections;
 		return;
 	}
 	local_inspections += inspections;
@@ -150,6 +208,20 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 		pg_atomic_fetch_add_u64(&BacCtl->deferrals, local_deferrals);
 	if (local_empty)
 		pg_atomic_fetch_add_u64(&BacCtl->empty_takes, local_empty);
+	if (local_empty_insp)
+		pg_atomic_fetch_add_u64(&BacCtl->empty_insp, local_empty_insp);
+	BAC_FLUSH_EXT(seq_loads);
+	BAC_FLUSH_EXT(ext_found);
+	BAC_FLUSH_EXT(ext_new);
+	BAC_FLUSH_EXT(ext_replaced);
+	BAC_FLUSH_EXT(ext_evictions);
+	BAC_FLUSH_EXT(sib_evicted);
+	BAC_FLUSH_EXT(sib_absent);
+	BAC_FLUSH_EXT(sib_pinned);
+	BAC_FLUSH_EXT(sib_dirty);
+	BAC_FLUSH_EXT(sib_noseq);
+	BAC_FLUSH_EXT(sib_changed);
+	memset(&local_ext, 0, sizeof(local_ext));
 
 	/* the window of H (inspections and scores first, then evictions) */
 	pg_atomic_fetch_add_u64(&BacCtl->win_insp, local_inspections);
@@ -159,6 +231,7 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 	local_inspections = local_evictions = local_fallbacks = local_pinned = 0;
 	local_deferrals = local_empty = 0;
 	local_score = 0;
+	local_empty_insp = 0;
 
 	if (win_evict >= BAC_WINDOW_EVICTIONS)
 	{
@@ -194,8 +267,169 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 					 pg_atomic_read_u64(&BacCtl->pinned_victims),
 					 pg_atomic_read_u64(&BacCtl->empty_takes),
 					 BacNow());
+			if (unlikely(bac_debug_trace))
+				elog(LOG, "BAC extent seq_loads=" UINT64_FORMAT " ext_found=" UINT64_FORMAT " ext_new=" UINT64_FORMAT " ext_replaced=" UINT64_FORMAT " ext_evictions=" UINT64_FORMAT " sib_evicted=" UINT64_FORMAT " sib_absent=" UINT64_FORMAT " sib_pinned=" UINT64_FORMAT " sib_dirty=" UINT64_FORMAT " sib_noseq=" UINT64_FORMAT " sib_changed=" UINT64_FORMAT " empty_insp=" UINT64_FORMAT,
+					 pg_atomic_read_u64(&BacCtl->seq_loads),
+					 pg_atomic_read_u64(&BacCtl->ext_found),
+					 pg_atomic_read_u64(&BacCtl->ext_new),
+					 pg_atomic_read_u64(&BacCtl->ext_replaced),
+					 pg_atomic_read_u64(&BacCtl->ext_evictions),
+					 pg_atomic_read_u64(&BacCtl->sib_evicted),
+					 pg_atomic_read_u64(&BacCtl->sib_absent),
+					 pg_atomic_read_u64(&BacCtl->sib_pinned),
+					 pg_atomic_read_u64(&BacCtl->sib_dirty),
+					 pg_atomic_read_u64(&BacCtl->sib_noseq),
+					 pg_atomic_read_u64(&BacCtl->sib_changed),
+					 pg_atomic_read_u64(&BacCtl->empty_insp));
 		}
 	}
+}
+
+/*
+ * Extent table (iteration 2).
+ *
+ * Key: (tablespace, database, relation, fork, block / 16), hashed to 64 bits;
+ * the slot is hash & mask and the fingerprint the high 32 bits | 1.  A lookup
+ * checks 4 consecutive slots.  A new extent takes an empty slot among them,
+ * or the one with the oldest visit.  No locks: a race only loses or mixes a
+ * history, and a fingerprint that does not match means "no history".
+ */
+#define BAC_EXTENT_PROBES	4
+
+static inline uint64
+BacExtentHash(const BufferTag *tag)
+{
+	uint32		key[5];
+
+	key[0] = tag->spcOid;
+	key[1] = tag->dbOid;
+	key[2] = tag->relNumber;
+	key[3] = (uint32) tag->forkNum;
+	key[4] = tag->blockNum / BAC_EXTENT_PAGES;
+	return hash_bytes_extended((const unsigned char *) key, sizeof(key), 0);
+}
+
+/*
+ * A page of the extent was loaded or used by a scan.  Touches within
+ * V = max(64, NBuffers / 256) of the last one belong to the same visit (a
+ * scan reads the 16 pages one after another): only "last" moves.  Otherwise
+ * the interval is learned with the same rule as the per-page predictor.
+ */
+void
+BacExtentVisit(const BufferTag *tag)
+{
+	uint64		hash = BacExtentHash(tag);
+	uint32		fingerprint = (uint32) (hash >> 32) | 1;
+	uint32		mask = BacCtl->ext_mask;
+	uint32		now = BacNow();
+	BacExtent  *slot = NULL;
+	uint32		slot_age = 0;
+	BacExtent  *e;
+	uint32		d;
+
+	for (int i = 0; i < BAC_EXTENT_PROBES; i++)
+	{
+		e = &BacExtentArray[((uint32) hash + i) & mask];
+		if (e->fingerprint == fingerprint)
+			break;
+		if (e->fingerprint == 0)
+		{
+			if (slot == NULL || slot->fingerprint != 0)
+				slot = e;
+		}
+		else if (slot == NULL ||
+				 (slot->fingerprint != 0 && BacElapsed(now, e->last) > slot_age))
+		{
+			slot = e;
+			slot_age = BacElapsed(now, e->last);
+		}
+		e = NULL;
+	}
+
+	if (e == NULL)
+	{
+		if (slot->fingerprint == 0)
+			local_ext.ext_new++;
+		else
+			local_ext.ext_replaced++;
+		slot->fingerprint = fingerprint;
+		slot->last = now;
+		slot->gap = 0;
+		slot->err = 0;
+		slot->visits = 1;
+		return;
+	}
+
+	local_ext.ext_found++;
+	d = BacElapsed(now, e->last);
+	if (d >= (uint32) Max(64, NBuffers / 256))
+	{
+		if (e->visits == 1)
+		{
+			e->gap = d;
+			e->err = d / 2;
+		}
+		else
+		{
+			double		diff = (double) d - (double) e->gap;
+			double		gap = (double) e->gap + bac_alpha * diff;
+
+			e->err = (uint32) (diff < 0 ? -diff : diff);
+			e->gap = gap <= 0 ? 0 : (gap >= BAC_MAX_AGE ? BAC_MAX_AGE : (uint32) gap);
+		}
+		if (e->visits < PG_UINT32_MAX)
+			e->visits++;
+	}
+	e->last = now;
+}
+
+/* Score of the extent of a page (see BacScoreOf); false if it has no entry */
+bool
+BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score)
+{
+	uint64		hash = BacExtentHash(tag);
+	uint32		fingerprint = (uint32) (hash >> 32) | 1;
+	uint32		mask = BacCtl->ext_mask;
+
+	for (int i = 0; i < BAC_EXTENT_PROBES; i++)
+	{
+		BacExtent  *e = &BacExtentArray[((uint32) hash + i) & mask];
+
+		if (e->fingerprint == fingerprint)
+		{
+			*score = BacScoreOf(e->last, e->gap, e->err, e->visits, now);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * A page was loaded by a read of several blocks with the default strategy:
+ * mark it as a page of a scan and visit its extent.  The buffer is pinned by
+ * the caller, so its tag is stable.
+ */
+void
+BacOnSeqLoad(int buf_id)
+{
+	BacMetaArray[buf_id].flags |= BAC_SEQ;
+	local_ext.seq_loads++;
+	if (bac_extent_stats)
+		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
+}
+
+/* Outcome of the eviction of the siblings of a SEQ victim (for tracing) */
+void
+BacCountSiblings(int evicted, int absent, int pinned, int dirty, int noseq,
+				 int changed)
+{
+	local_ext.ext_evictions++;
+	local_ext.sib_evicted += evicted;
+	local_ext.sib_absent += absent;
+	local_ext.sib_pinned += pinned;
+	local_ext.sib_dirty += dirty;
+	local_ext.sib_noseq += noseq;
+	local_ext.sib_changed += changed;
 }
 
 /*

@@ -333,7 +333,7 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
  * same "no unpinned buffers" error after NBuffers pinned buffers in a row.
  * A buffer that holds no page is taken at once.  Otherwise the hand looks at
  * the next L = bac_target_inspections unpinned buffers and evicts the one
- * with the highest score (expected time to the next use, see BacScore): a
+ * with the highest score (expected time to the next use, see BacPageScore): a
  * local Belady choice over a contiguous window of the clock, with no
  * threshold.
  *
@@ -398,7 +398,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 		{
 			BacMeta    *m = &BacMetaArray[buf->buf_id];
 
-			score = BacScore(m, now);
+			score = BacPageScore(buf->buf_id, now);
 			candidates++;
 			if ((old_buf_state & BM_DIRTY) && m->defer < bac_dirty_max_defer)
 			{
