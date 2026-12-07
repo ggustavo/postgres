@@ -1358,6 +1358,65 @@ BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
 }
 
 /*
+ * Snapshot of the running scans, taken once per call of the clock sweep
+ * (BacScanSnapshotTake): the slots of the scan table that have not expired
+ * at 'now', with the Lr of their relation looked up on first use.  While it
+ * is valid for 'now', BacScanAdjust reads it instead of the shared table,
+ * with the same arithmetic; it is at most one eviction old.
+ */
+static struct
+{
+	Oid			spcOid;
+	Oid			dbOid;
+	RelFileNumber relNumber;
+	uint32		cur;
+	uint32		start;
+	float		speed;
+	float		len;			/* Lr, -1 until looked up */
+}			scan_snap[BAC_SCAN_SLOTS];
+static int	scan_snap_n = 0;
+static uint32 scan_snap_now = 0;
+static bool scan_snap_valid = false;
+
+void
+BacScanSnapshotTake(uint32 now)
+{
+	int			n = 0;
+
+	for (int w = 0; w < BAC_SCAN_SLOTS / 64; w++)
+	{
+		uint64		used = pg_atomic_read_u64(&BacCtl->scan_used[w]);
+
+		while (used != 0)
+		{
+			int			bit = pg_rightmost_one_pos64(used);
+			BacScan    *s = &BacScanArray[w * 64 + bit];
+
+			used &= used - 1;
+			if (BacElapsed(now, s->last_now) > BacScanExpiry())
+				continue;
+			scan_snap[n].spcOid = s->spcOid;
+			scan_snap[n].dbOid = s->dbOid;
+			scan_snap[n].relNumber = s->relNumber;
+			scan_snap[n].cur = s->cur;
+			scan_snap[n].start = s->start;
+			scan_snap[n].speed = s->speed;
+			scan_snap[n].len = -1;
+			n++;
+		}
+	}
+	scan_snap_n = n;
+	scan_snap_now = now;
+	scan_snap_valid = true;
+}
+
+void
+BacScanSnapshotDrop(void)
+{
+	scan_snap_valid = false;
+}
+
+/*
  * Score of a page of a scan with G (see above), given its score without G.
  * The tag is read without a lock: a race only gives a wrong score.
  */
@@ -1374,7 +1433,33 @@ BacScanAdjust(int buf_id, uint32 now, uint32 score, bool candidate,
 	double		best = -1;
 	float		len = -1;
 
-	if (BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM)
+	if (BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM &&
+		scan_snap_valid && scan_snap_now == now)
+	{
+		for (int i = 0; i < scan_snap_n; i++)
+		{
+			float		speed;
+			double		t;
+
+			if (scan_snap[i].relNumber != relNumber ||
+				scan_snap[i].dbOid != dbOid ||
+				scan_snap[i].spcOid != spcOid ||
+				blk < scan_snap[i].cur)
+				continue;
+			if (scan_snap[i].len < 0)
+				scan_snap[i].len = BacScanLenOf(spcOid, dbOid, relNumber);
+			if (scan_snap[i].len > 0 &&
+				(double) blk > (double) scan_snap[i].start + scan_snap[i].len)
+				continue;
+			speed = scan_snap[i].speed;
+			if (!(speed > 0))
+				speed = 1;		/* unknown yet: a scan that misses */
+			t = (double) (blk - scan_snap[i].cur) / speed;
+			if (best < 0 || t < best)
+				best = t;
+		}
+	}
+	else if (BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM)
 	{
 		for (int w = 0; w < BAC_SCAN_SLOTS / 64; w++)
 		{

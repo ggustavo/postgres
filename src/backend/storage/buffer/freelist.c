@@ -391,6 +391,10 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 	int			dirty_ids[BAC_MAX_DIRTY_TRACKED];
 	uint32		dirty_scores[BAC_MAX_DIRTY_TRACKED];
 
+	/* G: the running scans, read once for all the candidates */
+	if (BacScanPredictOn())
+		BacScanSnapshotTake(now);
+
 	for (;;)
 	{
 		BufferDesc *buf;
@@ -528,6 +532,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 				BacAfterEviction(inspections, skipped, deferrals, fallback,
 								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1,
 								 empty, score);
+				BacScanSnapshotDrop();
 				return buf;
 			}
 		}

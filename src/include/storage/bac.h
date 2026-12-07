@@ -301,6 +301,8 @@ extern void BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk,
 extern uint32 BacScanAdjust(int buf_id, uint32 now, uint32 score,
 							bool candidate, BacClass *cls);
 extern void BacScanObserve(void);
+extern void BacScanSnapshotTake(uint32 now);
+extern void BacScanSnapshotDrop(void);
 
 /* Why a read started with fewer than 16 blocks (BacCountRead) */
 typedef enum BacReadCut
