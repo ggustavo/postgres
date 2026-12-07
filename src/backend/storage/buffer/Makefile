@@ -13,6 +13,7 @@ top_builddir = ../../../..
 include $(top_builddir)/src/Makefile.global
 
 OBJS = \
+	bac.o \
 	buf_init.o \
 	buf_table.o \
 	bufmgr.o \

@@ -207,6 +207,17 @@
 #bgwriter_lru_multiplier = 2.0          # 0-10.0 multiplier on buffers scanned/round
 #bgwriter_flush_after = 0               # measured in pages, 0 disables
 
+# - BAC Replacement Policy (experimental) -
+
+#bac_enabled = off                      # (change requires restart)
+#bac_alpha = 0.5                        # 0.05-1.0 smoothing of the reuse interval
+#bac_target_inspections = 8             # 2-64 buffers inspected per eviction
+#bac_max_inspections = 64               # then evict the best page seen
+#bac_adaptive_threshold = on
+#bac_bgwriter_aligned = on
+#bac_bgwriter_margin = 0.75             # 0.1-1.0 fraction of the threshold
+#bac_dirty_max_defer = 2                # 0-8, 0 disables
+
 # - I/O -
 
 #backend_flush_after = 0                # measured in pages, 0 disables
