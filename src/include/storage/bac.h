@@ -115,7 +115,13 @@ BacOnAccess(int buf_id)
 	uint32		d = BacElapsed(now, m->last);
 	uint16		nref = m->nref;
 
-	if (nref >= 1)
+	if (nref == 1)
+	{
+		/* first interval: take it as the estimate, with half of it as error */
+		m->gap = d;
+		m->err = d / 2;
+	}
+	else if (nref >= 2)
 	{
 		double		diff = (double) d - (double) m->gap;
 		double		gap;
@@ -153,9 +159,13 @@ BacOnInvalidate(int buf_id)
 }
 
 /*
- * Score of a page: when it is expected to be used again (in virtual time).
- * Pages seen twice or more: max(gap + err, age); otherwise: age.  A higher
- * score means the page comes back later.
+ * Score of a page: how long until it is expected to be used again (in
+ * virtual time); a higher score means the page comes back later.
+ *
+ * Pages with an interval estimate (nref >= 2), with expected = gap + err:
+ * while age <= expected, score = expected - age (time left until the latest
+ * expected return); once age > expected (the page is late, its pattern
+ * broke), score = age.  Pages seen once: score = age.
  */
 static inline uint32
 BacScore(const BacMeta *m, uint32 now)
@@ -164,11 +174,13 @@ BacScore(const BacMeta *m, uint32 now)
 
 	if (m->nref >= 2)
 	{
-		uint64		pred = (uint64) m->gap + m->err;
+		uint64		expected = (uint64) m->gap + m->err;
 
-		if (pred > BAC_MAX_AGE)
-			pred = BAC_MAX_AGE;
-		return Max((uint32) pred, age);
+		if (expected > BAC_MAX_AGE)
+			expected = BAC_MAX_AGE;
+		if (age <= (uint32) expected)
+			return (uint32) expected - age;
+		return age;
 	}
 	return age;
 }

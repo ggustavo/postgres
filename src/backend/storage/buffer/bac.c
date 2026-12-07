@@ -82,8 +82,9 @@ BacShmemInit(void *arg)
  *
  * Every backend accumulates its inspections and evictions; every 256
  * inspections it adjusts the shared threshold H so that the average number
- * of inspections per eviction stays near bac_target_inspections: too many
- * inspections lower H (more pages qualify), too few raise it.  H stays in
+ * of inspections per eviction stays near bac_target_inspections: more than
+ * 1.25 times the target lowers H (more pages qualify), less than 0.8 times
+ * the target raises it.  H stays in
  * [64, 16 * NBuffers].  Races between backends on H are harmless.
  */
 #define BAC_ADJUST_EVERY	256
@@ -124,9 +125,9 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned)
 	{
 		uint64		h = oldH;
 
-		if (avg > bac_target_inspections)
+		if (avg > bac_target_inspections * 1.25)
 			h = (uint64) (h * 0.9);
-		else if (avg < bac_target_inspections / 2.0)
+		else if (avg < bac_target_inspections * 0.8)
 			h = (uint64) (h * 1.1) + 1;
 		h = Max(h, BAC_MIN_THRESHOLD);
 		h = Min(h, maxH);

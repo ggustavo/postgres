@@ -335,7 +335,8 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
  * (expected time to the next use, see BacScore) is above the threshold H.
  * A dirty page above H is skipped up to bac_dirty_max_defer times, which
  * gives the background writer time to clean it.  After bac_max_inspections
- * buffers, it takes the unpinned buffer with the highest score seen instead.  usage_count is not looked at, and the sweep
+ * buffers, it takes the unpinned buffer with the highest score seen instead,
+ * preferring a clean one: a dirty one only if no clean buffer was seen.  usage_count is not looked at, and the sweep
  * does not change it.  The buffer is returned pinned, as in the default
  * sweep.
  */
@@ -348,8 +349,10 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 	int			trycounter = NBuffers;
 	int			inspections = 0;
 	int			deferrals = 0;
-	int			best_id = -1;
+	int			best_id = -1;		/* best clean buffer seen */
 	uint32		best_score = 0;
+	int			best_dirty_id = -1; /* best dirty buffer seen */
+	uint32		best_dirty_score = 0;
 
 	for (;;)
 	{
@@ -391,16 +394,28 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 				else
 					take = true;
 			}
-			if (!take && (best_id < 0 || score > best_score))
+			if (!take)
 			{
-				best_id = buf->buf_id;
-				best_score = score;
+				if (!(old_buf_state & BM_DIRTY))
+				{
+					if (best_id < 0 || score > best_score)
+					{
+						best_id = buf->buf_id;
+						best_score = score;
+					}
+				}
+				else if (best_dirty_id < 0 || score > best_dirty_score)
+				{
+					best_dirty_id = buf->buf_id;
+					best_dirty_score = score;
+				}
 			}
 		}
 
-		if (!take && inspections >= max_inspections && best_id >= 0)
+		if (!take && inspections >= max_inspections &&
+			(best_id >= 0 || best_dirty_id >= 0))
 		{
-			buf = GetBufferDescriptor(best_id);
+			buf = GetBufferDescriptor(best_id >= 0 ? best_id : best_dirty_id);
 			old_buf_state = pg_atomic_read_u64(&buf->state);
 			take = fallback = true;
 		}
@@ -440,7 +455,12 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 
 		/* Someone pinned it meanwhile: keep looking */
 		if (fallback)
-			best_id = -1;
+		{
+			if (best_id >= 0)
+				best_id = -1;
+			else
+				best_dirty_id = -1;
+		}
 	}
 }
 
