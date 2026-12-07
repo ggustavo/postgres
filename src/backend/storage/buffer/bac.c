@@ -146,11 +146,15 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u32(&BacCtl->pred_next, 0);
 	pg_atomic_init_u64(&BacCtl->pred_taken, 0);
 	pg_atomic_init_u64(&BacCtl->pred_lost, 0);
-	pg_atomic_init_u64(&BacCtl->pred_n, 0);
-	pg_atomic_init_u64(&BacCtl->pred_sum_t, 0);
-	pg_atomic_init_u64(&BacCtl->pred_sum_real, 0);
-	pg_atomic_init_u64(&BacCtl->pred_sum_abserr, 0);
-	pg_atomic_init_u64(&BacCtl->pred_within, 0);
+	pg_atomic_init_u64(&BacCtl->pred_seen, 0);
+	for (int i = 0; i < 2; i++)
+	{
+		pg_atomic_init_u64(&BacCtl->pred_n[i], 0);
+		pg_atomic_init_u64(&BacCtl->pred_sum_t[i], 0);
+		pg_atomic_init_u64(&BacCtl->pred_sum_real[i], 0);
+		pg_atomic_init_u64(&BacCtl->pred_sum_abserr[i], 0);
+		pg_atomic_init_u64(&BacCtl->pred_within[i], 0);
+	}
 	for (int i = 0; i < BAC_PRED_SAMPLES; i++)
 	{
 		pg_atomic_init_u32(&BacCtl->pred[i].state, 0);
@@ -1705,7 +1709,7 @@ BacScanObserve(void)
 				expired = 0;
 	uint32		max;
 	uint64		obs,
-				n;
+				n[2];
 	char		lr[8 * 32];
 	int			len = 0,
 				shown = 0;
@@ -1746,8 +1750,7 @@ BacScanObserve(void)
 		shown++;
 	}
 
-	n = pg_atomic_read_u64(&BacCtl->pred_n);
-	elog(LOG, "BAC scan active=%d expired=%d active_avg=%.2f active_max=%u expired_avg=%.2f claims=" UINT64_FORMAT " reused=" UINT64_FORMAT " restarts=" UINT64_FORMAT " full=" UINT64_FORMAT " ended=" UINT64_FORMAT " pred_taken=" UINT64_FORMAT " pred_lost=" UINT64_FORMAT " pred_n=" UINT64_FORMAT " pred_avg_t=%.0f pred_avg_real=%.0f pred_avg_abserr=%.0f pred_within=" UINT64_FORMAT " Lr=%s",
+	elog(LOG, "BAC scan active=%d expired=%d active_avg=%.2f active_max=%u expired_avg=%.2f claims=" UINT64_FORMAT " reused=" UINT64_FORMAT " restarts=" UINT64_FORMAT " full=" UINT64_FORMAT " ended=" UINT64_FORMAT " Lr=%s",
 		 active, expired,
 		 (double) pg_atomic_read_u64(&BacCtl->scan_active_sum) / obs,
 		 pg_atomic_read_u32(&BacCtl->scan_active_max),
@@ -1757,14 +1760,20 @@ BacScanObserve(void)
 		 pg_atomic_read_u64(&BacCtl->scan_restarts),
 		 pg_atomic_read_u64(&BacCtl->scan_full),
 		 pg_atomic_read_u64(&BacCtl->scan_ended),
-		 pg_atomic_read_u64(&BacCtl->pred_taken),
-		 pg_atomic_read_u64(&BacCtl->pred_lost),
-		 n,
-		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_t) / n : 0,
-		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_real) / n : 0,
-		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_abserr) / n : 0,
-		 pg_atomic_read_u64(&BacCtl->pred_within),
 		 lr);
+	for (int i = 0; i < 2; i++)
+		n[i] = pg_atomic_read_u64(&BacCtl->pred_n[i]);
+	for (int i = 0; i < 2; i++)
+		elog(LOG, "BAC pred source=%s seen=" UINT64_FORMAT " taken=" UINT64_FORMAT " lost=" UINT64_FORMAT " n=" UINT64_FORMAT " avg_t=%.0f avg_real=%.0f avg_abserr=%.0f within=" UINT64_FORMAT,
+			 i ? "notice" : "g",
+			 pg_atomic_read_u64(&BacCtl->pred_seen),
+			 pg_atomic_read_u64(&BacCtl->pred_taken),
+			 pg_atomic_read_u64(&BacCtl->pred_lost),
+			 n[i],
+			 n[i] ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_t[i]) / n[i] : 0,
+			 n[i] ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_real[i]) / n[i] : 0,
+			 n[i] ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_abserr[i]) / n[i] : 0,
+			 pg_atomic_read_u64(&BacCtl->pred_within[i]));
 
 	BacNoticeCount(now, &active, &expired);
 	pg_atomic_fetch_add_u64(&BacCtl->notice_active_sum, active);
@@ -1803,7 +1812,7 @@ BacScanObserve(void)
 /* bac_debug_trace: keep a sampled prediction (see BacPredSample) */
 static void
 BacPredSampleTake(RelFileNumber relNumber, BlockNumber blk, uint32 now,
-				  uint32 t)
+				  uint32 t, bool from_notice)
 {
 	uint32		i = pg_atomic_fetch_add_u32(&BacCtl->pred_next, 1) % BAC_PRED_SAMPLES;
 	BacPredSample *p = &BacCtl->pred[i];
@@ -1819,6 +1828,7 @@ BacPredSampleTake(RelFileNumber relNumber, BlockNumber blk, uint32 now,
 	p->blk = blk;
 	p->at = now;
 	p->t = t;
+	p->source = from_notice ? 1 : 0;
 	pg_write_barrier();
 	pg_atomic_write_u32(&p->state, 2);
 	pg_atomic_fetch_add_u64(&BacCtl->pred_taken, 1);
@@ -1836,6 +1846,7 @@ BacPredSampleMatch(RelFileNumber relNumber, BlockNumber blk, int nblocks,
 		uint32		real,
 					t,
 					err;
+		int			src;
 
 		if (pg_atomic_read_u32(&p->state) != 2 || p->relNumber != relNumber ||
 			p->blk < blk || p->blk >= blk + (uint32) nblocks)
@@ -1849,12 +1860,13 @@ BacPredSampleMatch(RelFileNumber relNumber, BlockNumber blk, int nblocks,
 			real = BacElapsed(now, p->at);
 			t = p->t;
 			err = real > t ? real - t : t - real;
-			pg_atomic_fetch_add_u64(&BacCtl->pred_n, 1);
-			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_t, t);
-			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_real, real);
-			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_abserr, err);
+			src = p->source ? 1 : 0;
+			pg_atomic_fetch_add_u64(&BacCtl->pred_n[src], 1);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_t[src], t);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_real[src], real);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_sum_abserr[src], err);
 			if (err <= Max(t / 2, 64))
-				pg_atomic_fetch_add_u64(&BacCtl->pred_within, 1);
+				pg_atomic_fetch_add_u64(&BacCtl->pred_within[src], 1);
 			pg_atomic_write_u32(&p->state, 0);
 		}
 		else
@@ -2458,13 +2470,12 @@ BacScanAdjust(int buf_id, uint32 now, uint32 score, bool candidate,
 	if (best >= 0)
 	{
 		uint32		t = (uint32) Min(best, (double) (limit - 1));
-		static uint32 predicted = 0;
 
 		*cls = BAC_CLASS_PRED;
 		pred_from_notice = from_notice;
 		if (candidate && unlikely(bac_debug_trace) &&
-			(++predicted & 255) == 0)
-			BacPredSampleTake(relNumber, blk, now, t);
+			pg_atomic_fetch_add_u64(&BacCtl->pred_seen, 1) % BAC_PRED_EVERY == 0)
+			BacPredSampleTake(relNumber, blk, now, t, from_notice);
 		return t;
 	}
 	/* 64-bit sum, capped at the end */

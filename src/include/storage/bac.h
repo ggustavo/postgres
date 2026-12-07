@@ -234,11 +234,12 @@ typedef struct BacScanLen
 } BacScanLen;
 
 /*
- * bac_debug_trace: a sampled prediction of G (1 in 256 predicted candidates),
- * matched against the next read of the block by a scan.  state: 0 free,
- * 1 being written, 2 ready, 3 being read.
+ * bac_debug_trace: a sampled prediction (1 in 4096 predicted candidates), of a
+ * scan of G or of a notice, matched against the next read of the block by a
+ * scan.  state: 0 free, 1 being written, 2 ready, 3 being read.
  */
-#define BAC_PRED_SAMPLES	64
+#define BAC_PRED_SAMPLES	1024
+#define BAC_PRED_EVERY		4096
 
 typedef struct BacPredSample
 {
@@ -247,6 +248,7 @@ typedef struct BacPredSample
 	uint32		blk;
 	uint32		at;				/* virtual time of the prediction */
 	uint32		t;				/* predicted time until the read */
+	uint32		source;			/* 0 = scan of G, 1 = notice */
 } BacPredSample;
 
 /*
@@ -328,11 +330,13 @@ typedef struct BacControl
 	pg_atomic_uint32 pred_next;	/* round robin over the samples */
 	pg_atomic_uint64 pred_taken;	/* samples taken */
 	pg_atomic_uint64 pred_lost;	/* samples overwritten before a read */
-	pg_atomic_uint64 pred_n;		/* samples matched by a read */
-	pg_atomic_uint64 pred_sum_t;
-	pg_atomic_uint64 pred_sum_real;
-	pg_atomic_uint64 pred_sum_abserr;
-	pg_atomic_uint64 pred_within;	/* |real - t| <= max(t / 2, 64) */
+	pg_atomic_uint64 pred_seen;	/* predicted candidates */
+	/* per source: [0] = G, [1] = notices */
+	pg_atomic_uint64 pred_n[2];	/* samples matched by a read */
+	pg_atomic_uint64 pred_sum_t[2];
+	pg_atomic_uint64 pred_sum_real[2];
+	pg_atomic_uint64 pred_sum_abserr[2];
+	pg_atomic_uint64 pred_within[2];	/* |real - t| <= max(t / 2, 64) */
 	BacPredSample pred[BAC_PRED_SAMPLES];
 
 	/* Notices of bitmap heap scans */
