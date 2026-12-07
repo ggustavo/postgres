@@ -64,6 +64,10 @@ typedef struct BacControl
 	pg_atomic_uint64 fallbacks;	/* evictions of the best page seen */
 	pg_atomic_uint64 deferrals;	/* dirty pages skipped */
 	pg_atomic_uint64 pinned_victims;	/* must stay 0 */
+
+	/* Window of the controller of H (see BacAfterEviction) */
+	pg_atomic_uint64 win_insp;
+	pg_atomic_uint32 win_evict;
 } BacControl;
 
 extern PGDLLIMPORT BacMeta *BacMetaArray;
