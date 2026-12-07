@@ -396,7 +396,7 @@
 { name => 'bac_ring_admit', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'BAC: reads through a small ring the extents with no reuse history that no other scan will read.',
   variable => 'bac_ring_admit',
-  boot_val => 'true',
+  boot_val => 'false',
 },
 
 { name => 'bac_scan_notice', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',

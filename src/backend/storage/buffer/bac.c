@@ -41,7 +41,7 @@ bool		bac_extent_rate = true;
 bool		bac_scan_predict = true;
 bool		bac_scan_notice = true;
 bool		bac_dead_queue = true;
-bool		bac_ring_admit = true;
+bool		bac_ring_admit = false;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
