@@ -21,9 +21,11 @@
 #define BAC_H
 
 #include "access/parallel.h"
+#include "nodes/tidbitmap.h"
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
+#include "storage/spin.h"
 
 /* GUC variables */
 extern PGDLLIMPORT bool bac_enabled;
@@ -39,6 +41,7 @@ extern PGDLLIMPORT bool bac_extent_stats;
 extern PGDLLIMPORT bool bac_extent_evict;
 extern PGDLLIMPORT bool bac_extent_rate;
 extern PGDLLIMPORT bool bac_scan_predict;
+extern PGDLLIMPORT bool bac_scan_notice;
 
 /* BacMeta.flags */
 #define BAC_SEQ			0x01	/* loaded by a read of several blocks */
@@ -75,6 +78,13 @@ static inline bool
 BacScanPredictOn(void)
 {
 	return bac_scan_predict && !InitializingParallelWorker;
+}
+
+/* The notices of bitmap heap scans only matter to the scan prediction (G) */
+static inline bool
+BacScanNoticeOn(void)
+{
+	return bac_scan_notice && BacScanPredictOn();
 }
 
 /*
@@ -162,7 +172,39 @@ typedef struct BacScan
 	uint32		anchor_now;
 	uint32		last_now;		/* virtual time of the last update */
 	float		speed;			/* blocks per unit of virtual time (EWMA) */
+	uint32		notice;			/* notice slot + 1 of this scan, 0 = none */
 } BacScan;
+
+/*
+ * Notice of a bitmap heap scan (bac_scan_notice): the set of extents of the
+ * main fork that it will read, built from its TIDBitmap before the first read,
+ * and where it is.  The scan will read extent e if its bit is set and e is
+ * past the front; the number of extents of the set before e (its rank) is
+ * prefix[e / 64] plus the bits of the word below e, and ranks measure the
+ * distance and the speed of the scan.  Slots are claimed and released under
+ * notice_lock; the owner of a slot is identified by (slot, gen).  Everything
+ * else is updated and read without locks.
+ */
+#define BAC_NOTICE_SLOTS	128
+#define BAC_NOTICE_EXTENTS	131072	/* 16 GB of one relation */
+#define BAC_NOTICE_WORDS	(BAC_NOTICE_EXTENTS / 64)
+
+typedef struct BacNotice
+{
+	pg_atomic_uint32 gen;		/* bumped by every claim and release */
+	Oid			spcOid;
+	Oid			dbOid;
+	RelFileNumber relNumber;
+	uint32		nextents;		/* extents of the relation */
+	pg_atomic_uint32 front;		/* greatest extent requested + 1, 0 = none */
+	pg_atomic_uint32 anchor_now;	/* time of the last speed sample */
+	uint32		anchor_rank;	/* rank of the front then */
+	uint32		anchored;		/* the two above are set */
+	uint32		last_now;		/* virtual time of the last report */
+	float		speed;			/* ranks per unit of virtual time (EWMA) */
+	uint64		bits[BAC_NOTICE_WORDS];
+	uint32		prefix[BAC_NOTICE_WORDS];
+} BacNotice;
 
 /* Typical scan length of a relation (G): EWMA over the scans that ended */
 #define BAC_SCAN_LEN_SLOTS	1024
@@ -259,6 +301,19 @@ typedef struct BacControl
 	pg_atomic_uint64 pred_within;	/* |real - t| <= max(t / 2, 64) */
 	BacPredSample pred[BAC_PRED_SAMPLES];
 
+	/* Notices of bitmap heap scans */
+	slock_t		notice_lock;
+	pg_atomic_uint64 notice_used[BAC_NOTICE_SLOTS / 64];	/* slot bitmap */
+	pg_atomic_uint64 notice_registered;
+	pg_atomic_uint64 notice_released;
+	pg_atomic_uint64 notice_expired;	/* expired slots taken over */
+	pg_atomic_uint64 notice_full;	/* no slot available */
+	pg_atomic_uint64 notice_too_big;	/* relation above the capacity */
+	pg_atomic_uint64 notice_active_sum;	/* over scan_obs observations */
+	pg_atomic_uint32 notice_active_max;
+	pg_atomic_uint64 vic_pred_notice;	/* SEQ victims predicted by a notice */
+	pg_atomic_uint64 vic_pred_g;	/* ... by a scan of G */
+
 	/* Reads started (bac_debug_trace only), see BacCountRead */
 	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
 	pg_atomic_uint64 read_misaligned;	/* first block not a multiple of 16 */
@@ -282,6 +337,7 @@ extern PGDLLIMPORT BacControl *BacCtl;
 extern PGDLLIMPORT BacExtent *BacExtentArray;
 extern PGDLLIMPORT BacScan *BacScanArray;
 extern PGDLLIMPORT BacScanLen *BacScanLenArray;
+extern PGDLLIMPORT BacNotice *BacNoticeArray;
 
 /* Ages and intervals are capped at 2^31 (half the 32-bit time range) */
 #define BAC_MAX_AGE		((uint32) 0x80000000)
@@ -303,6 +359,10 @@ extern uint32 BacScanAdjust(int buf_id, uint32 now, uint32 score,
 extern void BacScanObserve(void);
 extern void BacScanSnapshotTake(uint32 now);
 extern void BacScanSnapshotDrop(void);
+extern uint64 BacNoticeRegister(Relation rel, TIDBitmap *tbm, dsa_area *dsa,
+								bool parallel);
+extern void BacNoticeAttach(uint64 handle, const RelFileLocator *rlocator);
+extern void BacNoticeEnd(uint64 handle, bool owner);
 
 /* Why a read started with fewer than 16 blocks (BacCountRead) */
 typedef enum BacReadCut

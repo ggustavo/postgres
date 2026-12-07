@@ -387,6 +387,13 @@
   max => '65536',
 },
 
+{ name => 'bac_scan_notice', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'BAC: bitmap heap scans announce the extents they will read.',
+  long_desc => 'Running scans with a notice are predicted from their exact set of extents, their front and their speed.',
+  variable => 'bac_scan_notice',
+  boot_val => 'true',
+},
+
 { name => 'bac_scan_predict', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'BAC: scores pages of scans by the predicted time until a running scan reads them.',
   long_desc => 'Pages that no running scan is predicted to reach are evicted first.',

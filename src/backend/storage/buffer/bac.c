@@ -22,6 +22,7 @@
 #include "storage/ipc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "utils/rel.h"
 #include "utils/timestamp.h"
 
 /* GUC variables (see guc_parameters.dat) */
@@ -38,6 +39,7 @@ bool		bac_extent_stats = true;
 bool		bac_extent_evict = true;
 bool		bac_extent_rate = true;
 bool		bac_scan_predict = true;
+bool		bac_scan_notice = true;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
@@ -45,6 +47,7 @@ BacControl *BacCtl = NULL;
 BacExtent  *BacExtentArray = NULL;
 BacScan    *BacScanArray = NULL;
 BacScanLen *BacScanLenArray = NULL;
+BacNotice  *BacNoticeArray = NULL;
 
 static uint32 BacExtentTableSize(void);
 static void BacShmemRequest(void *arg);
@@ -80,6 +83,10 @@ BacShmemRequest(void *arg)
 	ShmemRequestStruct(.name = "BAC Scan Lengths",
 					   .size = mul_size(BAC_SCAN_LEN_SLOTS, sizeof(BacScanLen)),
 					   .ptr = (void **) &BacScanLenArray
+		);
+	ShmemRequestStruct(.name = "BAC Scan Notices",
+					   .size = mul_size(BAC_NOTICE_SLOTS, sizeof(BacNotice)),
+					   .ptr = (void **) &BacNoticeArray
 		);
 }
 
@@ -130,6 +137,26 @@ BacShmemInit(void *arg)
 		pg_atomic_init_u32(&BacCtl->pred[i].state, 0);
 		BacCtl->pred[i].relNumber = InvalidRelFileNumber;
 	}
+
+	memset(BacNoticeArray, 0, mul_size(BAC_NOTICE_SLOTS, sizeof(BacNotice)));
+	for (int i = 0; i < BAC_NOTICE_SLOTS; i++)
+	{
+		pg_atomic_init_u32(&BacNoticeArray[i].gen, 0);
+		pg_atomic_init_u32(&BacNoticeArray[i].front, 0);
+		pg_atomic_init_u32(&BacNoticeArray[i].anchor_now, 0);
+	}
+	SpinLockInit(&BacCtl->notice_lock);
+	for (int i = 0; i < BAC_NOTICE_SLOTS / 64; i++)
+		pg_atomic_init_u64(&BacCtl->notice_used[i], 0);
+	pg_atomic_init_u64(&BacCtl->notice_registered, 0);
+	pg_atomic_init_u64(&BacCtl->notice_released, 0);
+	pg_atomic_init_u64(&BacCtl->notice_expired, 0);
+	pg_atomic_init_u64(&BacCtl->notice_full, 0);
+	pg_atomic_init_u64(&BacCtl->notice_too_big, 0);
+	pg_atomic_init_u64(&BacCtl->notice_active_sum, 0);
+	pg_atomic_init_u32(&BacCtl->notice_active_max, 0);
+	pg_atomic_init_u64(&BacCtl->vic_pred_notice, 0);
+	pg_atomic_init_u64(&BacCtl->vic_pred_g, 0);
 
 	pg_atomic_init_u64(&BacCtl->now, 0);
 	pg_atomic_init_u32(&BacCtl->threshold, (uint32) NBuffers);
@@ -240,7 +267,9 @@ static struct
 				cut_next,
 				cut_end,
 				cut_limit,
-				cut_io;
+				cut_io,
+				vic_pred_notice,
+				vic_pred_g;
 	uint64		read_hist[BAC_EXTENT_PAGES];
 	uint64		vic_visits[5];
 	uint64		vic_m[5];
@@ -328,6 +357,8 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 	BAC_FLUSH_EXT(cut_end);
 	BAC_FLUSH_EXT(cut_limit);
 	BAC_FLUSH_EXT(cut_io);
+	BAC_FLUSH_EXT(vic_pred_notice);
+	BAC_FLUSH_EXT(vic_pred_g);
 	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
 		BAC_FLUSH_EXT(read_hist[i]);
 	memset(&local_ext, 0, sizeof(local_ext));
@@ -805,6 +836,9 @@ static uint64 vic_seq_hash = UINT64CONST(14695981039346656037);
 static uint64 vic_seq_n = 0;
 static uint64 vic_seq_class[2][BAC_NCLASSES];
 
+/* the last prediction of BacScanAdjust came from a notice */
+static bool pred_from_notice = false;
+
 static void
 BacTraceVictimsAtExit(int code, Datum arg)
 {
@@ -851,6 +885,13 @@ BacTraceVictim(int buf_id, uint32 now)
 
 	(void) BacUnitScore(buf_id, now, true, &cls);
 	local_ext.vic_class[seq ? 1 : 0][cls]++;
+	if (seq && cls == BAC_CLASS_PRED)
+	{
+		if (pred_from_notice)
+			local_ext.vic_pred_notice++;
+		else
+			local_ext.vic_pred_g++;
+	}
 	BacTraceVictimSequence(buf_id, seq, cls);
 
 	if (!seq || !BacExtentStatsOn())
@@ -982,6 +1023,8 @@ static int	n_local_scans = 0;
 static int	next_local_scan = 0;	/* round-robin victim when full */
 static bool scan_exit_registered = false;
 
+static void BacNoticeCount(uint32 now, int *active, int *expired);
+
 static inline uint32
 BacScanExpiry(void)
 {
@@ -997,6 +1040,310 @@ BacScanRelHash(Oid spcOid, Oid dbOid, RelFileNumber relNumber)
 	key[1] = dbOid;
 	key[2] = relNumber;
 	return hash_bytes_extended((const unsigned char *) key, sizeof(key), 0);
+}
+
+/*
+ * Notices of bitmap heap scans (bac_scan_notice, see BacNotice).
+ *
+ * The process that builds the bitmap registers it (BacNoticeRegister); every
+ * participant of the scan then attaches it to its relation
+ * (BacNoticeAttach), so that the reads it reports to G move the front of the
+ * notice, and its slot of G is left to the notice.  The participants detach at
+ * the end or restart of their scan, and the one that registered releases the
+ * slot; a process also releases its notices when it exits.  After an error the
+ * notice stays until it expires: like a slot of G, a notice not reported for
+ * NBuffers / 8 of virtual time is ignored and can be taken over.
+ */
+#define BAC_NOTICE_LOCAL	16
+
+static struct
+{
+	RelFileLocator rlocator;
+	uint64		handle;
+}			local_notices[BAC_NOTICE_LOCAL];	/* attached, newest last */
+static int	n_local_notices = 0;
+
+static uint64 owned_notices[BAC_NOTICE_LOCAL];	/* registered by us */
+static int	n_owned_notices = 0;
+static bool notice_exit_registered = false;
+
+#define BAC_HANDLE(slot, gen)	(((uint64) ((slot) + 1) << 32) | (gen))
+#define BAC_HANDLE_SLOT(h)		((int) ((h) >> 32) - 1)
+#define BAC_HANDLE_GEN(h)		((uint32) (h))
+
+/* Number of extents of the notice's set before extent e */
+static inline uint32
+BacNoticeRank(const BacNotice *n, uint32 e)
+{
+	return n->prefix[e / 64] +
+		pg_popcount64(n->bits[e / 64] & ((UINT64CONST(1) << (e % 64)) - 1));
+}
+
+static void
+BacNoticeRelease(uint64 handle)
+{
+	int			slot = BAC_HANDLE_SLOT(handle);
+	BacNotice  *n = &BacNoticeArray[slot];
+
+	SpinLockAcquire(&BacCtl->notice_lock);
+	if (pg_atomic_read_u32(&n->gen) == BAC_HANDLE_GEN(handle))
+	{
+		pg_atomic_write_u32(&n->gen, BAC_HANDLE_GEN(handle) + 1);
+		n->relNumber = InvalidRelFileNumber;
+		pg_atomic_fetch_and_u64(&BacCtl->notice_used[slot / 64],
+								~(UINT64CONST(1) << (slot % 64)));
+		pg_atomic_fetch_add_u64(&BacCtl->notice_released, 1);
+	}
+	SpinLockRelease(&BacCtl->notice_lock);
+}
+
+static void
+BacNoticeAtExit(int code, Datum arg)
+{
+	if (BacCtl == NULL)
+		return;
+	for (int i = 0; i < n_owned_notices; i++)
+		BacNoticeRelease(owned_notices[i]);
+	n_owned_notices = 0;
+}
+
+/* Take a free slot, or an expired one; -1 if none */
+static int
+BacNoticeClaim(uint32 now, uint32 *gen)
+{
+	int			slot = -1;
+	bool		expired = false;
+
+	SpinLockAcquire(&BacCtl->notice_lock);
+	for (int w = 0; w < BAC_NOTICE_SLOTS / 64 && slot < 0; w++)
+	{
+		uint64		used = pg_atomic_read_u64(&BacCtl->notice_used[w]);
+
+		if (~used != 0)
+			slot = w * 64 + pg_rightmost_one_pos64(~used);
+	}
+	for (int i = 0; i < BAC_NOTICE_SLOTS && slot < 0; i++)
+	{
+		if (BacElapsed(now, BacNoticeArray[i].last_now) > BacScanExpiry())
+		{
+			slot = i;
+			expired = true;
+		}
+	}
+	if (slot >= 0)
+	{
+		BacNotice  *n = &BacNoticeArray[slot];
+
+		*gen = pg_atomic_read_u32(&n->gen) + 1;
+		pg_atomic_write_u32(&n->gen, *gen);
+		n->relNumber = InvalidRelFileNumber;	/* not readable yet */
+		n->last_now = now;
+		pg_atomic_fetch_or_u64(&BacCtl->notice_used[slot / 64],
+							   UINT64CONST(1) << (slot % 64));
+	}
+	SpinLockRelease(&BacCtl->notice_lock);
+
+	if (slot < 0)
+		pg_atomic_fetch_add_u64(&BacCtl->notice_full, 1);
+	else if (expired)
+		pg_atomic_fetch_add_u64(&BacCtl->notice_expired, 1);
+	return slot;
+}
+
+/*
+ * Register the notice of a bitmap heap scan of 'rel': mark the extents of the
+ * blocks of its bitmap, walked with an iterator of our own (for a parallel
+ * scan a second shared iterator state, with its own position).  Returns a
+ * handle, or 0 when no notice is registered.
+ */
+uint64
+BacNoticeRegister(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool parallel)
+{
+	BlockNumber nblocks;
+	uint32		nextents;
+	uint32		nwords;
+	uint64	   *bits;
+	TBMIterator it;
+	TBMIterateResult res;
+	dsa_pointer dp = InvalidDsaPointer;
+	bool		any = false;
+	uint32		now;
+	uint32		gen = 0;
+	uint32		rank = 0;
+	int			slot;
+	BacNotice  *n;
+
+	if (!BacScanNoticeOn() ||
+		rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		return 0;
+	nblocks = RelationGetNumberOfBlocks(rel);
+	if (nblocks == 0)
+		return 0;
+	if (nblocks > (BlockNumber) BAC_NOTICE_EXTENTS * BAC_EXTENT_PAGES)
+	{
+		pg_atomic_fetch_add_u64(&BacCtl->notice_too_big, 1);
+		return 0;
+	}
+	nextents = (nblocks + BAC_EXTENT_PAGES - 1) / BAC_EXTENT_PAGES;
+	nwords = (nextents + 63) / 64;
+	bits = palloc0_array(uint64, nwords);
+
+	if (parallel)
+		dp = tbm_prepare_shared_iterate(tbm);
+	it = tbm_begin_iterate(tbm, parallel ? dsa : NULL, dp);
+	while (tbm_iterate(&it, &res))
+	{
+		uint32		e = res.blockno / BAC_EXTENT_PAGES;
+
+		if (e < nextents)
+		{
+			bits[e / 64] |= UINT64CONST(1) << (e % 64);
+			any = true;
+		}
+	}
+	tbm_end_iterate(&it);
+	if (parallel)
+		tbm_free_shared_area(dsa, dp);
+
+	if (!any)
+	{
+		pfree(bits);
+		return 0;
+	}
+
+	if (!notice_exit_registered)
+	{
+		on_shmem_exit(BacNoticeAtExit, 0);
+		notice_exit_registered = true;
+	}
+	if (n_owned_notices == BAC_NOTICE_LOCAL)
+	{
+		/* too many at once (left behind by errors): drop the oldest */
+		BacNoticeRelease(owned_notices[0]);
+		memmove(&owned_notices[0], &owned_notices[1],
+				sizeof(uint64) * --n_owned_notices);
+	}
+
+	now = BacNow();
+	slot = BacNoticeClaim(now, &gen);
+	if (slot < 0)
+	{
+		pfree(bits);
+		return 0;
+	}
+	n = &BacNoticeArray[slot];
+	n->spcOid = rel->rd_locator.spcOid;
+	n->dbOid = rel->rd_locator.dbOid;
+	n->nextents = nextents;
+	pg_atomic_write_u32(&n->front, 0);
+	n->anchored = 0;
+	n->speed = 0;
+	for (uint32 w = 0; w < nwords; w++)
+	{
+		n->bits[w] = bits[w];
+		n->prefix[w] = rank;
+		rank += pg_popcount64(bits[w]);
+	}
+	pg_write_barrier();
+	n->relNumber = rel->rd_locator.relNumber;
+	pfree(bits);
+
+	owned_notices[n_owned_notices++] = BAC_HANDLE(slot, gen);
+	pg_atomic_fetch_add_u64(&BacCtl->notice_registered, 1);
+	return BAC_HANDLE(slot, gen);
+}
+
+/* This process takes part in the scan of a notice */
+void
+BacNoticeAttach(uint64 handle, const RelFileLocator *rlocator)
+{
+	if (n_local_notices == BAC_NOTICE_LOCAL)
+		memmove(&local_notices[0], &local_notices[1],
+				sizeof(local_notices[0]) * --n_local_notices);
+	local_notices[n_local_notices].rlocator = *rlocator;
+	local_notices[n_local_notices].handle = handle;
+	n_local_notices++;
+}
+
+/* The notice that this process's reads of a relation belong to, or 0 */
+static uint64
+BacNoticeOfRelation(const RelFileLocator *rlocator)
+{
+	for (int i = n_local_notices - 1; i >= 0; i--)
+	{
+		uint64		handle = local_notices[i].handle;
+
+		if (RelFileLocatorEquals(local_notices[i].rlocator, *rlocator) &&
+			pg_atomic_read_u32(&BacNoticeArray[BAC_HANDLE_SLOT(handle)].gen) ==
+			BAC_HANDLE_GEN(handle))
+			return handle;
+	}
+	return 0;
+}
+
+/* A read of this process at blk, in the scan of notice 'handle' */
+static void
+BacNoticeAdvance(uint64 handle, BlockNumber blk, uint32 now)
+{
+	BacNotice  *n = &BacNoticeArray[BAC_HANDLE_SLOT(handle)];
+	uint32		e = blk / BAC_EXTENT_PAGES;
+	uint32		front;
+	uint32		anchor_now;
+	uint32		rank;
+
+	if (e >= n->nextents || e >= BAC_NOTICE_EXTENTS)
+		return;
+	if (n->last_now != now)
+		n->last_now = now;
+
+	front = pg_atomic_read_u32(&n->front);
+	while (e + 1 > front)
+	{
+		if (pg_atomic_compare_exchange_u32(&n->front, &front, e + 1))
+		{
+			front = e + 1;
+			break;
+		}
+	}
+
+	/* speed: ranks passed per unit of virtual time, one sample at a time */
+	rank = BacNoticeRank(n, front - 1);
+	anchor_now = pg_atomic_read_u32(&n->anchor_now);
+	if (!n->anchored)
+	{
+		n->anchor_rank = rank;
+		pg_atomic_write_u32(&n->anchor_now, now);
+		n->anchored = 1;
+	}
+	else if (BacElapsed(now, anchor_now) >= BAC_SCAN_SAMPLE &&
+			 pg_atomic_compare_exchange_u32(&n->anchor_now, &anchor_now, now))
+	{
+		float		inst = rank > n->anchor_rank ?
+			(float) (rank - n->anchor_rank) / (float) BacElapsed(now, anchor_now) : 0;
+
+		n->speed = n->speed > 0 ?
+			n->speed + (float) bac_alpha * (inst - n->speed) : inst;
+		n->anchor_rank = rank;
+	}
+}
+
+/*
+ * Time until the scan of notice n, with the front, rank of the front and speed
+ * given, reads extent e; -1 if it will not.
+ */
+static inline double
+BacNoticeTime(const BacNotice *n, uint32 e, uint32 front, uint32 front_rank,
+			  float speed)
+{
+	uint32		rank;
+
+	if (e < front || e >= n->nextents || e >= BAC_NOTICE_EXTENTS ||
+		!(n->bits[e / 64] & (UINT64CONST(1) << (e % 64))))
+		return -1;
+	rank = BacNoticeRank(n, e);
+	if (!(speed > 0))
+		speed = 1;				/* unknown yet: a scan that misses */
+	return rank > front_rank ? (double) (rank - front_rank) / speed : 0;
 }
 
 /*
@@ -1072,6 +1419,25 @@ BacScanObserve(void)
 		 n ? (double) pg_atomic_read_u64(&BacCtl->pred_sum_abserr) / n : 0,
 		 pg_atomic_read_u64(&BacCtl->pred_within),
 		 lr);
+
+	BacNoticeCount(now, &active, &expired);
+	pg_atomic_fetch_add_u64(&BacCtl->notice_active_sum, active);
+	max = pg_atomic_read_u32(&BacCtl->notice_active_max);
+	while ((uint32) active > max &&
+		   !pg_atomic_compare_exchange_u32(&BacCtl->notice_active_max, &max,
+										   (uint32) active))
+		;
+	elog(LOG, "BAC notice active=%d expired=%d active_avg=%.2f active_max=%u registered=" UINT64_FORMAT " released=" UINT64_FORMAT " taken_over=" UINT64_FORMAT " full=" UINT64_FORMAT " too_big=" UINT64_FORMAT " vic_pred_notice=" UINT64_FORMAT " vic_pred_g=" UINT64_FORMAT,
+		 active, expired,
+		 (double) pg_atomic_read_u64(&BacCtl->notice_active_sum) / obs,
+		 pg_atomic_read_u32(&BacCtl->notice_active_max),
+		 pg_atomic_read_u64(&BacCtl->notice_registered),
+		 pg_atomic_read_u64(&BacCtl->notice_released),
+		 pg_atomic_read_u64(&BacCtl->notice_expired),
+		 pg_atomic_read_u64(&BacCtl->notice_full),
+		 pg_atomic_read_u64(&BacCtl->notice_too_big),
+		 pg_atomic_read_u64(&BacCtl->vic_pred_notice),
+		 pg_atomic_read_u64(&BacCtl->vic_pred_g));
 }
 
 /* bac_debug_trace: keep a sampled prediction (see BacPredSample) */
@@ -1203,6 +1569,29 @@ BacScanStart(BacScan *s, const RelFileLocator *rlocator, BlockNumber blk,
 	s->anchor_now = now;
 	s->speed = 0;
 	s->last_now = now;
+	s->notice = 0;
+}
+
+/* Count the notices in use: running ones and expired ones */
+static void
+BacNoticeCount(uint32 now, int *active, int *expired)
+{
+	*active = *expired = 0;
+	for (int w = 0; w < BAC_NOTICE_SLOTS / 64; w++)
+	{
+		uint64		used = pg_atomic_read_u64(&BacCtl->notice_used[w]);
+
+		while (used != 0)
+		{
+			BacNotice  *n = &BacNoticeArray[w * 64 + pg_rightmost_one_pos64(used)];
+
+			used &= used - 1;
+			if (BacElapsed(now, n->last_now) > BacScanExpiry())
+				(*expired)++;
+			else
+				(*active)++;
+		}
+	}
 }
 
 /* Release a slot of ours, if it is still ours */
@@ -1278,17 +1667,13 @@ BacScanClaim(uint32 now, uint32 *gen)
  * A read_stream of a relation's main fork, with the default strategy, starts
  * a read at blk.
  */
-void
-BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
+static BacScan *
+BacScanMove(const RelFileLocator *rlocator, BlockNumber blk, uint32 now)
 {
-	uint32		now = BacNow();
 	int			i;
 	BacScan    *s;
 	int			slot;
 	uint32		gen;
-
-	if (unlikely(bac_debug_trace))
-		BacPredSampleMatch(rlocator->relNumber, blk, nblocks, now);
 
 	for (i = 0; i < n_local_scans; i++)
 	{
@@ -1308,7 +1693,7 @@ BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
 			BacScanEnded(s);
 			BacScanStart(s, rlocator, blk, now);
 			pg_atomic_fetch_add_u64(&BacCtl->scan_restarts, 1);
-			return;
+			return s;
 		}
 		if (blk != s->cur)
 			s->cur = blk;
@@ -1324,13 +1709,13 @@ BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
 		}
 		if (s->last_now != now)
 			s->last_now = now;
-		return;
+		return s;
 	}
 
 	/* no slot of ours for this relation: take one */
 	slot = BacScanClaim(now, &gen);
 	if (slot < 0)
-		return;
+		return NULL;
 	BacScanStart(&BacScanArray[slot], rlocator, blk, now);
 
 	if (!scan_exit_registered)
@@ -1355,6 +1740,67 @@ BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
 	local_scans[i].relNumber = rlocator->relNumber;
 	local_scans[i].slot = slot;
 	local_scans[i].gen = gen;
+	return &BacScanArray[slot];
+}
+
+void
+BacScanAdvance(const RelFileLocator *rlocator, BlockNumber blk, int nblocks)
+{
+	uint32		now = BacNow();
+	uint64		handle = 0;
+	BacScan    *s;
+
+	if (unlikely(bac_debug_trace))
+		BacPredSampleMatch(rlocator->relNumber, blk, nblocks, now);
+
+	if (n_local_notices > 0 && BacScanNoticeOn())
+		handle = BacNoticeOfRelation(rlocator);
+	s = BacScanMove(rlocator, blk, now);
+	if (s != NULL)
+		s->notice = handle ? (uint32) BAC_HANDLE_SLOT(handle) + 1 : 0;
+	if (handle)
+		BacNoticeAdvance(handle, blk, now);
+}
+
+/*
+ * The scan of notice 'handle' ended or restarts in this process: detach it,
+ * release our slot of G that followed it, and the notice if we registered it.
+ */
+void
+BacNoticeEnd(uint64 handle, bool owner)
+{
+	uint32		notice = (uint32) BAC_HANDLE_SLOT(handle) + 1;
+
+	for (int i = n_local_notices - 1; i >= 0; i--)
+	{
+		if (local_notices[i].handle != handle)
+			continue;
+		memmove(&local_notices[i], &local_notices[i + 1],
+				sizeof(local_notices[0]) * (--n_local_notices - i));
+		break;
+	}
+	for (int i = n_local_scans - 1; i >= 0; i--)
+	{
+		if (BacScanArray[local_scans[i].slot].notice != notice ||
+			pg_atomic_read_u32(&BacScanArray[local_scans[i].slot].gen) !=
+			local_scans[i].gen)
+			continue;
+		BacScanRelease(local_scans[i].slot, local_scans[i].gen);
+		local_scans[i] = local_scans[--n_local_scans];
+		if (next_local_scan >= n_local_scans)
+			next_local_scan = 0;
+	}
+	if (!owner)
+		return;
+	for (int i = 0; i < n_owned_notices; i++)
+	{
+		if (owned_notices[i] != handle)
+			continue;
+		memmove(&owned_notices[i], &owned_notices[i + 1],
+				sizeof(uint64) * (--n_owned_notices - i));
+		BacNoticeRelease(handle);
+		break;
+	}
 }
 
 /*
@@ -1375,6 +1821,19 @@ static struct
 	float		len;			/* Lr, -1 until looked up */
 }			scan_snap[BAC_SCAN_SLOTS];
 static int	scan_snap_n = 0;
+
+/* the running notices, in the same snapshot */
+static struct
+{
+	Oid			spcOid;
+	Oid			dbOid;
+	RelFileNumber relNumber;
+	const BacNotice *n;
+	uint32		front;
+	uint32		front_rank;
+	float		speed;
+}			notice_snap[BAC_NOTICE_SLOTS];
+static int	notice_snap_n = 0;
 static uint32 scan_snap_now = 0;
 static bool scan_snap_valid = false;
 
@@ -1393,7 +1852,8 @@ BacScanSnapshotTake(uint32 now)
 			BacScan    *s = &BacScanArray[w * 64 + bit];
 
 			used &= used - 1;
-			if (BacElapsed(now, s->last_now) > BacScanExpiry())
+			if (BacElapsed(now, s->last_now) > BacScanExpiry() ||
+				s->notice != 0)
 				continue;
 			scan_snap[n].spcOid = s->spcOid;
 			scan_snap[n].dbOid = s->dbOid;
@@ -1406,6 +1866,34 @@ BacScanSnapshotTake(uint32 now)
 		}
 	}
 	scan_snap_n = n;
+
+	n = 0;
+	for (int w = 0; w < BAC_NOTICE_SLOTS / 64 && BacScanNoticeOn(); w++)
+	{
+		uint64		used = pg_atomic_read_u64(&BacCtl->notice_used[w]);
+
+		while (used != 0)
+		{
+			BacNotice  *x = &BacNoticeArray[w * 64 + pg_rightmost_one_pos64(used)];
+			uint32		front;
+
+			used &= used - 1;
+			if (x->relNumber == InvalidRelFileNumber ||
+				BacElapsed(now, x->last_now) > BacScanExpiry())
+				continue;
+			front = pg_atomic_read_u32(&x->front);
+			notice_snap[n].spcOid = x->spcOid;
+			notice_snap[n].dbOid = x->dbOid;
+			notice_snap[n].relNumber = x->relNumber;
+			notice_snap[n].n = x;
+			notice_snap[n].front = front;
+			notice_snap[n].front_rank = front > 0 && front <= BAC_NOTICE_EXTENTS ?
+				BacNoticeRank(x, front - 1) : 0;
+			notice_snap[n].speed = x->speed;
+			n++;
+		}
+	}
+	notice_snap_n = n;
 	scan_snap_now = now;
 	scan_snap_valid = true;
 }
@@ -1432,6 +1920,7 @@ BacScanAdjust(int buf_id, uint32 now, uint32 score, bool candidate,
 	uint64		limit = (uint64) NBuffers * 16;
 	double		best = -1;
 	float		len = -1;
+	bool		from_notice = false;
 
 	if (BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM &&
 		scan_snap_valid && scan_snap_now == now)
@@ -1476,7 +1965,7 @@ BacScanAdjust(int buf_id, uint32 now, uint32 score, bool candidate,
 
 				used &= used - 1;
 				if (s->relNumber != relNumber || s->dbOid != dbOid ||
-					s->spcOid != spcOid)
+					s->spcOid != spcOid || s->notice != 0)
 					continue;
 				if (BacElapsed(now, s->last_now) > BacScanExpiry())
 					continue;
@@ -1498,12 +1987,70 @@ BacScanAdjust(int buf_id, uint32 now, uint32 score, bool candidate,
 		}
 	}
 
+	/* the notices of the relation */
+	if (BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM && BacScanNoticeOn())
+	{
+		uint32		e = blk / BAC_EXTENT_PAGES;
+
+		if (scan_snap_valid && scan_snap_now == now)
+		{
+			for (int i = 0; i < notice_snap_n; i++)
+			{
+				double		t;
+
+				if (notice_snap[i].relNumber != relNumber ||
+					notice_snap[i].dbOid != dbOid ||
+					notice_snap[i].spcOid != spcOid)
+					continue;
+				t = BacNoticeTime(notice_snap[i].n, e, notice_snap[i].front,
+								  notice_snap[i].front_rank,
+								  notice_snap[i].speed);
+				if (t >= 0 && (best < 0 || t < best))
+				{
+					best = t;
+					from_notice = true;
+				}
+			}
+		}
+		else
+		{
+			for (int w = 0; w < BAC_NOTICE_SLOTS / 64; w++)
+			{
+				uint64		used = pg_atomic_read_u64(&BacCtl->notice_used[w]);
+
+				while (used != 0)
+				{
+					BacNotice  *n = &BacNoticeArray[w * 64 + pg_rightmost_one_pos64(used)];
+					uint32		front;
+					double		t;
+
+					used &= used - 1;
+					if (n->relNumber != relNumber || n->dbOid != dbOid ||
+						n->spcOid != spcOid ||
+						BacElapsed(now, n->last_now) > BacScanExpiry())
+						continue;
+					front = pg_atomic_read_u32(&n->front);
+					t = BacNoticeTime(n, e, front,
+									  front > 0 && front <= BAC_NOTICE_EXTENTS ?
+									  BacNoticeRank(n, front - 1) : 0,
+									  n->speed);
+					if (t >= 0 && (best < 0 || t < best))
+					{
+						best = t;
+						from_notice = true;
+					}
+				}
+			}
+		}
+	}
+
 	if (best >= 0)
 	{
 		uint32		t = (uint32) Min(best, (double) (limit - 1));
 		static uint32 predicted = 0;
 
 		*cls = BAC_CLASS_PRED;
+		pred_from_notice = from_notice;
 		if (candidate && unlikely(bac_debug_trace) &&
 			(++predicted & 255) == 0)
 			BacPredSampleTake(relNumber, blk, now, t);
@@ -1584,6 +2131,17 @@ BacTraceInvariants(void)
 		 pg_atomic_read_u64(&BacCtl->evictions),
 		 pg_atomic_read_u64(&BacCtl->inspections),
 		 pinned_victims, BacNow());
+	{
+		int			active,
+					expired;
+
+		BacNoticeCount(vnow, &active, &expired);
+		elog(LOG, "BAC invariants notices active=%d expired=%d registered=" UINT64_FORMAT " released=" UINT64_FORMAT " taken_over=" UINT64_FORMAT,
+			 active, expired,
+			 pg_atomic_read_u64(&BacCtl->notice_registered),
+			 pg_atomic_read_u64(&BacCtl->notice_released),
+			 pg_atomic_read_u64(&BacCtl->notice_expired));
+	}
 	elog(LOG, "BAC invariants classes none=%d one=%d multi=%d stopped=%d visit=%d pred=%d",
 		 classes[BAC_CLASS_NONE], classes[BAC_CLASS_ONE],
 		 classes[BAC_CLASS_MULTI], classes[BAC_CLASS_STOPPED],

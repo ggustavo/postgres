@@ -42,6 +42,7 @@
 #include "executor/instrument.h"
 #include "executor/nodeBitmapHeapscan.h"
 #include "miscadmin.h"
+#include "storage/bac.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/condition_variable.h"
@@ -90,6 +91,7 @@ typedef struct ParallelBitmapHeapState
 	slock_t		mutex;
 	SharedBitmapState state;
 	ConditionVariable cv;
+	uint64		bac_notice;		/* BAC: notice of the scan, 0 = none */
 } ParallelBitmapHeapState;
 
 
@@ -111,6 +113,14 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 
 		if (!node->tbm || !IsA(node->tbm, TIDBitmap))
 			elog(ERROR, "unrecognized result from subplan");
+
+		/* BAC: announce the extents that this scan will read */
+		if (bac_enabled)
+		{
+			node->bac_notice = BacNoticeRegister(node->ss.ss_currentRelation,
+												 node->tbm, dsa, false);
+			node->bac_notice_owner = node->bac_notice != 0;
+		}
 	}
 	else if (BitmapShouldInitializeSharedState(pstate))
 	{
@@ -129,8 +139,25 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 		 */
 		pstate->tbmiterator = tbm_prepare_shared_iterate(node->tbm);
 
+		if (bac_enabled)
+		{
+			pstate->bac_notice = BacNoticeRegister(node->ss.ss_currentRelation,
+												   node->tbm, dsa, true);
+			node->bac_notice_owner = pstate->bac_notice != 0;
+		}
+
 		/* We have initialized the shared state so wake up others. */
 		BitmapDoneInitializingSharedState(pstate);
+	}
+
+	/* BAC: every participant reports its reads to the notice */
+	if (bac_enabled)
+	{
+		if (pstate)
+			node->bac_notice = pstate->bac_notice;
+		if (node->bac_notice != 0)
+			BacNoticeAttach(node->bac_notice,
+							&node->ss.ss_currentRelation->rd_locator);
 	}
 
 	tbmiterator = tbm_begin_iterate(node->tbm, dsa,
@@ -290,6 +317,13 @@ ExecReScanBitmapHeapScan(BitmapHeapScanState *node)
 		table_rescan(node->ss.ss_currentScanDesc, NULL);
 	}
 
+	if (node->bac_notice != 0)
+	{
+		BacNoticeEnd(node->bac_notice, node->bac_notice_owner);
+		node->bac_notice = 0;
+		node->bac_notice_owner = false;
+	}
+
 	/* release bitmaps and buffers if any */
 	if (node->tbm)
 		tbm_free(node->tbm);
@@ -370,6 +404,13 @@ ExecEndBitmapHeapScan(BitmapHeapScanState *node)
 		 * close table scan
 		 */
 		table_endscan(scanDesc);
+	}
+
+	if (node->bac_notice != 0)
+	{
+		BacNoticeEnd(node->bac_notice, node->bac_notice_owner);
+		node->bac_notice = 0;
+		node->bac_notice_owner = false;
 	}
 
 	/*
@@ -541,6 +582,7 @@ ExecBitmapHeapInitializeDSM(BitmapHeapScanState *node,
 	/* Initialize the mutex */
 	SpinLockInit(&pstate->mutex);
 	pstate->state = BM_INITIAL;
+	pstate->bac_notice = 0;
 
 	ConditionVariableInit(&pstate->cv);
 
@@ -571,6 +613,7 @@ ExecBitmapHeapReInitializeDSM(BitmapHeapScanState *node,
 		tbm_free_shared_area(dsa, pstate->tbmiterator);
 
 	pstate->tbmiterator = InvalidDsaPointer;
+	pstate->bac_notice = 0;
 }
 
 /* ----------------------------------------------------------------

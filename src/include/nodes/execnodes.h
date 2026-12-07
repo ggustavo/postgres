@@ -1863,6 +1863,8 @@ typedef struct BitmapHeapScanState
 	ParallelBitmapHeapState *pstate;
 	SharedBitmapHeapInstrumentation *sinstrument;
 	bool		recheck;
+	uint64		bac_notice;		/* BAC: notice of this scan, 0 = none */
+	bool		bac_notice_owner;	/* registered by this process */
 } BitmapHeapScanState;
 
 /* ----------------
