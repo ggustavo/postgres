@@ -261,6 +261,12 @@ typedef struct BacPredSample
  */
 #define BAC_REL_SLOTS		1024
 #define BAC_QUEUE_TRIES		4
+#define BAC_DQ_AGAIN		(UINT64CONST(1) << 27)	/* second turn of an entry */
+#define BAC_DQ_COUNT(field) \
+	do { \
+		if (unlikely(bac_debug_trace)) \
+			pg_atomic_fetch_add_u64(&BacCtl->field, 1); \
+	} while (0)
 
 typedef struct BacRel
 {
@@ -364,6 +370,8 @@ typedef struct BacControl
 	pg_atomic_uint64 dq_drop_busy;	/* pinned, dirty or gone */
 	pg_atomic_uint64 dq_drop_visit; /* extent in a visit */
 	pg_atomic_uint64 dq_drop_pred;	/* a scan will read it */
+	pg_atomic_uint64 dq_requeued;	/* busy or in a visit: one more turn */
+	pg_atomic_uint64 dq_drop_notready;	/* left: the oldest is too recent */
 
 	/* Admission through a ring (bac_debug_trace only) */
 	pg_atomic_uint64 ring_requests;	/* read requests that needed buffers */
@@ -395,6 +403,7 @@ extern PGDLLIMPORT BacScanLen *BacScanLenArray;
 extern PGDLLIMPORT BacNotice *BacNoticeArray;
 extern PGDLLIMPORT BacRel *BacRelArray;
 extern PGDLLIMPORT pg_atomic_uint64 *BacDeadQueue;
+extern PGDLLIMPORT pg_atomic_uint32 *BacDeadQueueTime;
 
 /* Ages and intervals are capped at 2^31 (half the 32-bit time range) */
 #define BAC_MAX_AGE		((uint32) 0x80000000)

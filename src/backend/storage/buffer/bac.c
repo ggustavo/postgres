@@ -52,6 +52,7 @@ BacScanLen *BacScanLenArray = NULL;
 BacNotice  *BacNoticeArray = NULL;
 BacRel	   *BacRelArray = NULL;
 pg_atomic_uint64 *BacDeadQueue = NULL;
+pg_atomic_uint32 *BacDeadQueueTime = NULL;
 
 static uint32 BacExtentTableSize(void);
 static uint32 BacDeadQueueSize(void);
@@ -100,6 +101,10 @@ BacShmemRequest(void *arg)
 	ShmemRequestStruct(.name = "BAC Dead Queue",
 					   .size = mul_size(BacDeadQueueSize(), sizeof(pg_atomic_uint64)),
 					   .ptr = (void **) &BacDeadQueue
+		);
+	ShmemRequestStruct(.name = "BAC Dead Queue Times",
+					   .size = mul_size(BacDeadQueueSize(), sizeof(pg_atomic_uint32)),
+					   .ptr = (void **) &BacDeadQueueTime
 		);
 }
 
@@ -183,7 +188,10 @@ BacShmemInit(void *arg)
 
 	memset(BacRelArray, 0, mul_size(BAC_REL_SLOTS, sizeof(BacRel)));
 	for (uint32 i = 0; i < BacDeadQueueSize(); i++)
+	{
 		pg_atomic_init_u64(&BacDeadQueue[i], 0);
+		pg_atomic_init_u32(&BacDeadQueueTime[i], 0);
+	}
 	pg_atomic_init_u64(&BacCtl->dq_head, 0);
 	pg_atomic_init_u64(&BacCtl->dq_tail, 0);
 	pg_atomic_init_u64(&BacCtl->dq_pushed, 0);
@@ -195,6 +203,8 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->dq_drop_busy, 0);
 	pg_atomic_init_u64(&BacCtl->dq_drop_visit, 0);
 	pg_atomic_init_u64(&BacCtl->dq_drop_pred, 0);
+	pg_atomic_init_u64(&BacCtl->dq_requeued, 0);
+	pg_atomic_init_u64(&BacCtl->dq_drop_notready, 0);
 
 	pg_atomic_init_u64(&BacCtl->ring_requests, 0);
 	pg_atomic_init_u64(&BacCtl->ring_marked, 0);
@@ -310,16 +320,7 @@ static struct
 				cut_limit,
 				cut_io,
 				vic_pred_notice,
-				vic_pred_g,
-				dq_pushed,
-				dq_overwritten,
-				dq_popped,
-				dq_victims,
-				dq_victims_multi,
-				dq_drop_absent,
-				dq_drop_busy,
-				dq_drop_visit,
-				dq_drop_pred;
+				vic_pred_g;
 	uint64		read_hist[BAC_EXTENT_PAGES];
 	uint64		vic_visits[5];
 	uint64		vic_m[5];
@@ -409,15 +410,6 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 	BAC_FLUSH_EXT(cut_io);
 	BAC_FLUSH_EXT(vic_pred_notice);
 	BAC_FLUSH_EXT(vic_pred_g);
-	BAC_FLUSH_EXT(dq_pushed);
-	BAC_FLUSH_EXT(dq_overwritten);
-	BAC_FLUSH_EXT(dq_popped);
-	BAC_FLUSH_EXT(dq_victims);
-	BAC_FLUSH_EXT(dq_victims_multi);
-	BAC_FLUSH_EXT(dq_drop_absent);
-	BAC_FLUSH_EXT(dq_drop_busy);
-	BAC_FLUSH_EXT(dq_drop_visit);
-	BAC_FLUSH_EXT(dq_drop_pred);
 	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
 		BAC_FLUSH_EXT(read_hist[i]);
 	memset(&local_ext, 0, sizeof(local_ext));
@@ -1482,14 +1474,37 @@ BacRelFind(uint32 fingerprint, uint32 start, RelFileLocator *rlocator)
  * the set in [x, y) that no scan will read and that are not of several visits.
  *
  * A queue entry holds the fingerprint of the relation (32 bits), the slot of
- * the relation table to look for it (10 bits) and the extent (17 bits).
+ * the relation table to look for it (10 bits) and the extent (17 bits).  Bit
+ * BAC_DQ_AGAIN marks an entry that was given a second turn.
  */
+
+/* Add an entry; its time is written before the entry that publishes it */
+static void
+BacDeadQueuePut(uint64 entry, uint32 now)
+{
+	uint32		slot = pg_atomic_fetch_add_u64(&BacCtl->dq_head, 1) %
+		BacDeadQueueSize();
+
+	pg_atomic_write_u32(&BacDeadQueueTime[slot], now);
+	if (pg_atomic_exchange_u64(&BacDeadQueue[slot], entry) != 0)
+		BAC_DQ_COUNT(dq_overwritten);
+}
+
+/* A popped entry found busy or in a visit: one more turn, only once */
+static void
+BacDeadQueueAgain(uint64 entry, uint32 now)
+{
+	if (entry & BAC_DQ_AGAIN)
+		return;
+	BacDeadQueuePut(entry | BAC_DQ_AGAIN, now);
+	BAC_DQ_COUNT(dq_requeued);
+}
+
 static void
 BacDeadQueuePush(const BacNotice *n, uint32 x, uint32 y, uint32 now)
 {
 	RelFileLocator rlocator;
 	uint64		relhash;
-	uint32		size = BacDeadQueueSize();
 
 	rlocator.spcOid = n->spcOid;
 	rlocator.dbOid = n->dbOid;
@@ -1501,7 +1516,6 @@ BacDeadQueuePush(const BacNotice *n, uint32 x, uint32 y, uint32 now)
 		BufferTag	tag;
 		BacExtent  *e;
 		uint64		entry;
-		uint64		pos;
 
 		if (!(n->bits[z / 64] & (UINT64CONST(1) << (z % 64))))
 		{
@@ -1519,18 +1533,20 @@ BacDeadQueuePush(const BacNotice *n, uint32 x, uint32 y, uint32 now)
 
 		entry = (((relhash >> 32) | 1) << 32) |
 			((uint64) (relhash & (BAC_REL_SLOTS - 1)) << 17) | z;
-		pos = pg_atomic_fetch_add_u64(&BacCtl->dq_head, 1);
-		if (pg_atomic_exchange_u64(&BacDeadQueue[pos % size], entry) != 0)
-			local_ext.dq_overwritten++;
-		local_ext.dq_pushed++;
+		BacDeadQueuePut(entry, now);
+		BAC_DQ_COUNT(dq_pushed);
 	}
 }
 
 /*
  * Take a victim from the queue of dead extents, trying up to BAC_QUEUE_TRIES
  * entries: the first resident page of a scan of the extent, if it is unpinned,
- * clean, not in a visit and still not predicted.  Entries that fail are
- * dropped; their extents are left to the window of the sweep.  Returns the
+ * clean, not in a visit and still not predicted.  An entry is only taken
+ * BacExtentVisitWindow() after it was added: the front of a scan is what it
+ * asked for, so the extent just left is still in its visit.  The queue is in
+ * order of arrival, so when the oldest is not ready none is.  A ready entry
+ * found busy or in a visit gets one more turn; other failures drop it, and
+ * its extent is left to the window of the sweep.  Returns the
  * buffer with one pin (not yet tracked) and its score, or NULL.
  */
 BufferDesc *
@@ -1544,6 +1560,7 @@ BacDeadQueueVictim(uint32 now, uint64 *buf_state, int *tried, uint32 *score)
 		uint64		tail = pg_atomic_read_u64(&BacCtl->dq_tail);
 		uint64		head = pg_atomic_read_u64(&BacCtl->dq_head);
 		uint64		entry;
+		uint32		slot;
 		RelFileLocator rlocator;
 		uint32		z;
 		BufferTag	tag;
@@ -1560,20 +1577,34 @@ BacDeadQueueVictim(uint32 now, uint64 *buf_state, int *tried, uint32 *score)
 			pg_atomic_compare_exchange_u64(&BacCtl->dq_tail, &tail, head - size);
 			continue;
 		}
+		slot = tail % size;
+		entry = pg_atomic_read_u64(&BacDeadQueue[slot]);
+		pg_read_barrier();
+		/* (signed: a time newer than our 'now' is not ready either) */
+		if (entry == 0 ||
+			(int32) (now - pg_atomic_read_u32(&BacDeadQueueTime[slot])) <
+			(int32) BacExtentVisitWindow())
+		{
+			/* another process may have just taken it: look again */
+			if (pg_atomic_read_u64(&BacCtl->dq_tail) != tail)
+				continue;
+			BAC_DQ_COUNT(dq_drop_notready);
+			return NULL;
+		}
 		if (!pg_atomic_compare_exchange_u64(&BacCtl->dq_tail, &tail, tail + 1))
 			continue;
-		entry = pg_atomic_exchange_u64(&BacDeadQueue[tail % size], 0);
-		if (entry == 0)
+		/* if it was overwritten meanwhile, leave the newer entry there */
+		if (!pg_atomic_compare_exchange_u64(&BacDeadQueue[slot], &entry, 0))
 			continue;
 		(*tried)++;
-		local_ext.dq_popped++;
+		BAC_DQ_COUNT(dq_popped);
 
 		z = (uint32) entry & (BAC_NOTICE_EXTENTS - 1);
 		if (!BacRelFind((uint32) (entry >> 32),
 						(uint32) (entry >> 17) & (BAC_REL_SLOTS - 1),
 						&rlocator))
 		{
-			local_ext.dq_drop_absent++;
+			BAC_DQ_COUNT(dq_drop_absent);
 			continue;
 		}
 
@@ -1595,25 +1626,27 @@ BacDeadQueueVictim(uint32 now, uint64 *buf_state, int *tried, uint32 *score)
 		}
 		if (buf == NULL)
 		{
-			local_ext.dq_drop_absent++;
+			BAC_DQ_COUNT(dq_drop_absent);
 			continue;
 		}
 
 		state = pg_atomic_read_u64(&buf->state);
 		if (BUF_STATE_GET_REFCOUNT(state) != 0 || (state & BM_DIRTY))
 		{
-			local_ext.dq_drop_busy++;
+			BAC_DQ_COUNT(dq_drop_busy);
+			BacDeadQueueAgain(entry, now);
 			continue;
 		}
 		*score = BacUnitScore(buf->buf_id, now, true, &cls);
 		if (cls == BAC_CLASS_VISIT)
 		{
-			local_ext.dq_drop_visit++;
+			BAC_DQ_COUNT(dq_drop_visit);
+			BacDeadQueueAgain(entry, now);
 			continue;
 		}
 		if (cls == BAC_CLASS_PRED)
 		{
-			local_ext.dq_drop_pred++;
+			BAC_DQ_COUNT(dq_drop_pred);
 			continue;
 		}
 
@@ -1626,14 +1659,24 @@ BacDeadQueueVictim(uint32 now, uint64 *buf_state, int *tried, uint32 *score)
 			buf->tag.blockNum / BAC_EXTENT_PAGES == z;
 		if (!ok)
 		{
+			bool		busy;
+
+			/* still that extent, but pinned or dirty now? */
+			busy = (state & BM_VALID) &&
+				((state & BM_DIRTY) || BUF_STATE_GET_REFCOUNT(state) != 0) &&
+				BufTagMatchesRelFileLocator(&buf->tag, &rlocator) &&
+				BufTagGetForkNum(&buf->tag) == MAIN_FORKNUM &&
+				buf->tag.blockNum / BAC_EXTENT_PAGES == z;
 			UnlockBufHdr(buf);
-			local_ext.dq_drop_busy++;
+			BAC_DQ_COUNT(dq_drop_busy);
+			if (busy)
+				BacDeadQueueAgain(entry, now);
 			continue;
 		}
 		*buf_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
-		local_ext.dq_victims++;
+		BAC_DQ_COUNT(dq_victims);
 		if (cls == BAC_CLASS_MULTI)
-			local_ext.dq_victims_multi++;
+			BAC_DQ_COUNT(dq_victims_multi);
 		return buf;
 	}
 	return NULL;
@@ -1804,7 +1847,7 @@ BacScanObserve(void)
 		 pg_atomic_read_u64(&BacCtl->notice_too_big),
 		 pg_atomic_read_u64(&BacCtl->vic_pred_notice),
 		 pg_atomic_read_u64(&BacCtl->vic_pred_g));
-	elog(LOG, "BAC queue pushed=" UINT64_FORMAT " overwritten=" UINT64_FORMAT " popped=" UINT64_FORMAT " victims=" UINT64_FORMAT " victims_multi=" UINT64_FORMAT " drop_absent=" UINT64_FORMAT " drop_busy=" UINT64_FORMAT " drop_visit=" UINT64_FORMAT " drop_pred=" UINT64_FORMAT " evictions=" UINT64_FORMAT,
+	elog(LOG, "BAC queue pushed=" UINT64_FORMAT " overwritten=" UINT64_FORMAT " popped=" UINT64_FORMAT " victims=" UINT64_FORMAT " victims_multi=" UINT64_FORMAT " drop_absent=" UINT64_FORMAT " drop_busy=" UINT64_FORMAT " drop_visit=" UINT64_FORMAT " drop_pred=" UINT64_FORMAT " requeued=" UINT64_FORMAT " drop_notready=" UINT64_FORMAT " pending=" UINT64_FORMAT " evictions=" UINT64_FORMAT,
 		 pg_atomic_read_u64(&BacCtl->dq_pushed),
 		 pg_atomic_read_u64(&BacCtl->dq_overwritten),
 		 pg_atomic_read_u64(&BacCtl->dq_popped),
@@ -1814,6 +1857,11 @@ BacScanObserve(void)
 		 pg_atomic_read_u64(&BacCtl->dq_drop_busy),
 		 pg_atomic_read_u64(&BacCtl->dq_drop_visit),
 		 pg_atomic_read_u64(&BacCtl->dq_drop_pred),
+		 pg_atomic_read_u64(&BacCtl->dq_requeued),
+		 pg_atomic_read_u64(&BacCtl->dq_drop_notready),
+		 pg_atomic_read_u64(&BacCtl->dq_head) -
+		 Min(pg_atomic_read_u64(&BacCtl->dq_tail),
+			 pg_atomic_read_u64(&BacCtl->dq_head)),
 		 pg_atomic_read_u64(&BacCtl->evictions));
 	elog(LOG, "BAC ring requests=" UINT64_FORMAT " marked=" UINT64_FORMAT,
 		 pg_atomic_read_u64(&BacCtl->ring_requests),
