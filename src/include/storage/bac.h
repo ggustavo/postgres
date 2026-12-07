@@ -485,9 +485,9 @@ BacPageOwnScore(const BacMeta *m, uint32 now, BacClass *cls)
  * the extent has no entry or bac_extent_stats is off.  For a candidate of the
  * clock sweep, a page of a scan whose extent is being visited (last touch
  * less than BacExtentVisitWindow() ago: a scan is inside it) has score 0, so
- * that the extent is not evicted under the scan.  With bac_scan_predict, the
- * score of any other page of a scan is then replaced by its predicted time
- * until a running scan reaches it, or raised above every predicted page (see
+ * that the extent is not evicted under the scan.  With bac_scan_predict, a
+ * page of a scan that a running scan will reach scores its predicted time
+ * until then, and every other unit is raised above all predicted pages (see
  * BacScanAdjust).  The tag is read without a lock: a race only gives a wrong
  * score.
  */
@@ -511,9 +511,21 @@ BacUnitScore(int buf_id, uint32 now, bool candidate, BacClass *cls)
 	else
 		score = BacPageOwnScore(m, now, cls);
 
-	/* G: the future of the running scans comes first */
-	if (seq && BacScanPredictOn())
-		score = BacScanAdjust(buf_id, now, score, candidate, cls);
+	/*
+	 * G: a page of a scan that a running scan will read scores the predicted
+	 * time until then, below 16 * NBuffers; everything else (pages of scans
+	 * that no scan will reach, and pages that are not of a scan) scores
+	 * 16 * NBuffers + its score without G, so that among them the order
+	 * without G holds.
+	 */
+	if (BacScanPredictOn())
+	{
+		if (seq)
+			score = BacScanAdjust(buf_id, now, score, candidate, cls);
+		else
+			score = (uint32) Min((uint64) NBuffers * 16 + score,
+								 (uint64) PG_UINT32_MAX);
+	}
 	return score;
 }
 

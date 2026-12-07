@@ -859,8 +859,9 @@ BacCountSiblings(int evicted, int absent, int pinned, int dirty, int noseq,
  * speed over the running scans of its relation with cur <= block <= reach:
  * the predicted time until a scan reads it (Belady over the predicted
  * future).  A page that no scan is predicted to reach scores
- * 16 * NBuffers + its score without G, so it leaves before every predicted
- * page, and among those the order without G holds.
+ * 16 * NBuffers + its score without G, like every page that is not of a scan
+ * (see BacUnitScore), so it leaves before every predicted page, and among
+ * those the order without G holds.
  */
 #define BAC_SCAN_LOCAL		8
 #define BAC_SCAN_SAMPLE		64
