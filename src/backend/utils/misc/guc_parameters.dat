@@ -362,7 +362,14 @@
 { name => 'bac_extent_evict', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'BAC: when a page of a scan is evicted, evicts the other clean pages of its 16-block extent too.',
   variable => 'bac_extent_evict',
-  boot_val => 'false',
+  boot_val => 'true',
+},
+
+{ name => 'bac_extent_rate', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'BAC: scores the extent of a page of a scan by its mean interval between visits.',
+  long_desc => 'When off, the extent is scored by the time left until its expected next visit.',
+  variable => 'bac_extent_rate',
+  boot_val => 'true',
 },
 
 { name => 'bac_extent_stats', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',

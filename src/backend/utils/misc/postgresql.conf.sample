@@ -218,7 +218,8 @@
 #bac_bgwriter_margin = 0.75             # 0.1-1.0 fraction of the threshold
 #bac_dirty_max_defer = 2                # 0-8, 0 disables
 #bac_extent_stats = on
-#bac_extent_evict = off
+#bac_extent_evict = on
+#bac_extent_rate = on
 
 # - I/O -
 

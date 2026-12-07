@@ -348,10 +348,11 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
  * With bac_extent_evict, each extent counts as one candidate: a buffer with
  * a page of a scan (BAC_SEQ) of the same extent as the previous candidate is
  * passed without a score and without counting, so that the L candidates are
- * L different extents or pages.  As a safety limit, after
- * 16 * bac_max_inspections buffers the best candidate seen wins.  With
- * bac_extent_stats, a page of a scan whose extent is being visited (see
- * BacCandidateScore) has score 0.
+ * L different extents or pages, and each extent is scored once.  As a safety
+ * limit, after 16 * bac_max_inspections buffers the best candidate seen
+ * wins.  With bac_extent_stats, a page of a scan whose extent is being
+ * visited (see BacCandidateScore) has score 0, and the others have the score
+ * of their extent (see BacExtentScore).
  *
  * usage_count is not looked at, and the sweep does not change it.  The
  * buffer is returned pinned, as in the default sweep.
@@ -520,6 +521,11 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 						}
 					}
 				}
+
+				if (unlikely(bac_debug_trace) && !empty &&
+					(BacMetaArray[buf->buf_id].flags & BAC_SEQ) &&
+					BacExtentStatsOn())
+					BacTraceVictim(buf->buf_id, now);
 
 				BacAfterEviction(inspections, skipped, deferrals, fallback,
 								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1,

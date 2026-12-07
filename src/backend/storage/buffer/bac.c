@@ -34,7 +34,8 @@ double		bac_bgwriter_margin = 0.75;
 int			bac_dirty_max_defer = 2;
 bool		bac_debug_trace = false;
 bool		bac_extent_stats = true;
-bool		bac_extent_evict = false;
+bool		bac_extent_evict = true;
+bool		bac_extent_rate = true;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
@@ -112,6 +113,17 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->sib_changed, 0);
 	pg_atomic_init_u64(&BacCtl->skipped, 0);
 	pg_atomic_init_u64(&BacCtl->in_visit, 0);
+	pg_atomic_init_u64(&BacCtl->ext_visits, 0);
+	pg_atomic_init_u64(&BacCtl->slot_hits, 0);
+	pg_atomic_init_u64(&BacCtl->slot_misses, 0);
+	pg_atomic_init_u32(&BacCtl->g0, (uint32) NBuffers);
+	pg_atomic_init_u64(&BacCtl->vic_seq, 0);
+	pg_atomic_init_u64(&BacCtl->vic_stopped, 0);
+	for (int i = 0; i < 5; i++)
+	{
+		pg_atomic_init_u64(&BacCtl->vic_visits[i], 0);
+		pg_atomic_init_u64(&BacCtl->vic_m[i], 0);
+	}
 	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
 		pg_atomic_init_u64(&BacCtl->read_hist[i], 0);
 	pg_atomic_init_u64(&BacCtl->read_misaligned, 0);
@@ -174,6 +186,11 @@ static struct
 				sib_changed,
 				skipped,
 				in_visit,
+				ext_visits,
+				slot_hits,
+				slot_misses,
+				vic_seq,
+				vic_stopped,
 				read_misaligned,
 				read_single_api,
 				cut_same,
@@ -182,6 +199,8 @@ static struct
 				cut_limit,
 				cut_io;
 	uint64		read_hist[BAC_EXTENT_PAGES];
+	uint64		vic_visits[5];
+	uint64		vic_m[5];
 } local_ext;
 
 #define BAC_FLUSH_EXT(field) \
@@ -245,6 +264,16 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 	BAC_FLUSH_EXT(sib_changed);
 	BAC_FLUSH_EXT(skipped);
 	BAC_FLUSH_EXT(in_visit);
+	BAC_FLUSH_EXT(ext_visits);
+	BAC_FLUSH_EXT(slot_hits);
+	BAC_FLUSH_EXT(slot_misses);
+	BAC_FLUSH_EXT(vic_seq);
+	BAC_FLUSH_EXT(vic_stopped);
+	for (int i = 0; i < 5; i++)
+	{
+		BAC_FLUSH_EXT(vic_visits[i]);
+		BAC_FLUSH_EXT(vic_m[i]);
+	}
 	BAC_FLUSH_EXT(read_misaligned);
 	BAC_FLUSH_EXT(read_single_api);
 	BAC_FLUSH_EXT(cut_same);
@@ -317,6 +346,24 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 					 pg_atomic_read_u64(&BacCtl->skipped),
 					 pg_atomic_read_u64(&BacCtl->in_visit));
 			if (unlikely(bac_debug_trace))
+				elog(LOG, "BAC rate g0=%u ext_visits=" UINT64_FORMAT " slot_hits=" UINT64_FORMAT " slot_misses=" UINT64_FORMAT " vic_seq=" UINT64_FORMAT " vic_stopped=" UINT64_FORMAT " vic_visits=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT " vic_m=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT,
+					 pg_atomic_read_u32(&BacCtl->g0),
+					 pg_atomic_read_u64(&BacCtl->ext_visits),
+					 pg_atomic_read_u64(&BacCtl->slot_hits),
+					 pg_atomic_read_u64(&BacCtl->slot_misses),
+					 pg_atomic_read_u64(&BacCtl->vic_seq),
+					 pg_atomic_read_u64(&BacCtl->vic_stopped),
+					 pg_atomic_read_u64(&BacCtl->vic_visits[0]),
+					 pg_atomic_read_u64(&BacCtl->vic_visits[1]),
+					 pg_atomic_read_u64(&BacCtl->vic_visits[2]),
+					 pg_atomic_read_u64(&BacCtl->vic_visits[3]),
+					 pg_atomic_read_u64(&BacCtl->vic_visits[4]),
+					 pg_atomic_read_u64(&BacCtl->vic_m[0]),
+					 pg_atomic_read_u64(&BacCtl->vic_m[1]),
+					 pg_atomic_read_u64(&BacCtl->vic_m[2]),
+					 pg_atomic_read_u64(&BacCtl->vic_m[3]),
+					 pg_atomic_read_u64(&BacCtl->vic_m[4]));
+			if (unlikely(bac_debug_trace))
 			{
 				char		hist[BAC_EXTENT_PAGES * 21];
 				int			len = 0;
@@ -340,15 +387,26 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 }
 
 /*
- * Extent table (iteration 2).
+ * Extent table (iterations 2 and 3).
  *
  * Key: (tablespace, database, relation, fork, block / 16), hashed to 64 bits;
  * the slot is hash & mask and the fingerprint the high 32 bits | 1.  A lookup
  * checks 4 consecutive slots.  A new extent takes an empty slot among them,
- * or the one with the oldest visit.  No locks: a race only loses or mixes a
+ * or the one with the oldest touch.  No locks: a race only loses or mixes a
  * history, and a fingerprint that does not match means "no history".
+ *
+ * The slot and fingerprint found for a page of a scan are cached in its
+ * BacMeta (ext_slot, ext_fp), so that hits and scores do not hash the tag
+ * again; the cache is trusted only while the slot still holds that
+ * fingerprint.
  */
 #define BAC_EXTENT_PROBES	4
+
+/* G0: batch of visit intervals of this backend, see BacExtentTouch */
+#define BAC_G0_BATCH		16
+
+static uint64 local_g0_sum = 0;
+static int	local_g0_n = 0;
 
 static inline uint64
 BacExtentHash(const BufferTag *tag)
@@ -364,102 +422,259 @@ BacExtentHash(const BufferTag *tag)
 }
 
 /*
- * A page of the extent was loaded or used by a scan.  Touches within
- * V = max(64, NBuffers / 256) of the last one belong to the same visit (a
- * scan reads the 16 pages one after another): only "last" moves.  Otherwise
- * the interval is learned with the same rule as the per-page predictor.
+ * Entry of the extent of the page in buf_id, or NULL.  With 'create', a
+ * missing entry is created (first = last = now, one visit) and *created is
+ * set.  Callers with 'create' hold a pin on the buffer; the others read the
+ * tag without a lock and accept a wrong answer, and do not fill the cache.
  */
-void
-BacExtentVisit(const BufferTag *tag)
+static BacExtent *
+BacExtentFind(int buf_id, uint32 now, bool create, bool *created)
 {
-	uint64		hash = BacExtentHash(tag);
-	uint32		fingerprint = (uint32) (hash >> 32) | 1;
+	BacMeta    *m = &BacMetaArray[buf_id];
 	uint32		mask = BacCtl->ext_mask;
-	uint32		now = BacNow();
+	uint32		cached_fp = m->ext_fp;
+	uint64		hash;
+	uint32		fingerprint;
 	BacExtent  *slot = NULL;
 	uint32		slot_age = 0;
-	BacExtent  *e;
-	uint32		d;
+	uint32		idx = 0;
 
+	if (cached_fp != 0)
+	{
+		BacExtent  *e = &BacExtentArray[m->ext_slot & mask];
+
+		if (e->fingerprint == cached_fp)
+		{
+			local_ext.slot_hits++;
+			return e;
+		}
+	}
+	local_ext.slot_misses++;
+
+	hash = BacExtentHash(&GetBufferDescriptor(buf_id)->tag);
+	fingerprint = (uint32) (hash >> 32) | 1;
 	for (int i = 0; i < BAC_EXTENT_PROBES; i++)
 	{
-		e = &BacExtentArray[((uint32) hash + i) & mask];
+		uint32		j = ((uint32) hash + i) & mask;
+		BacExtent  *e = &BacExtentArray[j];
+
 		if (e->fingerprint == fingerprint)
-			break;
+		{
+			/* only pinned callers cache: their tag cannot change */
+			if (create)
+			{
+				m->ext_slot = j;
+				m->ext_fp = fingerprint;
+			}
+			return e;
+		}
+		if (!create)
+			continue;
 		if (e->fingerprint == 0)
 		{
 			if (slot == NULL || slot->fingerprint != 0)
+			{
 				slot = e;
+				idx = j;
+			}
 		}
 		else if (slot == NULL ||
 				 (slot->fingerprint != 0 && BacElapsed(now, e->last) > slot_age))
 		{
 			slot = e;
+			idx = j;
 			slot_age = BacElapsed(now, e->last);
 		}
-		e = NULL;
 	}
+	if (!create)
+		return NULL;
 
-	if (e == NULL)
+	if (slot->fingerprint == 0)
+		local_ext.ext_new++;
+	else
+		local_ext.ext_replaced++;
+	slot->fingerprint = fingerprint;
+	slot->first = now;
+	slot->last = now;
+	slot->gap = 0;
+	slot->err = 0;
+	slot->visits = 1;
+	m->ext_slot = idx;
+	m->ext_fp = fingerprint;
+	*created = true;
+	return slot;
+}
+
+/* Fold this backend's batch of visit intervals into G0 */
+static void
+BacFlushG0(void)
+{
+	double		avg = (double) local_g0_sum / local_g0_n;
+	uint32		old = pg_atomic_read_u32(&BacCtl->g0);
+
+	for (;;)
 	{
-		if (slot->fingerprint == 0)
-			local_ext.ext_new++;
-		else
-			local_ext.ext_replaced++;
-		slot->fingerprint = fingerprint;
-		slot->last = now;
-		slot->gap = 0;
-		slot->err = 0;
-		slot->visits = 1;
-		return;
-	}
+		double		g = 0.9 * old + 0.1 * avg;
+		uint32		newg;
 
-	local_ext.ext_found++;
-	d = BacElapsed(now, e->last);
-	if (d >= BacExtentVisitWindow())
-	{
-		if (e->visits == 1)
-		{
-			e->gap = d;
-			e->err = d / 2;
-		}
-		else
-		{
-			double		diff = (double) d - (double) e->gap;
-			double		gap = (double) e->gap + bac_alpha * diff;
-
-			e->err = (uint32) (diff < 0 ? -diff : diff);
-			e->gap = gap <= 0 ? 0 : (gap >= BAC_MAX_AGE ? BAC_MAX_AGE : (uint32) gap);
-		}
-		if (e->visits < PG_UINT32_MAX)
-			e->visits++;
+		g = Max(g, 1.0);
+		g = Min(g, (double) BAC_MAX_AGE);
+		newg = (uint32) g;
+		if (newg == old ||
+			pg_atomic_compare_exchange_u32(&BacCtl->g0, &old, newg))
+			break;
 	}
-	e->last = now;
+	local_g0_sum = 0;
+	local_g0_n = 0;
 }
 
 /*
- * Score of the extent of a page (see BacScoreOf) and time since its last
- * touch; false if it has no entry.
+ * A touch of an extent at 'now'.  Touches within V = BacExtentVisitWindow()
+ * of the last one belong to the same visit (a scan reads the 16 pages one
+ * after another); during a visit, "last" is only rewritten once it is at
+ * least V/4 old, which keeps the cache line of the entry mostly read-only.
+ * A new visit (d >= V):
+ *  - learns the interval d with the same rule as the per-page predictor (the
+ *    score of iteration 2, used with bac_extent_rate off);
+ *  - adds d to G0, the mean interval between visits of all extents: each
+ *    backend sums BAC_G0_BATCH intervals and then sets
+ *    G0 <- 0.9 * G0 + 0.1 * (mean of the batch);
+ *  - counts one more visit and ages the entry: once now - first exceeds
+ *    16 * NBuffers, first moves to now - (now - first) / 2 and visits is
+ *    halved (rounded up), a slow forgetting for workloads that change.
+ */
+static void
+BacExtentTouch(BacExtent *e, uint32 now)
+{
+	uint32		d = BacElapsed(now, e->last);
+	uint32		V = BacExtentVisitWindow();
+	uint32		visits;
+	uint32		since_first;
+
+	local_ext.ext_found++;
+	if (d < V)
+	{
+		if (d >= V / 4)
+			e->last = now;
+		return;
+	}
+
+	local_ext.ext_visits++;
+	visits = e->visits;
+	if (visits <= 1)
+	{
+		e->gap = d;
+		e->err = d / 2;
+	}
+	else
+	{
+		double		diff = (double) d - (double) e->gap;
+		double		gap = (double) e->gap + bac_alpha * diff;
+
+		e->err = (uint32) (diff < 0 ? -diff : diff);
+		e->gap = gap <= 0 ? 0 : (gap >= BAC_MAX_AGE ? BAC_MAX_AGE : (uint32) gap);
+	}
+
+	local_g0_sum += d;
+	if (++local_g0_n >= BAC_G0_BATCH)
+		BacFlushG0();
+
+	if (visits < PG_UINT32_MAX)
+		visits++;
+	since_first = BacElapsed(now, e->first);
+	if ((uint64) since_first > (uint64) NBuffers * 16)
+	{
+		e->first = now - since_first / 2;
+		visits = (visits + 1) / 2;
+	}
+	e->visits = visits;
+	e->last = now;
+}
+
+/* A page of the extent was loaded or used by a scan */
+void
+BacExtentVisit(int buf_id)
+{
+	uint32		now = BacNow();
+	bool		created = false;
+	BacExtent  *e = BacExtentFind(buf_id, now, true, &created);
+
+	if (!created)
+		BacExtentTouch(e, now);
+}
+
+/*
+ * m of an extent: its estimated mean interval between visits,
+ * (now - first + G0) / visits, i.e. pulled towards the mean of the
+ * population (G0) while it has few visits.
+ */
+static inline uint64
+BacExtentMean(const BacExtent *e, uint32 now, uint32 visits)
+{
+	return ((uint64) BacElapsed(now, e->first) +
+			pg_atomic_read_u32(&BacCtl->g0)) / Max(visits, 1);
+}
+
+/*
+ * Score of the extent of a page of a scan, and time since its last touch;
+ * false if it has no entry.
+ *
+ * bac_extent_rate on (iteration 3): the score is m (see BacExtentMean), so
+ * that popular extents (small m) stay; once the extent is no longer visited
+ * (age > 4 m), the score is its age.  bac_extent_rate off: the score of
+ * iteration 2 (BacScoreOf over the interval of the extent).
  */
 bool
-BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score, uint32 *age)
+BacExtentScore(int buf_id, uint32 now, uint32 *score, uint32 *age)
 {
-	uint64		hash = BacExtentHash(tag);
-	uint32		fingerprint = (uint32) (hash >> 32) | 1;
-	uint32		mask = BacCtl->ext_mask;
+	BacExtent  *e = BacExtentFind(buf_id, now, false, NULL);
+	uint32		last,
+				visits;
 
-	for (int i = 0; i < BAC_EXTENT_PROBES; i++)
+	if (e == NULL)
+		return false;
+	last = e->last;
+	visits = e->visits;
+	*age = BacElapsed(now, last);
+	if (bac_extent_rate)
 	{
-		BacExtent  *e = &BacExtentArray[((uint32) hash + i) & mask];
+		uint64		m = BacExtentMean(e, now, visits);
 
-		if (e->fingerprint == fingerprint)
-		{
-			*score = BacScoreOf(e->last, e->gap, e->err, e->visits, now);
-			*age = BacElapsed(now, e->last);
-			return true;
-		}
+		if ((uint64) *age > 4 * m)
+			*score = *age;
+		else
+			*score = (uint32) Min(m, (uint64) BAC_MAX_AGE);
 	}
-	return false;
+	else
+		*score = BacScoreOf(last, e->gap, e->err, visits, now);
+	return true;
+}
+
+/*
+ * bac_debug_trace: a page of a scan was chosen by the sweep; count the visits
+ * and m of its extent, and whether it was scored by age.
+ */
+void
+BacTraceVictim(int buf_id, uint32 now)
+{
+	BacExtent  *e = BacExtentFind(buf_id, now, false, NULL);
+	uint32		visits;
+	uint64		m;
+	double		rel;
+	int			b;
+
+	if (e == NULL)
+		return;
+	visits = e->visits;
+	m = BacExtentMean(e, now, visits);
+	local_ext.vic_seq++;
+	if ((uint64) BacElapsed(now, e->last) > 4 * m)
+		local_ext.vic_stopped++;
+	b = visits <= 1 ? 0 : visits == 2 ? 1 : visits <= 4 ? 2 : visits <= 8 ? 3 : 4;
+	local_ext.vic_visits[b]++;
+	rel = (double) m / NBuffers;
+	b = rel < 0.25 ? 0 : rel < 0.5 ? 1 : rel < 1 ? 2 : rel < 2 ? 3 : 4;
+	local_ext.vic_m[b]++;
 }
 
 /*
@@ -473,7 +688,7 @@ BacOnSeqLoad(int buf_id)
 	BacMetaArray[buf_id].flags |= BAC_SEQ;
 	local_ext.seq_loads++;
 	if (BacExtentStatsOn())
-		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
+		BacExtentVisit(buf_id);
 }
 
 /* A candidate of the sweep had score 0: its extent is in a visit */

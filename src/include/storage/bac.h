@@ -37,6 +37,7 @@ extern PGDLLIMPORT int bac_dirty_max_defer;
 extern PGDLLIMPORT bool bac_debug_trace;
 extern PGDLLIMPORT bool bac_extent_stats;
 extern PGDLLIMPORT bool bac_extent_evict;
+extern PGDLLIMPORT bool bac_extent_rate;
 
 /* BacMeta.flags */
 #define BAC_SEQ			0x01	/* loaded by a read of several blocks */
@@ -86,9 +87,11 @@ typedef struct BacMeta
 	uint16		nref;			/* accesses since the page was loaded */
 	uint8		defer;			/* times eviction was put off while dirty */
 	uint8		flags;			/* BAC_SEQ */
+	uint32		ext_slot;		/* extent table slot of the page (BAC_SEQ) */
+	uint32		ext_fp;			/* its fingerprint; 0 = no slot cached */
 } BacMeta;
 
-StaticAssertDecl(sizeof(BacMeta) == 16, "BacMeta must be 16 bytes");
+StaticAssertDecl(sizeof(BacMeta) == 24, "BacMeta must be 24 bytes");
 
 /*
  * Entry of the shared extent table: the reuse history of one extent, kept
@@ -98,11 +101,14 @@ StaticAssertDecl(sizeof(BacMeta) == 16, "BacMeta must be 16 bytes");
 typedef struct BacExtent
 {
 	uint32		fingerprint;
-	uint32		last;			/* virtual time of the last visit */
+	uint32		first;			/* virtual time of the first visit (aged) */
+	uint32		last;			/* virtual time of the last touch */
 	uint32		gap;			/* smoothed interval between visits */
 	uint32		err;			/* last absolute error of the interval */
 	uint32		visits;			/* visits (saturated) */
 } BacExtent;
+
+StaticAssertDecl(sizeof(BacExtent) == 24, "BacExtent must be 24 bytes");
 
 /* Shared control state */
 typedef struct BacControl
@@ -134,6 +140,18 @@ typedef struct BacControl
 	pg_atomic_uint64 sib_changed;	/* tag changed, not valid, or lost a race */
 	pg_atomic_uint64 skipped;	/* same-extent buffers passed by the sweep */
 	pg_atomic_uint64 in_visit;	/* candidates scored 0: extent in a visit */
+	pg_atomic_uint64 ext_visits;	/* new visits (d >= V) of known extents */
+	pg_atomic_uint64 slot_hits;	/* extent lookups served by BacMeta.ext_slot */
+	pg_atomic_uint64 slot_misses;	/* ... that needed the hash */
+
+	/* G0 (iteration 3): mean interval between visits of an extent */
+	pg_atomic_uint32 g0;
+
+	/* SEQ victims (bac_debug_trace): visits and m of their extent */
+	pg_atomic_uint64 vic_seq;	/* SEQ victims with an extent entry */
+	pg_atomic_uint64 vic_stopped;	/* scored by age (age > 4m) */
+	pg_atomic_uint64 vic_visits[5];	/* visits 1, 2, 3-4, 5-8, 9+ */
+	pg_atomic_uint64 vic_m[5];	/* m / NBuffers < 1/4, 1/2, 1, 2, more */
 
 	/* Reads started (bac_debug_trace only), see BacCountRead */
 	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
@@ -165,10 +183,11 @@ extern void BacTraceInvariants(void);
 extern void BacAfterEviction(int inspections, int skipped, int deferrals,
 							 bool fallback,
 							 bool pinned, bool empty, uint32 score);
-extern void BacExtentVisit(const BufferTag *tag);
-extern bool BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score,
+extern void BacExtentVisit(int buf_id);
+extern bool BacExtentScore(int buf_id, uint32 now, uint32 *score,
 						   uint32 *age);
 extern void BacCountInVisit(void);
+extern void BacTraceVictim(int buf_id, uint32 now);
 
 /* Why a read started with fewer than 16 blocks (BacCountRead) */
 typedef enum BacReadCut
@@ -249,7 +268,7 @@ BacOnAccess(int buf_id)
 
 	/* a page of a scan: its extent is visited too */
 	if ((m->flags & BAC_SEQ) && BacExtentStatsOn())
-		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
+		BacExtentVisit(buf_id);
 }
 
 /* A new page was loaded into the buffer (its new tag was just written) */
@@ -264,6 +283,7 @@ BacOnLoad(int buf_id)
 	m->nref = 1;
 	m->defer = 0;
 	m->flags = 0;
+	m->ext_fp = 0;
 }
 
 /* The buffer's page left the pool (its tag was cleared) */
@@ -323,7 +343,7 @@ BacPageScore(int buf_id, uint32 now)
 	uint32		age;
 
 	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
-		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score, &age))
+		BacExtentScore(buf_id, now, &score, &age))
 		return score;
 	return BacScore(m, now);
 }
@@ -342,7 +362,7 @@ BacCandidateScore(int buf_id, uint32 now)
 	uint32		age;
 
 	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
-		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score, &age))
+		BacExtentScore(buf_id, now, &score, &age))
 	{
 		if (age < BacExtentVisitWindow())
 		{
