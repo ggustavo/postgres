@@ -1372,6 +1372,42 @@ ReadBuffer_common(Relation rel, SMgrRelation smgr, char smgr_persistence,
 	return buffer;
 }
 
+/*
+ * BAC (bac_ring_admit): whether the buffers of the read request being started
+ * go through a ring of this process.  Decided when the first buffer is needed.
+ */
+typedef enum
+{
+	BAC_RING_NO,
+	BAC_RING_ASK,
+	BAC_RING_YES,
+} BacRingState;
+
+static BacRingState bac_ring_state = BAC_RING_NO;
+static RelFileLocator bac_ring_rlocator;
+static BlockNumber bac_ring_block;
+static BufferAccessStrategy bac_ring = NULL;
+
+/*
+ * The ring of this process: 2 MB, or more if needed to hold all the buffers a
+ * read_stream can have pinned ahead, (effective_io_concurrency + 1) reads of
+ * io_combine_limit blocks, plus one read.
+ */
+static BufferAccessStrategy
+BacRingStrategy(void)
+{
+	if (bac_ring == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		int			ahead = (effective_io_concurrency + 2) * io_combine_limit;
+
+		bac_ring = GetAccessStrategyWithSize(BAS_BULKREAD,
+											 Max(2048, ahead * (BLCKSZ / 1024)));
+		MemoryContextSwitchTo(old);
+	}
+	return bac_ring;
+}
+
 static pg_always_inline bool
 StartReadBuffersImpl(ReadBuffersOperation *operation,
 					 Buffer *buffers,
@@ -1406,6 +1442,17 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	{
 		io_context = IOContextForStrategy(operation->strategy);
 		io_object = IOOBJECT_RELATION;
+	}
+
+	/* BAC: a read of a read_stream with the default strategy may use a ring */
+	bac_ring_state = BAC_RING_NO;
+	if (bac_enabled && allow_forwarding && operation->strategy == NULL &&
+		operation->persistence != RELPERSISTENCE_TEMP &&
+		operation->forknum == MAIN_FORKNUM && BacRingAdmitOn())
+	{
+		bac_ring_rlocator = operation->smgr->smgr_rlocator.locator;
+		bac_ring_block = blockNum;
+		bac_ring_state = BAC_RING_ASK;
 	}
 
 	for (int i = 0; i < actual_nblocks; ++i)
@@ -1487,6 +1534,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 				operation->nblocks_done = 1;
 				CheckReadBuffersOperation(operation, true);
 #endif
+				bac_ring_state = BAC_RING_NO;
 				return false;
 			}
 
@@ -1537,6 +1585,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		}
 	}
 	*nblocks = actual_nblocks;
+	bac_ring_state = BAC_RING_NO;
 
 	/* Populate information needed for I/O. */
 	operation->buffers = buffers;
@@ -2689,6 +2738,7 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	uint64		buf_state;
 	bool		from_ring;
 	bool		bac_extent = false;
+	bool		bac_via_ring = false;
 	BufferTag	bac_tag;
 
 	/*
@@ -2697,6 +2747,19 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	 */
 	ReservePrivateRefCountEntry();
 	ResourceOwnerEnlarge(CurrentResourceOwner);
+
+	/* BAC: this read request may go through the ring of this process */
+	if (bac_ring_state != BAC_RING_NO && strategy == NULL)
+	{
+		if (bac_ring_state == BAC_RING_ASK)
+			bac_ring_state = BacRingAdmit(&bac_ring_rlocator, bac_ring_block) ?
+				BAC_RING_YES : BAC_RING_NO;
+		if (bac_ring_state == BAC_RING_YES)
+		{
+			strategy = BacRingStrategy();
+			bac_via_ring = strategy != NULL;
+		}
+	}
 
 	/* we return here if a prospective victim buffer gets used concurrently */
 again:
@@ -2796,8 +2859,10 @@ again:
 		 * we may have been forced to release the buffer due to concurrent
 		 * pinners or erroring out.
 		 */
+		/* BAC's ring is part of the normal context, which has no reuses */
 		pgstat_count_io_op(IOOBJECT_RELATION, io_context,
-						   from_ring ? IOOP_REUSE : IOOP_EVICT, 1, 0);
+						   from_ring && !bac_via_ring ? IOOP_REUSE : IOOP_EVICT,
+						   1, 0);
 	}
 
 	/*

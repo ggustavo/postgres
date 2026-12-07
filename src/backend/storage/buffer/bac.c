@@ -41,6 +41,7 @@ bool		bac_extent_rate = true;
 bool		bac_scan_predict = true;
 bool		bac_scan_notice = true;
 bool		bac_dead_queue = true;
+bool		bac_ring_admit = true;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
@@ -190,6 +191,9 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->dq_drop_busy, 0);
 	pg_atomic_init_u64(&BacCtl->dq_drop_visit, 0);
 	pg_atomic_init_u64(&BacCtl->dq_drop_pred, 0);
+
+	pg_atomic_init_u64(&BacCtl->ring_requests, 0);
+	pg_atomic_init_u64(&BacCtl->ring_marked, 0);
 
 	pg_atomic_init_u64(&BacCtl->now, 0);
 	pg_atomic_init_u32(&BacCtl->threshold, (uint32) NBuffers);
@@ -1462,8 +1466,8 @@ BacRelFind(uint32 fingerprint, uint32 start, RelFileLocator *rlocator)
  * The front of notice n moved from extent x to extent y: push the extents of
  * the set in [x, y) that no scan will read and that are not of several visits.
  *
- * The queue entry is (fingerprint of the relation, low bits of its hash used
- * to find it again, extent).
+ * A queue entry holds the fingerprint of the relation (32 bits), the slot of
+ * the relation table to look for it (10 bits) and the extent (17 bits).
  */
 static void
 BacDeadQueuePush(const BacNotice *n, uint32 x, uint32 y, uint32 now)
@@ -1498,7 +1502,6 @@ BacDeadQueuePush(const BacNotice *n, uint32 x, uint32 y, uint32 now)
 			(uint64) BacElapsed(now, e->last) <= 4 * BacExtentMean(e, now, e->visits))
 			continue;
 
-		/* high 32 bits: fingerprint; then 15 bits of hash and the extent */
 		entry = (((relhash >> 32) | 1) << 32) |
 			((uint64) (relhash & (BAC_REL_SLOTS - 1)) << 17) | z;
 		pos = pg_atomic_fetch_add_u64(&BacCtl->dq_head, 1);
@@ -1792,6 +1795,9 @@ BacScanObserve(void)
 		 pg_atomic_read_u64(&BacCtl->dq_drop_visit),
 		 pg_atomic_read_u64(&BacCtl->dq_drop_pred),
 		 pg_atomic_read_u64(&BacCtl->evictions));
+	elog(LOG, "BAC ring requests=" UINT64_FORMAT " marked=" UINT64_FORMAT,
+		 pg_atomic_read_u64(&BacCtl->ring_requests),
+		 pg_atomic_read_u64(&BacCtl->ring_marked));
 }
 
 /* bac_debug_trace: keep a sampled prediction (see BacPredSample) */
@@ -2155,6 +2161,57 @@ BacNoticeEnd(uint64 handle, bool owner)
 		BacNoticeRelease(handle);
 		break;
 	}
+}
+
+/*
+ * bac_ring_admit: should the pages of a read of the main fork starting at blk
+ * go through the ring of this process instead of the whole pool?  Yes when no
+ * other scan will read its extent (the scan of this process, in G or in its
+ * notice, is left out) and the extent has no history of reuse: no entry, or at
+ * most one visit counting the one that this read makes.  An extent read again
+ * later is thus admitted to the pool, as in 2Q.
+ */
+bool
+BacRingAdmit(const RelFileLocator *rlocator, BlockNumber blk)
+{
+	uint32		now = BacNow();
+	uint32		z = blk / BAC_EXTENT_PAGES;
+	uint64		handle = 0;
+	int			own_scan = -1;
+	BufferTag	tag;
+	BacExtent  *e;
+	bool		admit = false;
+
+	if (n_local_notices > 0 && BacScanNoticeOn())
+		handle = BacNoticeOfRelation(rlocator);
+	for (int i = 0; i < n_local_scans; i++)
+	{
+		if (local_scans[i].relNumber == rlocator->relNumber &&
+			local_scans[i].dbOid == rlocator->dbOid &&
+			local_scans[i].spcOid == rlocator->spcOid)
+		{
+			own_scan = local_scans[i].slot;
+			break;
+		}
+	}
+
+	if (!BacExtentReached(rlocator, z, now, own_scan,
+						  handle ? BAC_HANDLE_SLOT(handle) : -1))
+	{
+		InitBufferTag(&tag, rlocator, MAIN_FORKNUM, z * BAC_EXTENT_PAGES);
+		e = BacExtentLookupTag(&tag);
+		admit = e == NULL ||
+			(uint64) e->visits +
+			(BacElapsed(now, e->last) >= BacExtentVisitWindow() ? 1 : 0) <= 1;
+	}
+
+	if (unlikely(bac_debug_trace))
+	{
+		pg_atomic_fetch_add_u64(&BacCtl->ring_requests, 1);
+		if (admit)
+			pg_atomic_fetch_add_u64(&BacCtl->ring_marked, 1);
+	}
+	return admit;
 }
 
 /*

@@ -43,6 +43,7 @@ extern PGDLLIMPORT bool bac_extent_rate;
 extern PGDLLIMPORT bool bac_scan_predict;
 extern PGDLLIMPORT bool bac_scan_notice;
 extern PGDLLIMPORT bool bac_dead_queue;
+extern PGDLLIMPORT bool bac_ring_admit;
 
 /* BacMeta.flags */
 #define BAC_SEQ			0x01	/* loaded by a read of several blocks */
@@ -94,6 +95,13 @@ BacDeadQueueOn(void)
 {
 	return bac_dead_queue && BacScanNoticeOn() && BacExtentStatsOn() &&
 		BacExtentEvictOn();
+}
+
+/* Admission through a ring needs the reuse history and the predictions */
+static inline bool
+BacRingAdmitOn(void)
+{
+	return bac_ring_admit && BacScanPredictOn() && BacExtentStatsOn();
 }
 
 /*
@@ -353,6 +361,10 @@ typedef struct BacControl
 	pg_atomic_uint64 dq_drop_visit; /* extent in a visit */
 	pg_atomic_uint64 dq_drop_pred;	/* a scan will read it */
 
+	/* Admission through a ring (bac_debug_trace only) */
+	pg_atomic_uint64 ring_requests;	/* read requests that needed buffers */
+	pg_atomic_uint64 ring_marked;	/* ... read through the ring */
+
 	/* Reads started (bac_debug_trace only), see BacCountRead */
 	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
 	pg_atomic_uint64 read_misaligned;	/* first block not a multiple of 16 */
@@ -404,6 +416,7 @@ extern uint64 BacNoticeRegister(Relation rel, TIDBitmap *tbm, dsa_area *dsa,
 								bool parallel);
 extern void BacNoticeAttach(uint64 handle, const RelFileLocator *rlocator);
 extern void BacNoticeEnd(uint64 handle, bool owner);
+extern bool BacRingAdmit(const RelFileLocator *rlocator, BlockNumber blk);
 extern BufferDesc *BacDeadQueueVictim(uint32 now, uint64 *buf_state,
 									  int *tried, uint32 *score);
 
