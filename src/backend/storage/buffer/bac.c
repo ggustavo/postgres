@@ -124,6 +124,9 @@ BacShmemInit(void *arg)
 		pg_atomic_init_u64(&BacCtl->vic_visits[i], 0);
 		pg_atomic_init_u64(&BacCtl->vic_m[i], 0);
 	}
+	for (int i = 0; i < 2; i++)
+		for (int j = 0; j < BAC_NCLASSES; j++)
+			pg_atomic_init_u64(&BacCtl->vic_class[i][j], 0);
 	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
 		pg_atomic_init_u64(&BacCtl->read_hist[i], 0);
 	pg_atomic_init_u64(&BacCtl->read_misaligned, 0);
@@ -201,6 +204,7 @@ static struct
 	uint64		read_hist[BAC_EXTENT_PAGES];
 	uint64		vic_visits[5];
 	uint64		vic_m[5];
+	uint64		vic_class[2][BAC_NCLASSES];
 } local_ext;
 
 #define BAC_FLUSH_EXT(field) \
@@ -274,6 +278,9 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 		BAC_FLUSH_EXT(vic_visits[i]);
 		BAC_FLUSH_EXT(vic_m[i]);
 	}
+	for (int i = 0; i < 2; i++)
+		for (int j = 0; j < BAC_NCLASSES; j++)
+			BAC_FLUSH_EXT(vic_class[i][j]);
 	BAC_FLUSH_EXT(read_misaligned);
 	BAC_FLUSH_EXT(read_single_api);
 	BAC_FLUSH_EXT(cut_same);
@@ -363,6 +370,18 @@ BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
 					 pg_atomic_read_u64(&BacCtl->vic_m[2]),
 					 pg_atomic_read_u64(&BacCtl->vic_m[3]),
 					 pg_atomic_read_u64(&BacCtl->vic_m[4]));
+			if (unlikely(bac_debug_trace))
+			{
+				uint64		c[2][BAC_NCLASSES];
+
+				for (int i = 0; i < 2; i++)
+					for (int j = 0; j < BAC_NCLASSES; j++)
+						c[i][j] = pg_atomic_read_u64(&BacCtl->vic_class[i][j]);
+				/* order of each list: none, one, multi, stopped, visit */
+				elog(LOG, "BAC classes vic_page=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT " vic_seq=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT,
+					 c[0][0], c[0][1], c[0][2], c[0][3], c[0][4],
+					 c[1][0], c[1][1], c[1][2], c[1][3], c[1][4]);
+			}
 			if (unlikely(bac_debug_trace))
 			{
 				char		hist[BAC_EXTENT_PAGES * 21];
@@ -616,16 +635,21 @@ BacExtentMean(const BacExtent *e, uint32 now, uint32 visits)
 }
 
 /*
- * Score of the extent of a page of a scan, and time since its last touch;
- * false if it has no entry.
+ * Score of the extent of a page of a scan, its class, and the time since its
+ * last touch; false if it has no entry.
  *
- * bac_extent_rate on (iteration 3): the score is m (see BacExtentMean), so
- * that popular extents (small m) stay; once the extent is no longer visited
- * (age > 4 m), the score is its age.  bac_extent_rate off: the score of
- * iteration 2 (BacScoreOf over the interval of the extent).
+ * bac_extent_rate on (iteration 3b, two classes):
+ *  - one visit: BAC_ONE_VISIT + age, so that extents read once leave first,
+ *    in load order (which keeps runs of blocks together);
+ *  - several visits: m (see BacExtentMean, at most BAC_ONE_VISIT - 1), so
+ *    that popular extents (small m) stay; once age > 4 m (it stopped being
+ *    visited), BAC_ONE_VISIT + age, joining the queue of one visit.
+ * bac_extent_rate off: the score of iteration 2 (BacScoreOf over the interval
+ * of the extent).
  */
 bool
-BacExtentScore(int buf_id, uint32 now, uint32 *score, uint32 *age)
+BacExtentScore(int buf_id, uint32 now, uint32 *score, uint32 *age,
+			   BacClass *cls)
 {
 	BacExtent  *e = BacExtentFind(buf_id, now, false, NULL);
 	uint32		last,
@@ -636,33 +660,58 @@ BacExtentScore(int buf_id, uint32 now, uint32 *score, uint32 *age)
 	last = e->last;
 	visits = e->visits;
 	*age = BacElapsed(now, last);
-	if (bac_extent_rate)
+	if (BacExtentRateOn())
 	{
-		uint64		m = BacExtentMean(e, now, visits);
+		uint64		m;
 
+		if (visits < 2)
+		{
+			*cls = BAC_CLASS_ONE;
+			*score = BAC_ONE_VISIT + *age;
+			return true;
+		}
+		m = Min(BacExtentMean(e, now, visits), (uint64) BAC_ONE_VISIT - 1);
 		if ((uint64) *age > 4 * m)
-			*score = *age;
+		{
+			*cls = BAC_CLASS_STOPPED;
+			*score = BAC_ONE_VISIT + *age;
+		}
 		else
-			*score = (uint32) Min(m, (uint64) BAC_MAX_AGE);
+		{
+			*cls = BAC_CLASS_MULTI;
+			*score = (uint32) m;
+		}
 	}
 	else
+	{
+		*cls = BAC_CLASS_NONE;
 		*score = BacScoreOf(last, e->gap, e->err, visits, now);
+	}
 	return true;
 }
 
 /*
- * bac_debug_trace: a page of a scan was chosen by the sweep; count the visits
- * and m of its extent, and whether it was scored by age.
+ * bac_debug_trace: the sweep chose the page in buf_id (pinned by the caller).
+ * Count the class of its unit, and for a page of a scan the visits and m of
+ * its extent.
  */
 void
 BacTraceVictim(int buf_id, uint32 now)
 {
-	BacExtent  *e = BacExtentFind(buf_id, now, false, NULL);
+	bool		seq = (BacMetaArray[buf_id].flags & BAC_SEQ) != 0;
+	BacClass	cls;
+	BacExtent  *e;
 	uint32		visits;
 	uint64		m;
 	double		rel;
 	int			b;
 
+	(void) BacUnitScore(buf_id, now, true, &cls);
+	local_ext.vic_class[seq ? 1 : 0][cls]++;
+
+	if (!seq || !BacExtentStatsOn())
+		return;
+	e = BacExtentFind(buf_id, now, false, NULL);
 	if (e == NULL)
 		return;
 	visits = e->visits;
@@ -782,6 +831,8 @@ BacTraceInvariants(void)
 				pinned = 0,
 				empty = 0,
 				deferred = 0;
+	int			classes[BAC_NCLASSES] = {0};
+	uint32		vnow = BacNow();
 	uint32		H = pg_atomic_read_u32(&BacCtl->threshold);
 	uint64		pinned_victims = pg_atomic_read_u64(&BacCtl->pinned_victims);
 
@@ -795,6 +846,13 @@ BacTraceInvariants(void)
 
 		if (!(state & BM_TAG_VALID))
 			empty++;
+		else
+		{
+			BacClass	cls;
+
+			(void) BacUnitScore(i, vnow, false, &cls);
+			classes[cls]++;
+		}
 		if (state & BM_DIRTY)
 			dirty++;
 		if (BUF_STATE_GET_REFCOUNT(state) != 0)
@@ -808,6 +866,10 @@ BacTraceInvariants(void)
 		 pg_atomic_read_u64(&BacCtl->evictions),
 		 pg_atomic_read_u64(&BacCtl->inspections),
 		 pinned_victims, BacNow());
+	elog(LOG, "BAC invariants classes none=%d one=%d multi=%d stopped=%d visit=%d",
+		 classes[BAC_CLASS_NONE], classes[BAC_CLASS_ONE],
+		 classes[BAC_CLASS_MULTI], classes[BAC_CLASS_STOPPED],
+		 classes[BAC_CLASS_VISIT]);
 
 	if (H < 64 || (uint64) H > (uint64) NBuffers * 16)
 		elog(WARNING, "BAC invariant violated: threshold %u out of bounds", H);

@@ -366,8 +366,8 @@
 },
 
 { name => 'bac_extent_rate', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'BAC: scores the extent of a page of a scan by its mean interval between visits.',
-  long_desc => 'When off, the extent is scored by the time left until its expected next visit.',
+  short_desc => 'BAC: scores units seen once by age, ahead of units seen several times, which are scored by their mean interval.',
+  long_desc => 'A unit is the extent of a page of a scan, or a page. When off, units are scored by the time left until their expected next use.',
   variable => 'bac_extent_rate',
   boot_val => 'true',
 },

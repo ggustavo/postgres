@@ -64,6 +64,30 @@ BacExtentEvictOn(void)
 	return bac_extent_evict && !InitializingParallelWorker;
 }
 
+static inline bool
+BacExtentRateOn(void)
+{
+	return bac_extent_rate && !InitializingParallelWorker;
+}
+
+/*
+ * Classes of a unit (an extent of a scan, or a page) under bac_extent_rate
+ * (see BacUnitScore).
+ */
+typedef enum BacClass
+{
+	BAC_CLASS_NONE,				/* bac_extent_rate off: no class */
+	BAC_CLASS_ONE,				/* one visit (or access) */
+	BAC_CLASS_MULTI,			/* several visits: scored by its rate */
+	BAC_CLASS_STOPPED,			/* several visits, then stopped coming back */
+	BAC_CLASS_VISIT,			/* extent being visited: score 0 */
+} BacClass;
+
+#define BAC_NCLASSES		5
+
+/* Score base of the units of one visit: above any mean interval m */
+#define BAC_ONE_VISIT		((uint32) 1 << 30)
+
 /*
  * Touches of an extent within this virtual time of the last one belong to
  * the same visit (a scan reads its pages one after another).
@@ -153,6 +177,9 @@ typedef struct BacControl
 	pg_atomic_uint64 vic_visits[5];	/* visits 1, 2, 3-4, 5-8, 9+ */
 	pg_atomic_uint64 vic_m[5];	/* m / NBuffers < 1/4, 1/2, 1, 2, more */
 
+	/* all victims (bac_debug_trace) by class: [seq][BacClass] */
+	pg_atomic_uint64 vic_class[2][BAC_NCLASSES];
+
 	/* Reads started (bac_debug_trace only), see BacCountRead */
 	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
 	pg_atomic_uint64 read_misaligned;	/* first block not a multiple of 16 */
@@ -185,7 +212,7 @@ extern void BacAfterEviction(int inspections, int skipped, int deferrals,
 							 bool pinned, bool empty, uint32 score);
 extern void BacExtentVisit(int buf_id);
 extern bool BacExtentScore(int buf_id, uint32 now, uint32 *score,
-						   uint32 *age);
+						   uint32 *age, BacClass *cls);
 extern void BacCountInVisit(void);
 extern void BacTraceVictim(int buf_id, uint32 now);
 
@@ -329,49 +356,89 @@ BacScore(const BacMeta *m, uint32 now)
 }
 
 /*
- * Score of the page in a buffer: for a page of a scan (BAC_SEQ), the score of
- * its extent, so that the 16 pages of an extent have the same score; the
- * score of the page itself when the extent has no entry or bac_extent_stats
- * is off.  The tag is read without a lock: a race only gives a wrong score.
+ * Score of a page by its own history.  bac_extent_rate off: BacScore.
+ * bac_extent_rate on (iteration 3b, two classes, as the "one visit" queue of
+ * 2Q/S3-FIFO):
+ *  - one access (nref < 2): BAC_ONE_VISIT + age, so that pages seen once
+ *    leave first, the oldest first;
+ *  - several accesses: m = gap, its mean interval, so that the pages with the
+ *    longest interval leave first; once age > 4 m (it stopped coming back),
+ *    BAC_ONE_VISIT + age, joining the queue of the pages seen once.
  */
 static inline uint32
-BacPageScore(int buf_id, uint32 now)
+BacPageOwnScore(const BacMeta *m, uint32 now, BacClass *cls)
 {
-	BacMeta    *m = &BacMetaArray[buf_id];
-	uint32		score;
-
 	uint32		age;
+	uint32		gap;
 
-	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
-		BacExtentScore(buf_id, now, &score, &age))
-		return score;
-	return BacScore(m, now);
+	if (!BacExtentRateOn())
+	{
+		*cls = BAC_CLASS_NONE;
+		return BacScore(m, now);
+	}
+	age = BacElapsed(now, m->last);
+	if (m->nref < 2)
+	{
+		*cls = BAC_CLASS_ONE;
+		return BAC_ONE_VISIT + age;
+	}
+	gap = Min(m->gap, BAC_ONE_VISIT - 1);
+	if ((uint64) age > 4 * (uint64) gap)
+	{
+		*cls = BAC_CLASS_STOPPED;
+		return BAC_ONE_VISIT + age;
+	}
+	*cls = BAC_CLASS_MULTI;
+	return gap;
 }
 
 /*
- * Score of a candidate of the clock sweep: BacPageScore, except that a page
- * of a scan whose extent is being visited (last touch less than
- * BacExtentVisitWindow() ago: a scan is inside it) has score 0, so that the
- * extent is not evicted under the scan.
+ * Score of the unit of the page in a buffer, and its class: for a page of a
+ * scan (BAC_SEQ), the score of its extent (BacExtentScore), so that the 16
+ * pages of an extent have the same score; the score of the page itself when
+ * the extent has no entry or bac_extent_stats is off.  For a candidate of the
+ * clock sweep, a page of a scan whose extent is being visited (last touch
+ * less than BacExtentVisitWindow() ago: a scan is inside it) has score 0, so
+ * that the extent is not evicted under the scan.  The tag is read without a
+ * lock: a race only gives a wrong score.
  */
 static inline uint32
-BacCandidateScore(int buf_id, uint32 now)
+BacUnitScore(int buf_id, uint32 now, bool candidate, BacClass *cls)
 {
 	BacMeta    *m = &BacMetaArray[buf_id];
 	uint32		score;
 	uint32		age;
 
 	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
-		BacExtentScore(buf_id, now, &score, &age))
+		BacExtentScore(buf_id, now, &score, &age, cls))
 	{
-		if (age < BacExtentVisitWindow())
+		if (candidate && age < BacExtentVisitWindow())
 		{
-			BacCountInVisit();
+			*cls = BAC_CLASS_VISIT;
 			return 0;
 		}
 		return score;
 	}
-	return BacScore(m, now);
+	return BacPageOwnScore(m, now, cls);
+}
+
+static inline uint32
+BacPageScore(int buf_id, uint32 now)
+{
+	BacClass	cls;
+
+	return BacUnitScore(buf_id, now, false, &cls);
+}
+
+static inline uint32
+BacCandidateScore(int buf_id, uint32 now)
+{
+	BacClass	cls;
+	uint32		score = BacUnitScore(buf_id, now, true, &cls);
+
+	if (cls == BAC_CLASS_VISIT)
+		BacCountInVisit();
+	return score;
 }
 
 /*

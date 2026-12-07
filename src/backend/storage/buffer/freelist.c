@@ -522,9 +522,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 					}
 				}
 
-				if (unlikely(bac_debug_trace) && !empty &&
-					(BacMetaArray[buf->buf_id].flags & BAC_SEQ) &&
-					BacExtentStatsOn())
+				if (unlikely(bac_debug_trace) && !empty)
 					BacTraceVictim(buf->buf_id, now);
 
 				BacAfterEviction(inspections, skipped, deferrals, fallback,
