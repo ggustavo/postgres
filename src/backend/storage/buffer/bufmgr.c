@@ -2778,7 +2778,7 @@ again:
 	 * buffer.
 	 */
 	/* BAC: a page of a scan leaves with its whole extent (see below) */
-	bac_extent = bac_enabled && bac_extent_evict && !from_ring &&
+	bac_extent = bac_enabled && BacExtentEvictOn() && !from_ring &&
 		(buf_state & BM_TAG_VALID) &&
 		(BacMetaArray[buf_hdr->buf_id].flags & BAC_SEQ);
 	if (bac_extent)

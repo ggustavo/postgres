@@ -20,6 +20,7 @@
 #ifndef BAC_H
 #define BAC_H
 
+#include "access/parallel.h"
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
@@ -42,6 +43,25 @@ extern PGDLLIMPORT bool bac_extent_evict;
 
 /* An extent is 16 consecutive blocks of one fork (128 kB) */
 #define BAC_EXTENT_PAGES	16
+
+/*
+ * bac_extent_stats and bac_extent_evict as they apply now.  While a parallel
+ * worker restores the settings of its leader, RestoreGUCState() first resets
+ * them to their defaults, and check hooks may read catalog pages meanwhile
+ * (evicting buffers); the extent features stay off during that window, so
+ * that a setting of off is honored by every process.
+ */
+static inline bool
+BacExtentStatsOn(void)
+{
+	return bac_extent_stats && !InitializingParallelWorker;
+}
+
+static inline bool
+BacExtentEvictOn(void)
+{
+	return bac_extent_evict && !InitializingParallelWorker;
+}
 
 /*
  * Per-buffer metadata, in a side array indexed by buf_id (not in BufferDesc).
@@ -189,7 +209,7 @@ BacOnAccess(int buf_id)
 		m->nref = nref + 1;
 
 	/* a page of a scan: its extent is visited too */
-	if ((m->flags & BAC_SEQ) && bac_extent_stats)
+	if ((m->flags & BAC_SEQ) && BacExtentStatsOn())
 		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
 }
 
@@ -261,7 +281,7 @@ BacPageScore(int buf_id, uint32 now)
 	BacMeta    *m = &BacMetaArray[buf_id];
 	uint32		score;
 
-	if ((m->flags & BAC_SEQ) && bac_extent_stats &&
+	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
 		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score))
 		return score;
 	return BacScore(m, now);

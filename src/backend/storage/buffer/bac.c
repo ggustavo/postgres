@@ -414,7 +414,7 @@ BacOnSeqLoad(int buf_id)
 {
 	BacMetaArray[buf_id].flags |= BAC_SEQ;
 	local_ext.seq_loads++;
-	if (bac_extent_stats)
+	if (BacExtentStatsOn())
 		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
 }
 
