@@ -3917,6 +3917,10 @@ BgBufferSync(WritebackContext *wb_context)
 	 */
 	strategy_buf_id = StrategySyncStart(&strategy_passes, &recent_alloc);
 
+	/* BAC: periodic check of its invariants, only when tracing */
+	if (bac_enabled && unlikely(bac_debug_trace))
+		BacTraceInvariants();
+
 	/* Report buffer alloc counts to pgstat */
 	PendingBgWriterStats.buf_alloc += recent_alloc;
 

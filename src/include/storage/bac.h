@@ -73,6 +73,7 @@ extern PGDLLIMPORT BacControl *BacCtl;
 #define BAC_MAX_AGE		((uint32) 0x80000000)
 
 extern void BacTraceUnload(int buf_id);
+extern void BacTraceInvariants(void);
 extern void BacAfterEviction(int inspections, int deferrals, bool fallback,
 							 bool pinned);
 

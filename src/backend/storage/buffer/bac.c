@@ -15,9 +15,11 @@
 #include "postgres.h"
 
 #include "storage/bac.h"
+#include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "utils/timestamp.h"
 
 /* GUC variables (see guc_parameters.dat) */
 bool		bac_enabled = false;
@@ -173,4 +175,55 @@ BacTraceUnload(int buf_id)
 	elog(LOG, "BAC unload buf=%d nref=%u gap=%u err=%u age=%u score=%u H=%u now=%u",
 		 buf_id, m->nref, m->gap, m->err, BacElapsed(now, m->last),
 		 BacScore(m, now), pg_atomic_read_u32(&BacCtl->threshold), now);
+}
+
+/*
+ * bac_debug_trace: invariants of the policy, checked by the background
+ * writer at most every 10 seconds (a scan of all buffer headers, without
+ * locks).  Logs the number of dirty, pinned and empty buffers and the
+ * threshold, and warns if H is out of its bounds or if a pinned buffer was
+ * ever evicted.  Exposed only through the log, so that no catalog change is
+ * needed.
+ */
+void
+BacTraceInvariants(void)
+{
+	static TimestampTz last = 0;
+	TimestampTz now = GetCurrentTimestamp();
+	int			dirty = 0,
+				pinned = 0,
+				empty = 0,
+				deferred = 0;
+	uint32		H = pg_atomic_read_u32(&BacCtl->threshold);
+	uint64		pinned_victims = pg_atomic_read_u64(&BacCtl->pinned_victims);
+
+	if (!TimestampDifferenceExceeds(last, now, 10000))
+		return;
+	last = now;
+
+	for (int i = 0; i < NBuffers; i++)
+	{
+		uint64		state = pg_atomic_read_u64(&GetBufferDescriptor(i)->state);
+
+		if (!(state & BM_TAG_VALID))
+			empty++;
+		if (state & BM_DIRTY)
+			dirty++;
+		if (BUF_STATE_GET_REFCOUNT(state) != 0)
+			pinned++;
+		if (BacMetaArray[i].defer != 0)
+			deferred++;
+	}
+
+	elog(LOG, "BAC invariants dirty=%d pinned=%d empty=%d deferred=%d H=%u bounds=[%u,%u] evictions=" UINT64_FORMAT " inspections=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " now=%u",
+		 dirty, pinned, empty, deferred, H, 64, (uint32) Min((uint64) NBuffers * 16, PG_UINT32_MAX),
+		 pg_atomic_read_u64(&BacCtl->evictions),
+		 pg_atomic_read_u64(&BacCtl->inspections),
+		 pinned_victims, BacNow());
+
+	if (H < 64 || (uint64) H > (uint64) NBuffers * 16)
+		elog(WARNING, "BAC invariant violated: threshold %u out of bounds", H);
+	if (pinned_victims != 0)
+		elog(WARNING, "BAC invariant violated: " UINT64_FORMAT " pinned buffers were evicted",
+			 pinned_victims);
 }
