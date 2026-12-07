@@ -651,16 +651,79 @@ BacExtentTouch(BacExtent *e, uint32 now)
 	e->last = now;
 }
 
-/* A page of the extent was loaded or used by a scan */
+/*
+ * The last extent this process visited: its key, its slot and fingerprint,
+ * and its "last" right after that visit.
+ */
+static struct
+{
+	Oid			spcOid;
+	Oid			dbOid;
+	RelFileNumber relNumber;
+	ForkNumber	forkNum;
+	BlockNumber extent;			/* block / 16 */
+	uint32		slot;
+	uint32		fingerprint;
+	uint32		last;
+	bool		valid;
+}			last_visit;
+
+/*
+ * A page of the extent was loaded or used by a scan.  The caller holds a pin
+ * on the buffer.
+ *
+ * The 16 pages of an extent are visited one after another.  A visit of the
+ * same extent as the previous one of this process, less than V/4 after the
+ * "last" it left, is skipped when the entry is still in its slot: "last" only
+ * grows, so BacExtentTouch would find d < V/4 and change nothing.  Only the
+ * cache of the page (ext_slot, ext_fp) and the trace counters are updated,
+ * as BacExtentFind and BacExtentTouch would.
+ */
 void
 BacExtentVisit(int buf_id)
 {
 	uint32		now = BacNow();
+	BufferDesc *buf = GetBufferDescriptor(buf_id);
 	bool		created = false;
-	BacExtent  *e = BacExtentFind(buf_id, now, true, &created);
+	BacExtent  *e;
 
+	if (last_visit.valid &&
+		BacElapsed(now, last_visit.last) < BacExtentVisitWindow() / 4 &&
+		buf->tag.blockNum / BAC_EXTENT_PAGES == last_visit.extent &&
+		buf->tag.relNumber == last_visit.relNumber &&
+		buf->tag.forkNum == last_visit.forkNum &&
+		buf->tag.dbOid == last_visit.dbOid &&
+		buf->tag.spcOid == last_visit.spcOid &&
+		BacExtentArray[last_visit.slot].fingerprint == last_visit.fingerprint)
+	{
+		BacMeta    *m = &BacMetaArray[buf_id];
+
+		if (m->ext_fp == last_visit.fingerprint &&
+			(m->ext_slot & BacCtl->ext_mask) == last_visit.slot)
+			local_ext.slot_hits++;
+		else
+		{
+			local_ext.slot_misses++;
+			m->ext_slot = last_visit.slot;
+			m->ext_fp = last_visit.fingerprint;
+		}
+		local_ext.ext_found++;
+		return;
+	}
+
+	e = BacExtentFind(buf_id, now, true, &created);
 	if (!created)
 		BacExtentTouch(e, now);
+
+	last_visit.spcOid = buf->tag.spcOid;
+	last_visit.dbOid = buf->tag.dbOid;
+	last_visit.relNumber = buf->tag.relNumber;
+	last_visit.forkNum = buf->tag.forkNum;
+	last_visit.extent = buf->tag.blockNum / BAC_EXTENT_PAGES;
+	last_visit.slot = (uint32) (e - BacExtentArray);
+	last_visit.fingerprint = e->fingerprint;
+	last_visit.last = e->last;
+	last_visit.valid = true;
 }
 
 /*
