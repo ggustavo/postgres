@@ -90,8 +90,8 @@ BacShmemInit(void *arg)
  * BAC_FLUSH_EVERY evictions, adds them to two shared counters (win_insp,
  * win_evict).  When win_evict reaches BAC_WINDOW_EVICTIONS, only the
  * backend that wins the CAS resetting win_evict closes the window: it takes
- * A = win_insp / win_evict and sets H <- H * (A / target)^(-0.1), with the
- * factor bounded to [0.9, 1.1].  H stays in [64, 16 * NBuffers].  The other
+ * A = win_insp / win_evict and sets H <- H * (A / target)^(-0.02), with the
+ * factor bounded to [0.98, 1.02].  H stays in [64, 16 * NBuffers].  The other
  * backends never change H.  Inspections added between that CAS and the
  * reset of win_insp may count in either window, which is harmless.
  *
@@ -168,11 +168,11 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 
 			if (bac_adaptive_threshold)
 			{
-				double		factor = pow(avg / bac_target_inspections, -0.1);
+				double		factor = pow(avg / bac_target_inspections, -0.02);
 				double		h;
 
-				factor = Max(factor, 0.9);
-				factor = Min(factor, 1.1);
+				factor = Max(factor, 0.98);
+				factor = Min(factor, 1.02);
 				h = oldH * factor;
 				h = Max(h, BAC_MIN_THRESHOLD);
 				h = Min(h, (double) NBuffers * 16);
