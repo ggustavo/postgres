@@ -340,7 +340,7 @@
 { name => 'bac_dead_queue', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'BAC: evicts first the extents that a scan with a notice left behind and no scan will read.',
   variable => 'bac_dead_queue',
-  boot_val => 'true',
+  boot_val => 'false',
 },
 
 { name => 'bac_debug_trace', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
