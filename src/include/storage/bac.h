@@ -42,6 +42,7 @@ extern PGDLLIMPORT bool bac_extent_evict;
 extern PGDLLIMPORT bool bac_extent_rate;
 extern PGDLLIMPORT bool bac_scan_predict;
 extern PGDLLIMPORT bool bac_scan_notice;
+extern PGDLLIMPORT bool bac_dead_queue;
 
 /* BacMeta.flags */
 #define BAC_SEQ			0x01	/* loaded by a read of several blocks */
@@ -85,6 +86,14 @@ static inline bool
 BacScanNoticeOn(void)
 {
 	return bac_scan_notice && BacScanPredictOn();
+}
+
+/* The queue is fed by the notices and its victims leave by extent */
+static inline bool
+BacDeadQueueOn(void)
+{
+	return bac_dead_queue && BacScanNoticeOn() && BacExtentStatsOn() &&
+		BacExtentEvictOn();
 }
 
 /*
@@ -232,6 +241,23 @@ typedef struct BacPredSample
 	uint32		t;				/* predicted time until the read */
 } BacPredSample;
 
+/*
+ * Queue of dead extents (bac_dead_queue): a ring of NBuffers / 16 entries of
+ * (hash of the relation << 32 | extent), 0 = empty.  When the front of a notice
+ * passes extents that no scan will read and that are not of several visits,
+ * they are pushed at the head, overwriting the oldest when the ring is full;
+ * the sweep takes them from the tail before looking at its window.  The
+ * relations are found by their hash in a small table filled by the notices.
+ */
+#define BAC_REL_SLOTS		1024
+#define BAC_QUEUE_TRIES		4
+
+typedef struct BacRel
+{
+	uint32		fingerprint;	/* 0 = empty */
+	RelFileLocator rlocator;
+} BacRel;
+
 /* Shared control state */
 typedef struct BacControl
 {
@@ -314,6 +340,19 @@ typedef struct BacControl
 	pg_atomic_uint64 vic_pred_notice;	/* SEQ victims predicted by a notice */
 	pg_atomic_uint64 vic_pred_g;	/* ... by a scan of G */
 
+	/* Queue of dead extents */
+	pg_atomic_uint64 dq_head;
+	pg_atomic_uint64 dq_tail;
+	pg_atomic_uint64 dq_pushed;
+	pg_atomic_uint64 dq_overwritten;	/* lost: the ring was full */
+	pg_atomic_uint64 dq_popped;
+	pg_atomic_uint64 dq_victims;
+	pg_atomic_uint64 dq_victims_multi;	/* ... of several visits by then */
+	pg_atomic_uint64 dq_drop_absent;	/* no page of the extent resident */
+	pg_atomic_uint64 dq_drop_busy;	/* pinned, dirty or gone */
+	pg_atomic_uint64 dq_drop_visit; /* extent in a visit */
+	pg_atomic_uint64 dq_drop_pred;	/* a scan will read it */
+
 	/* Reads started (bac_debug_trace only), see BacCountRead */
 	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
 	pg_atomic_uint64 read_misaligned;	/* first block not a multiple of 16 */
@@ -338,6 +377,8 @@ extern PGDLLIMPORT BacExtent *BacExtentArray;
 extern PGDLLIMPORT BacScan *BacScanArray;
 extern PGDLLIMPORT BacScanLen *BacScanLenArray;
 extern PGDLLIMPORT BacNotice *BacNoticeArray;
+extern PGDLLIMPORT BacRel *BacRelArray;
+extern PGDLLIMPORT pg_atomic_uint64 *BacDeadQueue;
 
 /* Ages and intervals are capped at 2^31 (half the 32-bit time range) */
 #define BAC_MAX_AGE		((uint32) 0x80000000)
@@ -363,6 +404,8 @@ extern uint64 BacNoticeRegister(Relation rel, TIDBitmap *tbm, dsa_area *dsa,
 								bool parallel);
 extern void BacNoticeAttach(uint64 handle, const RelFileLocator *rlocator);
 extern void BacNoticeEnd(uint64 handle, bool owner);
+extern BufferDesc *BacDeadQueueVictim(uint32 now, uint64 *buf_state,
+									  int *tried, uint32 *score);
 
 /* Why a read started with fewer than 16 blocks (BacCountRead) */
 typedef enum BacReadCut

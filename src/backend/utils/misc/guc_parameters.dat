@@ -337,6 +337,12 @@
   max => '1.0',
 },
 
+{ name => 'bac_dead_queue', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
+  short_desc => 'BAC: evicts first the extents that a scan with a notice left behind and no scan will read.',
+  variable => 'bac_dead_queue',
+  boot_val => 'true',
+},
+
 { name => 'bac_debug_trace', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'BAC: writes tracing information about the replacement policy to the server log.',
   flags => 'GUC_NOT_IN_SAMPLE',

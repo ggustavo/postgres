@@ -395,6 +395,26 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 	if (BacScanPredictOn())
 		BacScanSnapshotTake(now);
 
+	/* the extents that a scan left behind and nobody will read go first */
+	if (BacDeadQueueOn())
+	{
+		int			tried;
+		uint32		score;
+		BufferDesc *buf = BacDeadQueueVictim(now, buf_state, &tried, &score);
+
+		if (buf != NULL)
+		{
+			if (strategy != NULL)
+				AddBufferToRing(strategy, buf);
+			TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+			if (unlikely(bac_debug_trace))
+				BacTraceVictim(buf->buf_id, now);
+			BacAfterEviction(tried, 0, 0, false, false, false, score);
+			BacScanSnapshotDrop();
+			return buf;
+		}
+	}
+
 	for (;;)
 	{
 		BufferDesc *buf;
