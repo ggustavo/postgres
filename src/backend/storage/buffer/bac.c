@@ -76,6 +76,82 @@ BacShmemInit(void *arg)
 }
 
 /*
+ * Batched bookkeeping after each eviction by the BAC sweep.
+ *
+ * Every backend accumulates its inspections and evictions; every 256
+ * inspections it adjusts the shared threshold H so that the average number
+ * of inspections per eviction stays near bac_target_inspections: too many
+ * inspections lower H (more pages qualify), too few raise it.  H stays in
+ * [64, 16 * NBuffers].  Races between backends on H are harmless.
+ */
+#define BAC_ADJUST_EVERY	256
+#define BAC_MIN_THRESHOLD	64
+
+static int	local_inspections = 0;
+static int	local_evictions = 0;
+static int	local_fallbacks = 0;
+static int	local_pinned = 0;
+static uint32 local_adjustments = 0;
+
+void
+BacAfterEviction(int inspections, bool fallback, bool pinned)
+{
+	double		avg;
+	uint32		oldH,
+				newH;
+	uint64		maxH = (uint64) NBuffers * 16;
+
+	local_inspections += inspections;
+	local_evictions++;
+	if (fallback)
+		local_fallbacks++;
+	if (unlikely(pinned))
+	{
+		local_pinned++;
+		elog(WARNING, "BAC: evicted a buffer that another backend had pinned");
+	}
+
+	if (local_inspections < BAC_ADJUST_EVERY)
+		return;
+
+	avg = (double) local_inspections / local_evictions;
+	oldH = newH = pg_atomic_read_u32(&BacCtl->threshold);
+	if (bac_adaptive_threshold)
+	{
+		uint64		h = oldH;
+
+		if (avg > bac_target_inspections)
+			h = (uint64) (h * 0.9);
+		else if (avg < bac_target_inspections / 2.0)
+			h = (uint64) (h * 1.1) + 1;
+		h = Max(h, BAC_MIN_THRESHOLD);
+		h = Min(h, maxH);
+		newH = (uint32) h;
+		if (newH != oldH)
+			pg_atomic_write_u32(&BacCtl->threshold, newH);
+	}
+
+	pg_atomic_fetch_add_u64(&BacCtl->inspections, local_inspections);
+	pg_atomic_fetch_add_u64(&BacCtl->evictions, local_evictions);
+	if (local_fallbacks)
+		pg_atomic_fetch_add_u64(&BacCtl->fallbacks, local_fallbacks);
+	if (local_pinned)
+		pg_atomic_fetch_add_u64(&BacCtl->pinned_victims, local_pinned);
+
+	if (unlikely(bac_debug_trace) && (local_adjustments++ & 63) == 0)
+		elog(LOG, "BAC adjust avg_insp=%.2f evictions=%d fallbacks=%d H=%u->%u total_insp=" UINT64_FORMAT " total_evict=" UINT64_FORMAT " total_fallback=" UINT64_FORMAT " total_defer=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " now=%u",
+			 avg, local_evictions, local_fallbacks, oldH, newH,
+			 pg_atomic_read_u64(&BacCtl->inspections),
+			 pg_atomic_read_u64(&BacCtl->evictions),
+			 pg_atomic_read_u64(&BacCtl->fallbacks),
+			 pg_atomic_read_u64(&BacCtl->deferrals),
+			 pg_atomic_read_u64(&BacCtl->pinned_victims),
+			 BacNow());
+
+	local_inspections = local_evictions = local_fallbacks = local_pinned = 0;
+}
+
+/*
  * bac_debug_trace: log the predictor state of one page out of 256 that leave
  * the pool, so that nref/gap/err can be checked against the workload.
  */

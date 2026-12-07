@@ -21,6 +21,7 @@
 #define BAC_H
 
 #include "port/atomics.h"
+#include "storage/bufmgr.h"
 
 /* GUC variables */
 extern PGDLLIMPORT bool bac_enabled;
@@ -71,6 +72,16 @@ extern PGDLLIMPORT BacControl *BacCtl;
 #define BAC_MAX_AGE		((uint32) 0x80000000)
 
 extern void BacTraceUnload(int buf_id);
+extern void BacAfterEviction(int inspections, bool fallback, bool pinned);
+
+/* Threshold H: the sweep evicts the first unpinned page with score > H */
+static inline uint32
+BacThreshold(void)
+{
+	if (!bac_adaptive_threshold)
+		return (uint32) NBuffers;
+	return pg_atomic_read_u32(&BacCtl->threshold);
+}
 
 /* Current virtual time (low 32 bits) */
 static inline uint32

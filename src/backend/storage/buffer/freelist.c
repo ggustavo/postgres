@@ -100,6 +100,8 @@ static BufferDesc *GetBufferFromRing(BufferAccessStrategy strategy,
 									 uint64 *buf_state);
 static void AddBufferToRing(BufferAccessStrategy strategy,
 							BufferDesc *buf);
+static BufferDesc *BacClockSweep(BufferAccessStrategy strategy,
+								 uint64 *buf_state);
 
 /*
  * ClockSweepTick - Helper routine for StrategyGetBuffer()
@@ -239,7 +241,10 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 
 	/* BAC: virtual time advances once per allocation by the sweep */
 	if (bac_enabled)
+	{
 		pg_atomic_fetch_add_u64(&BacCtl->now, 1);
+		return BacClockSweep(strategy, buf_state);
+	}
 
 	/* Use the "clock sweep" algorithm to find a free buffer */
 	trycounter = NBuffers;
@@ -318,6 +323,111 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 				}
 			}
 		}
+	}
+}
+
+/*
+ * BacClockSweep -- the clock sweep of the BAC policy
+ *
+ * The hand moves as in the default sweep and skips pinned buffers, with the
+ * same "no unpinned buffers" error after NBuffers pinned buffers in a row.
+ * It takes the first unpinned buffer that holds no page or whose score
+ * (expected time to the next use, see BacScore) is above the threshold H.
+ * After bac_max_inspections buffers, it takes the unpinned buffer with the
+ * highest score seen instead.  usage_count is not looked at, and the sweep
+ * does not change it.  The buffer is returned pinned, as in the default
+ * sweep.
+ */
+static BufferDesc *
+BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
+{
+	uint32		now = BacNow();
+	uint32		threshold = BacThreshold();
+	int			max_inspections = Max(bac_max_inspections, bac_target_inspections);
+	int			trycounter = NBuffers;
+	int			inspections = 0;
+	int			best_id = -1;
+	uint32		best_score = 0;
+
+	for (;;)
+	{
+		BufferDesc *buf;
+		uint64		old_buf_state;
+		uint64		local_buf_state;
+		bool		take = false;
+		bool		fallback = false;
+
+		buf = GetBufferDescriptor(ClockSweepTick());
+		inspections++;
+		old_buf_state = pg_atomic_read_u64(&buf->state);
+
+		if (BUF_STATE_GET_REFCOUNT(old_buf_state) != 0)
+		{
+			if (--trycounter == 0)
+				elog(ERROR, "no unpinned buffers available");
+		}
+		else
+		{
+			uint32		score;
+
+			trycounter = NBuffers;
+			if (!(old_buf_state & BM_TAG_VALID))
+				score = BAC_MAX_AGE;
+			else
+				score = BacScore(&BacMetaArray[buf->buf_id], now);
+
+			if (score > threshold)
+				take = true;
+			else if (best_id < 0 || score > best_score)
+			{
+				best_id = buf->buf_id;
+				best_score = score;
+			}
+		}
+
+		if (!take && inspections >= max_inspections && best_id >= 0)
+		{
+			buf = GetBufferDescriptor(best_id);
+			old_buf_state = pg_atomic_read_u64(&buf->state);
+			take = fallback = true;
+		}
+		if (!take)
+			continue;
+
+		/* Pin it if it is still unpinned (same CAS loop as the default sweep) */
+		for (;;)
+		{
+			local_buf_state = old_buf_state;
+
+			if (BUF_STATE_GET_REFCOUNT(local_buf_state) != 0)
+				break;
+
+			/* See equivalent code in PinBuffer() */
+			if (unlikely(local_buf_state & BM_LOCKED))
+			{
+				old_buf_state = WaitBufHdrUnlocked(buf);
+				continue;
+			}
+
+			local_buf_state += BUF_REFCOUNT_ONE;
+			if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
+											   local_buf_state))
+			{
+				if (strategy != NULL)
+					AddBufferToRing(strategy, buf);
+				*buf_state = local_buf_state;
+
+				TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+
+				BacAfterEviction(inspections, fallback,
+								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1);
+				return buf;
+			}
+		}
+
+		/* Someone pinned it meanwhile: keep looking */
+		if (fallback)
+			best_id = -1;
 	}
 }
 
