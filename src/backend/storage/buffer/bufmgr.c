@@ -4189,7 +4189,9 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	buf_state = LockBufHdr(bufHdr);
 
 	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-		BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
+		(bac_enabled && bac_bgwriter_aligned && skip_recently_used ?
+		 BacBgwriterReusable(buf_id, buf_state) :
+		 BUF_STATE_GET_USAGECOUNT(buf_state) == 0))
 	{
 		result |= BUF_REUSABLE;
 	}

@@ -21,6 +21,7 @@
 #define BAC_H
 
 #include "port/atomics.h"
+#include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 
 /* GUC variables */
@@ -72,7 +73,8 @@ extern PGDLLIMPORT BacControl *BacCtl;
 #define BAC_MAX_AGE		((uint32) 0x80000000)
 
 extern void BacTraceUnload(int buf_id);
-extern void BacAfterEviction(int inspections, bool fallback, bool pinned);
+extern void BacAfterEviction(int inspections, int deferrals, bool fallback,
+							 bool pinned);
 
 /* Threshold H: the sweep evicts the first unpinned page with score > H */
 static inline uint32
@@ -168,6 +170,20 @@ BacScore(const BacMeta *m, uint32 now)
 		return Max((uint32) pred, age);
 	}
 	return age;
+}
+
+/*
+ * Background writer test (bac_bgwriter_aligned): a buffer is reusable when
+ * it holds no page or its score is above bac_bgwriter_margin * H, i.e. the
+ * pages that the sweep is about to evict.  The caller checks the refcount.
+ */
+static inline bool
+BacBgwriterReusable(int buf_id, uint64 buf_state)
+{
+	if (!(buf_state & BM_TAG_VALID))
+		return true;
+	return BacScore(&BacMetaArray[buf_id], BacNow()) >
+		(uint32) (bac_bgwriter_margin * BacThreshold());
 }
 
 #endif							/* BAC_H */

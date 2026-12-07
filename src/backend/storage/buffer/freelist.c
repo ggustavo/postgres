@@ -333,8 +333,9 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
  * same "no unpinned buffers" error after NBuffers pinned buffers in a row.
  * It takes the first unpinned buffer that holds no page or whose score
  * (expected time to the next use, see BacScore) is above the threshold H.
- * After bac_max_inspections buffers, it takes the unpinned buffer with the
- * highest score seen instead.  usage_count is not looked at, and the sweep
+ * A dirty page above H is skipped up to bac_dirty_max_defer times, which
+ * gives the background writer time to clean it.  After bac_max_inspections
+ * buffers, it takes the unpinned buffer with the highest score seen instead.  usage_count is not looked at, and the sweep
  * does not change it.  The buffer is returned pinned, as in the default
  * sweep.
  */
@@ -346,6 +347,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 	int			max_inspections = Max(bac_max_inspections, bac_target_inspections);
 	int			trycounter = NBuffers;
 	int			inspections = 0;
+	int			deferrals = 0;
 	int			best_id = -1;
 	uint32		best_score = 0;
 
@@ -377,8 +379,19 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 				score = BacScore(&BacMetaArray[buf->buf_id], now);
 
 			if (score > threshold)
-				take = true;
-			else if (best_id < 0 || score > best_score)
+			{
+				BacMeta    *m = &BacMetaArray[buf->buf_id];
+
+				if ((old_buf_state & BM_DIRTY) && m->defer < bac_dirty_max_defer)
+				{
+					/* put the write off: the bgwriter may clean it first */
+					m->defer++;
+					deferrals++;
+				}
+				else
+					take = true;
+			}
+			if (!take && (best_id < 0 || score > best_score))
 			{
 				best_id = buf->buf_id;
 				best_score = score;
@@ -419,7 +432,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 
 				TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
 
-				BacAfterEviction(inspections, fallback,
+				BacAfterEviction(inspections, deferrals, fallback,
 								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1);
 				return buf;
 			}

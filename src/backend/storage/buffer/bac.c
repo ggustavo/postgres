@@ -91,10 +91,11 @@ static int	local_inspections = 0;
 static int	local_evictions = 0;
 static int	local_fallbacks = 0;
 static int	local_pinned = 0;
+static int	local_deferrals = 0;
 static uint32 local_adjustments = 0;
 
 void
-BacAfterEviction(int inspections, bool fallback, bool pinned)
+BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned)
 {
 	double		avg;
 	uint32		oldH,
@@ -103,6 +104,7 @@ BacAfterEviction(int inspections, bool fallback, bool pinned)
 
 	local_inspections += inspections;
 	local_evictions++;
+	local_deferrals += deferrals;
 	if (fallback)
 		local_fallbacks++;
 	if (unlikely(pinned))
@@ -137,6 +139,8 @@ BacAfterEviction(int inspections, bool fallback, bool pinned)
 		pg_atomic_fetch_add_u64(&BacCtl->fallbacks, local_fallbacks);
 	if (local_pinned)
 		pg_atomic_fetch_add_u64(&BacCtl->pinned_victims, local_pinned);
+	if (local_deferrals)
+		pg_atomic_fetch_add_u64(&BacCtl->deferrals, local_deferrals);
 
 	if (unlikely(bac_debug_trace) && (local_adjustments++ & 63) == 0)
 		elog(LOG, "BAC adjust avg_insp=%.2f evictions=%d fallbacks=%d H=%u->%u total_insp=" UINT64_FORMAT " total_evict=" UINT64_FORMAT " total_fallback=" UINT64_FORMAT " total_defer=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " now=%u",
@@ -149,6 +153,7 @@ BacAfterEviction(int inspections, bool fallback, bool pinned)
 			 BacNow());
 
 	local_inspections = local_evictions = local_fallbacks = local_pinned = 0;
+	local_deferrals = 0;
 }
 
 /*
