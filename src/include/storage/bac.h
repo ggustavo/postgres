@@ -64,6 +64,7 @@ typedef struct BacControl
 	pg_atomic_uint64 fallbacks;	/* evictions of the best page seen */
 	pg_atomic_uint64 deferrals;	/* dirty pages skipped */
 	pg_atomic_uint64 pinned_victims;	/* must stay 0 */
+	pg_atomic_uint64 empty_takes;	/* buffers taken with no page in them */
 
 	/* Window of the controller of H (see BacAfterEviction) */
 	pg_atomic_uint64 win_insp;
@@ -79,7 +80,7 @@ extern PGDLLIMPORT BacControl *BacCtl;
 extern void BacTraceUnload(int buf_id);
 extern void BacTraceInvariants(void);
 extern void BacAfterEviction(int inspections, int deferrals, bool fallback,
-							 bool pinned);
+							 bool pinned, bool empty);
 
 /* Threshold H: the sweep evicts the first unpinned page with score > H */
 static inline uint32

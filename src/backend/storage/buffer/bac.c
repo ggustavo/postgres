@@ -77,6 +77,7 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->fallbacks, 0);
 	pg_atomic_init_u64(&BacCtl->deferrals, 0);
 	pg_atomic_init_u64(&BacCtl->pinned_victims, 0);
+	pg_atomic_init_u64(&BacCtl->empty_takes, 0);
 	pg_atomic_init_u64(&BacCtl->win_insp, 0);
 	pg_atomic_init_u32(&BacCtl->win_evict, 0);
 }
@@ -93,6 +94,10 @@ BacShmemInit(void *arg)
  * factor bounded to [0.9, 1.1].  H stays in [64, 16 * NBuffers].  The other
  * backends never change H.  Inspections added between that CAS and the
  * reset of win_insp may count in either window, which is harmless.
+ *
+ * A buffer taken because it holds no page (while the pool is still filling
+ * up) is not a decision of the policy: neither it nor its inspections enter
+ * the window, nor the inspection/eviction totals; it is counted apart.
  */
 #define BAC_FLUSH_EVERY		16
 #define BAC_WINDOW_EVICTIONS 512
@@ -103,22 +108,30 @@ static int	local_evictions = 0;
 static int	local_fallbacks = 0;
 static int	local_pinned = 0;
 static int	local_deferrals = 0;
+static int	local_empty = 0;
 
 void
-BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned)
+BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
+				 bool empty)
 {
 	uint32		win_evict;
 
-	local_inspections += inspections;
-	local_evictions++;
 	local_deferrals += deferrals;
-	if (fallback)
-		local_fallbacks++;
 	if (unlikely(pinned))
 	{
 		local_pinned++;
 		elog(WARNING, "BAC: evicted a buffer that another backend had pinned");
 	}
+	if (empty)
+	{
+		/* not a decision of the policy: kept out of the window of H */
+		local_empty++;
+		return;
+	}
+	local_inspections += inspections;
+	local_evictions++;
+	if (fallback)
+		local_fallbacks++;
 
 	if (local_evictions < BAC_FLUSH_EVERY)
 		return;
@@ -132,13 +145,15 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned)
 		pg_atomic_fetch_add_u64(&BacCtl->pinned_victims, local_pinned);
 	if (local_deferrals)
 		pg_atomic_fetch_add_u64(&BacCtl->deferrals, local_deferrals);
+	if (local_empty)
+		pg_atomic_fetch_add_u64(&BacCtl->empty_takes, local_empty);
 
 	/* the window of the controller (inspections first, then evictions) */
 	pg_atomic_fetch_add_u64(&BacCtl->win_insp, local_inspections);
 	win_evict = pg_atomic_add_fetch_u32(&BacCtl->win_evict, local_evictions);
 
 	local_inspections = local_evictions = local_fallbacks = local_pinned = 0;
-	local_deferrals = 0;
+	local_deferrals = local_empty = 0;
 
 	if (win_evict >= BAC_WINDOW_EVICTIONS)
 	{
@@ -167,13 +182,14 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned)
 			}
 
 			if (unlikely(bac_debug_trace))
-				elog(LOG, "BAC adjust avg_insp=%.2f win_insp=" UINT64_FORMAT " win_evict=%u H=%u->%u total_insp=" UINT64_FORMAT " total_evict=" UINT64_FORMAT " total_fallback=" UINT64_FORMAT " total_defer=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " now=%u",
+				elog(LOG, "BAC adjust avg_insp=%.2f win_insp=" UINT64_FORMAT " win_evict=%u H=%u->%u total_insp=" UINT64_FORMAT " total_evict=" UINT64_FORMAT " total_fallback=" UINT64_FORMAT " total_defer=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " total_empty=" UINT64_FORMAT " now=%u",
 					 avg, win_insp, win_evict, oldH, newH,
 					 pg_atomic_read_u64(&BacCtl->inspections),
 					 pg_atomic_read_u64(&BacCtl->evictions),
 					 pg_atomic_read_u64(&BacCtl->fallbacks),
 					 pg_atomic_read_u64(&BacCtl->deferrals),
 					 pg_atomic_read_u64(&BacCtl->pinned_victims),
+					 pg_atomic_read_u64(&BacCtl->empty_takes),
 					 BacNow());
 		}
 	}

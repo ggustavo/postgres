@@ -361,6 +361,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 		uint64		local_buf_state;
 		bool		take = false;
 		bool		fallback = false;
+		bool		empty = false;
 
 		buf = GetBufferDescriptor(ClockSweepTick());
 		inspections++;
@@ -377,7 +378,10 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 
 			trycounter = NBuffers;
 			if (!(old_buf_state & BM_TAG_VALID))
+			{
 				score = BAC_MAX_AGE;
+				empty = true;
+			}
 			else
 				score = BacScore(&BacMetaArray[buf->buf_id], now);
 
@@ -418,6 +422,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 			buf = GetBufferDescriptor(best_id >= 0 ? best_id : best_dirty_id);
 			old_buf_state = pg_atomic_read_u64(&buf->state);
 			take = fallback = true;
+			empty = false;
 		}
 		if (!take)
 			continue;
@@ -448,7 +453,8 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 				TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
 
 				BacAfterEviction(inspections, deferrals, fallback,
-								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1);
+								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1,
+								 empty);
 				return buf;
 			}
 		}
