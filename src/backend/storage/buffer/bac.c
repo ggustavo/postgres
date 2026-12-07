@@ -732,6 +732,45 @@ BacExtentScore(int buf_id, uint32 now, uint32 *score, uint32 *age,
 }
 
 /*
+ * bac_debug_trace: the sequence of the pages this process evicted, as a hash
+ * of their (relation, fork, block) in eviction order, with the number of
+ * victims of each class; logged when the process exits.  Two runs
+ * of the same single-process workload make the same decisions iff they log
+ * the same lines.
+ */
+static uint64 vic_seq_hash = UINT64CONST(14695981039346656037);
+static uint64 vic_seq_n = 0;
+static uint64 vic_seq_class[2][BAC_NCLASSES];
+
+static void
+BacTraceVictimsAtExit(int code, Datum arg)
+{
+	uint64	   *c = &vic_seq_class[0][0];
+
+	/* classes as in "BAC classes": none, one, multi, stopped, visit, pred */
+	elog(LOG, "BAC victims n=" UINT64_FORMAT " hash=%016" PRIx64 " page=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT " seq=" UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT "," UINT64_FORMAT,
+		 vic_seq_n, vic_seq_hash, c[0], c[1], c[2], c[3], c[4], c[5],
+		 c[6], c[7], c[8], c[9], c[10], c[11]);
+}
+
+static void
+BacTraceVictimSequence(int buf_id, bool seq, BacClass cls)
+{
+	BufferDesc *buf = GetBufferDescriptor(buf_id);
+	uint32		key[3];
+
+	if (vic_seq_n == 0)
+		on_shmem_exit(BacTraceVictimsAtExit, 0);
+	key[0] = BufTagGetRelNumber(&buf->tag);
+	key[1] = (uint32) BufTagGetForkNum(&buf->tag);
+	key[2] = buf->tag.blockNum;
+	for (int i = 0; i < 3; i++)
+		vic_seq_hash = (vic_seq_hash ^ key[i]) * UINT64CONST(1099511628211);
+	vic_seq_n++;
+	vic_seq_class[seq ? 1 : 0][cls]++;
+}
+
+/*
  * bac_debug_trace: the sweep chose the page in buf_id (pinned by the caller).
  * Count the class of its unit, and for a page of a scan the visits and m of
  * its extent.
@@ -749,6 +788,7 @@ BacTraceVictim(int buf_id, uint32 now)
 
 	(void) BacUnitScore(buf_id, now, true, &cls);
 	local_ext.vic_class[seq ? 1 : 0][cls]++;
+	BacTraceVictimSequence(buf_id, seq, cls);
 
 	if (!seq || !BacExtentStatsOn())
 		return;
