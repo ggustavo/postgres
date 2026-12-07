@@ -34,7 +34,7 @@ double		bac_bgwriter_margin = 0.75;
 int			bac_dirty_max_defer = 2;
 bool		bac_debug_trace = false;
 bool		bac_extent_stats = true;
-bool		bac_extent_evict = true;
+bool		bac_extent_evict = false;
 
 /* Pointers to shared state (NULL when BAC is disabled) */
 BacMeta    *BacMetaArray = NULL;
