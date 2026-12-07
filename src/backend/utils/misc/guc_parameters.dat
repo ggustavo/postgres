@@ -309,7 +309,7 @@
 },
 
 { name => 'bac_adaptive_threshold', type => 'bool', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'BAC: adjusts the eviction threshold to keep the target number of inspections per eviction.',
+  short_desc => 'BAC: keeps the threshold of the background writer as a moving average of the scores of evicted pages.',
   long_desc => 'When off, the threshold stays at shared_buffers (in buffers).',
   variable => 'bac_adaptive_threshold',
   boot_val => 'true',
@@ -360,8 +360,8 @@
 },
 
 { name => 'bac_max_inspections', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'BAC: inspections after which the page with the highest score seen is evicted.',
-  long_desc => 'Values below bac_target_inspections act as bac_target_inspections.',
+  short_desc => 'BAC: unpinned buffers examined at most when all candidates are dirty pages that can still be put off.',
+  long_desc => 'Then the dirty page with the highest score is evicted. Values below bac_target_inspections act as bac_target_inspections.',
   variable => 'bac_max_inspections',
   boot_val => '64',
   min => '2',
@@ -369,7 +369,7 @@
 },
 
 { name => 'bac_target_inspections', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'BAC: target average number of buffers inspected per eviction.',
+  short_desc => 'BAC: number of unpinned buffers compared per eviction; the one with the highest score is evicted.',
   variable => 'bac_target_inspections',
   boot_val => '8',
   min => '2',

@@ -14,8 +14,6 @@
  */
 #include "postgres.h"
 
-#include <math.h>
-
 #include "storage/bac.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
@@ -79,21 +77,24 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->pinned_victims, 0);
 	pg_atomic_init_u64(&BacCtl->empty_takes, 0);
 	pg_atomic_init_u64(&BacCtl->win_insp, 0);
+	pg_atomic_init_u64(&BacCtl->win_score, 0);
 	pg_atomic_init_u32(&BacCtl->win_evict, 0);
 }
 
 /*
  * Batched bookkeeping after each eviction by the BAC sweep, and the single
- * controller of the threshold H.
+ * update of H.
  *
- * Every backend adds up its inspections and evictions locally and, every
- * BAC_FLUSH_EVERY evictions, adds them to two shared counters (win_insp,
- * win_evict).  When win_evict reaches BAC_WINDOW_EVICTIONS, only the
- * backend that wins the CAS resetting win_evict closes the window: it takes
- * A = win_insp / win_evict and sets H <- H * (A / target)^(-0.02), with the
- * factor bounded to [0.98, 1.02].  H stays in [64, 16 * NBuffers].  The other
- * backends never change H.  Inspections added between that CAS and the
- * reset of win_insp may count in either window, which is harmless.
+ * H is observed, not controlled: it is a moving average of the scores of the
+ * evicted pages, and only the background writer uses it.  Every backend adds
+ * up its inspections, evictions and evicted scores locally and, every
+ * BAC_FLUSH_EVERY evictions, adds them to shared counters (win_insp,
+ * win_score, win_evict).  When win_evict reaches BAC_WINDOW_EVICTIONS, only
+ * the backend that wins the CAS resetting win_evict closes the window: it sets
+ * H <- 0.9 * H + 0.1 * (win_score / win_evict).  H stays in
+ * [64, 16 * NBuffers].  The other backends never change H.  Values added
+ * between that CAS and the reset of the other counters may count in either
+ * window, which is harmless.
  *
  * A buffer taken because it holds no page (while the pool is still filling
  * up) is not a decision of the policy: neither it nor its inspections enter
@@ -109,10 +110,11 @@ static int	local_fallbacks = 0;
 static int	local_pinned = 0;
 static int	local_deferrals = 0;
 static int	local_empty = 0;
+static uint64 local_score = 0;
 
 void
 BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
-				 bool empty)
+				 bool empty, uint32 score)
 {
 	uint32		win_evict;
 
@@ -130,6 +132,7 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 	}
 	local_inspections += inspections;
 	local_evictions++;
+	local_score += score;
 	if (fallback)
 		local_fallbacks++;
 
@@ -148,12 +151,14 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 	if (local_empty)
 		pg_atomic_fetch_add_u64(&BacCtl->empty_takes, local_empty);
 
-	/* the window of the controller (inspections first, then evictions) */
+	/* the window of H (inspections and scores first, then evictions) */
 	pg_atomic_fetch_add_u64(&BacCtl->win_insp, local_inspections);
+	pg_atomic_fetch_add_u64(&BacCtl->win_score, local_score);
 	win_evict = pg_atomic_add_fetch_u32(&BacCtl->win_evict, local_evictions);
 
 	local_inspections = local_evictions = local_fallbacks = local_pinned = 0;
 	local_deferrals = local_empty = 0;
+	local_score = 0;
 
 	if (win_evict >= BAC_WINDOW_EVICTIONS)
 	{
@@ -162,18 +167,16 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 		if (pg_atomic_compare_exchange_u32(&BacCtl->win_evict, &expected, 0))
 		{
 			uint64		win_insp = pg_atomic_exchange_u64(&BacCtl->win_insp, 0);
+			uint64		win_score = pg_atomic_exchange_u64(&BacCtl->win_score, 0);
 			double		avg = (double) win_insp / win_evict;
+			double		avg_score = (double) win_score / win_evict;
 			uint32		oldH = pg_atomic_read_u32(&BacCtl->threshold);
 			uint32		newH = oldH;
 
 			if (bac_adaptive_threshold)
 			{
-				double		factor = pow(avg / bac_target_inspections, -0.02);
-				double		h;
+				double		h = 0.9 * oldH + 0.1 * avg_score;
 
-				factor = Max(factor, 0.98);
-				factor = Min(factor, 1.02);
-				h = oldH * factor;
 				h = Max(h, BAC_MIN_THRESHOLD);
 				h = Min(h, (double) NBuffers * 16);
 				newH = (uint32) h;
@@ -182,8 +185,8 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 			}
 
 			if (unlikely(bac_debug_trace))
-				elog(LOG, "BAC adjust avg_insp=%.2f win_insp=" UINT64_FORMAT " win_evict=%u H=%u->%u total_insp=" UINT64_FORMAT " total_evict=" UINT64_FORMAT " total_fallback=" UINT64_FORMAT " total_defer=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " total_empty=" UINT64_FORMAT " now=%u",
-					 avg, win_insp, win_evict, oldH, newH,
+				elog(LOG, "BAC adjust avg_insp=%.2f win_insp=" UINT64_FORMAT " win_evict=%u avg_score=%.0f H=%u->%u total_insp=" UINT64_FORMAT " total_evict=" UINT64_FORMAT " total_fallback=" UINT64_FORMAT " total_defer=" UINT64_FORMAT " pinned_victims=" UINT64_FORMAT " total_empty=" UINT64_FORMAT " now=%u",
+					 avg, win_insp, win_evict, avg_score, oldH, newH,
 					 pg_atomic_read_u64(&BacCtl->inspections),
 					 pg_atomic_read_u64(&BacCtl->evictions),
 					 pg_atomic_read_u64(&BacCtl->fallbacks),

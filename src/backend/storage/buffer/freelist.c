@@ -331,37 +331,51 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
  *
  * The hand moves as in the default sweep and skips pinned buffers, with the
  * same "no unpinned buffers" error after NBuffers pinned buffers in a row.
- * It takes the first unpinned buffer that holds no page or whose score
- * (expected time to the next use, see BacScore) is above the threshold H.
- * A dirty page above H is skipped up to bac_dirty_max_defer times, which
- * gives the background writer time to clean it.  After bac_max_inspections
- * buffers, it takes the unpinned buffer with the highest score seen instead,
- * preferring a clean one: a dirty one only if no clean buffer was seen.  usage_count is not looked at, and the sweep
- * does not change it.  The buffer is returned pinned, as in the default
- * sweep.
+ * A buffer that holds no page is taken at once.  Otherwise the hand looks at
+ * the next L = bac_target_inspections unpinned buffers and evicts the one
+ * with the highest score (expected time to the next use, see BacScore): a
+ * local Belady choice over a contiguous window of the clock, with no
+ * threshold.
+ *
+ * Dirty pages: the winner is the clean page with the highest score; a dirty
+ * page whose eviction was already put off bac_dirty_max_defer times competes
+ * as if it were clean.  Every other dirty page with a higher score than the
+ * winner gets defer++, which gives the background writer time to clean it.
+ * If all L candidates are dirty and still deferrable, the hand looks further,
+ * up to bac_max_inspections unpinned buffers, and then evicts the dirty page
+ * with the highest score.
+ *
+ * usage_count is not looked at, and the sweep does not change it.  The
+ * buffer is returned pinned, as in the default sweep.
  */
+#define BAC_MAX_DIRTY_TRACKED 64
+
 static BufferDesc *
 BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 {
 	uint32		now = BacNow();
-	uint32		threshold = BacThreshold();
-	int			max_inspections = Max(bac_max_inspections, bac_target_inspections);
+	int			window = bac_target_inspections;
+	int			max_candidates = Max(bac_max_inspections, bac_target_inspections);
 	int			trycounter = NBuffers;
-	int			inspections = 0;
+	int			inspections = 0;	/* buffers the hand passed, pinned ones too */
 	int			deferrals = 0;
-	int			best_id = -1;		/* best clean buffer seen */
+	int			candidates = 0;		/* unpinned buffers with a page */
+	int			best_id = -1;		/* best evictable page */
 	uint32		best_score = 0;
-	int			best_dirty_id = -1; /* best dirty buffer seen */
+	int			best_dirty_id = -1; /* best deferrable dirty page */
 	uint32		best_dirty_score = 0;
+	int			ndirty = 0;
+	int			dirty_ids[BAC_MAX_DIRTY_TRACKED];
+	uint32		dirty_scores[BAC_MAX_DIRTY_TRACKED];
 
 	for (;;)
 	{
 		BufferDesc *buf;
 		uint64		old_buf_state;
 		uint64		local_buf_state;
-		bool		take = false;
 		bool		fallback = false;
 		bool		empty = false;
+		uint32		score = 0;
 
 		buf = GetBufferDescriptor(ClockSweepTick());
 		inspections++;
@@ -371,61 +385,58 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 		{
 			if (--trycounter == 0)
 				elog(ERROR, "no unpinned buffers available");
+			continue;
+		}
+		trycounter = NBuffers;
+
+		if (!(old_buf_state & BM_TAG_VALID))
+		{
+			/* no page in it: take it at once */
+			empty = true;
 		}
 		else
 		{
-			uint32		score;
+			BacMeta    *m = &BacMetaArray[buf->buf_id];
 
-			trycounter = NBuffers;
-			if (!(old_buf_state & BM_TAG_VALID))
+			score = BacScore(m, now);
+			candidates++;
+			if ((old_buf_state & BM_DIRTY) && m->defer < bac_dirty_max_defer)
 			{
-				score = BAC_MAX_AGE;
-				empty = true;
-			}
-			else
-				score = BacScore(&BacMetaArray[buf->buf_id], now);
-
-			if (score > threshold)
-			{
-				BacMeta    *m = &BacMetaArray[buf->buf_id];
-
-				if ((old_buf_state & BM_DIRTY) && m->defer < bac_dirty_max_defer)
+				if (ndirty < BAC_MAX_DIRTY_TRACKED)
 				{
-					/* put the write off: the bgwriter may clean it first */
-					m->defer++;
-					deferrals++;
+					dirty_ids[ndirty] = buf->buf_id;
+					dirty_scores[ndirty] = score;
+					ndirty++;
 				}
-				else
-					take = true;
-			}
-			if (!take)
-			{
-				if (!(old_buf_state & BM_DIRTY))
-				{
-					if (best_id < 0 || score > best_score)
-					{
-						best_id = buf->buf_id;
-						best_score = score;
-					}
-				}
-				else if (best_dirty_id < 0 || score > best_dirty_score)
+				if (best_dirty_id < 0 || score > best_dirty_score)
 				{
 					best_dirty_id = buf->buf_id;
 					best_dirty_score = score;
 				}
 			}
-		}
+			else if (best_id < 0 || score > best_score)
+			{
+				best_id = buf->buf_id;
+				best_score = score;
+			}
 
-		if (!take && inspections >= max_inspections &&
-			(best_id >= 0 || best_dirty_id >= 0))
-		{
-			buf = GetBufferDescriptor(best_id >= 0 ? best_id : best_dirty_id);
+			if (candidates < window || (best_id < 0 && candidates < max_candidates))
+				continue;
+
+			/* choose the winner of the window */
+			if (best_id >= 0)
+			{
+				buf = GetBufferDescriptor(best_id);
+				score = best_score;
+			}
+			else
+			{
+				buf = GetBufferDescriptor(best_dirty_id);
+				score = best_dirty_score;
+				fallback = true;
+			}
 			old_buf_state = pg_atomic_read_u64(&buf->state);
-			take = fallback = true;
-			empty = false;
 		}
-		if (!take)
-			continue;
 
 		/* Pin it if it is still unpinned (same CAS loop as the default sweep) */
 		for (;;)
@@ -452,21 +463,31 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 
 				TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
 
+				/* put off the dirty pages that would have won */
+				if (!empty && !fallback)
+				{
+					for (int i = 0; i < ndirty; i++)
+					{
+						if (dirty_scores[i] > score)
+						{
+							BacMetaArray[dirty_ids[i]].defer++;
+							deferrals++;
+						}
+					}
+				}
+
 				BacAfterEviction(inspections, deferrals, fallback,
 								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1,
-								 empty);
+								 empty, score);
 				return buf;
 			}
 		}
 
-		/* Someone pinned it meanwhile: keep looking */
-		if (fallback)
-		{
-			if (best_id >= 0)
-				best_id = -1;
-			else
-				best_dirty_id = -1;
-		}
+		/* Someone pinned the winner meanwhile: start a new window */
+		candidates = 0;
+		best_id = best_dirty_id = -1;
+		best_score = best_dirty_score = 0;
+		ndirty = 0;
 	}
 }
 

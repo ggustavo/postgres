@@ -56,18 +56,19 @@ StaticAssertDecl(sizeof(BacMeta) == 16, "BacMeta must be 16 bytes");
 typedef struct BacControl
 {
 	pg_atomic_uint64 now;		/* virtual clock: allocations by the sweep */
-	pg_atomic_uint32 threshold; /* H: evict the first page with score > H */
+	pg_atomic_uint32 threshold; /* H: moving average of evicted scores */
 
 	/* Statistics, flushed by each backend in batches (only for tracing) */
 	pg_atomic_uint64 inspections;
 	pg_atomic_uint64 evictions;
-	pg_atomic_uint64 fallbacks;	/* evictions of the best page seen */
+	pg_atomic_uint64 fallbacks;	/* dirty pages evicted after max inspections */
 	pg_atomic_uint64 deferrals;	/* dirty pages skipped */
 	pg_atomic_uint64 pinned_victims;	/* must stay 0 */
 	pg_atomic_uint64 empty_takes;	/* buffers taken with no page in them */
 
-	/* Window of the controller of H (see BacAfterEviction) */
+	/* Window of H (see BacAfterEviction) */
 	pg_atomic_uint64 win_insp;
+	pg_atomic_uint64 win_score;
 	pg_atomic_uint32 win_evict;
 } BacControl;
 
@@ -80,9 +81,12 @@ extern PGDLLIMPORT BacControl *BacCtl;
 extern void BacTraceUnload(int buf_id);
 extern void BacTraceInvariants(void);
 extern void BacAfterEviction(int inspections, int deferrals, bool fallback,
-							 bool pinned, bool empty);
+							 bool pinned, bool empty, uint32 score);
 
-/* Threshold H: the sweep evicts the first unpinned page with score > H */
+/*
+ * H: moving average of the scores of the evicted pages, used only by the
+ * background writer (see BacBgwriterReusable).
+ */
 static inline uint32
 BacThreshold(void)
 {
