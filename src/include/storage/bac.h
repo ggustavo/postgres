@@ -64,6 +64,16 @@ BacExtentEvictOn(void)
 }
 
 /*
+ * Touches of an extent within this virtual time of the last one belong to
+ * the same visit (a scan reads its pages one after another).
+ */
+static inline uint32
+BacExtentVisitWindow(void)
+{
+	return (uint32) Max(64, NBuffers / 256);
+}
+
+/*
  * Per-buffer metadata, in a side array indexed by buf_id (not in BufferDesc).
  * Updated without locks: races only degrade the estimate.  All times are the
  * low 32 bits of the virtual clock; differences are taken modulo 2^32.
@@ -122,6 +132,18 @@ typedef struct BacControl
 	pg_atomic_uint64 sib_dirty;
 	pg_atomic_uint64 sib_noseq;
 	pg_atomic_uint64 sib_changed;	/* tag changed, not valid, or lost a race */
+	pg_atomic_uint64 skipped;	/* same-extent buffers passed by the sweep */
+	pg_atomic_uint64 in_visit;	/* candidates scored 0: extent in a visit */
+
+	/* Reads started (bac_debug_trace only), see BacCountRead */
+	pg_atomic_uint64 read_hist[BAC_EXTENT_PAGES];	/* by size - 1 */
+	pg_atomic_uint64 read_misaligned;	/* first block not a multiple of 16 */
+	pg_atomic_uint64 read_single_api;	/* StartReadBuffer (singular) */
+	pg_atomic_uint64 cut_same;	/* < 16: resident block, same extent */
+	pg_atomic_uint64 cut_next;	/* < 16: resident block, next extent */
+	pg_atomic_uint64 cut_end;	/* < 16: end of the requested range */
+	pg_atomic_uint64 cut_limit;	/* < 16: smgr limit (segment boundary) */
+	pg_atomic_uint64 cut_io;	/* < 16: shortened when the I/O started */
 
 	uint32		ext_mask;		/* extent table size - 1 */
 
@@ -140,10 +162,27 @@ extern PGDLLIMPORT BacExtent *BacExtentArray;
 
 extern void BacTraceUnload(int buf_id);
 extern void BacTraceInvariants(void);
-extern void BacAfterEviction(int inspections, int deferrals, bool fallback,
+extern void BacAfterEviction(int inspections, int skipped, int deferrals,
+							 bool fallback,
 							 bool pinned, bool empty, uint32 score);
 extern void BacExtentVisit(const BufferTag *tag);
-extern bool BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score);
+extern bool BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score,
+						   uint32 *age);
+extern void BacCountInVisit(void);
+
+/* Why a read started with fewer than 16 blocks (BacCountRead) */
+typedef enum BacReadCut
+{
+	BAC_CUT_NONE,				/* 16 blocks */
+	BAC_CUT_SAME,
+	BAC_CUT_NEXT,
+	BAC_CUT_END,
+	BAC_CUT_LIMIT,
+	BAC_CUT_IO,
+} BacReadCut;
+
+extern void BacCountRead(BlockNumber first, int nblocks, bool single_api,
+						 BacReadCut cut);
 extern void BacOnSeqLoad(int buf_id);
 extern void BacCountSiblings(int evicted, int absent, int pinned, int dirty,
 							 int noseq, int changed);
@@ -281,9 +320,37 @@ BacPageScore(int buf_id, uint32 now)
 	BacMeta    *m = &BacMetaArray[buf_id];
 	uint32		score;
 
+	uint32		age;
+
 	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
-		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score))
+		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score, &age))
 		return score;
+	return BacScore(m, now);
+}
+
+/*
+ * Score of a candidate of the clock sweep: BacPageScore, except that a page
+ * of a scan whose extent is being visited (last touch less than
+ * BacExtentVisitWindow() ago: a scan is inside it) has score 0, so that the
+ * extent is not evicted under the scan.
+ */
+static inline uint32
+BacCandidateScore(int buf_id, uint32 now)
+{
+	BacMeta    *m = &BacMetaArray[buf_id];
+	uint32		score;
+	uint32		age;
+
+	if ((m->flags & BAC_SEQ) && BacExtentStatsOn() &&
+		BacExtentScore(&GetBufferDescriptor(buf_id)->tag, now, &score, &age))
+	{
+		if (age < BacExtentVisitWindow())
+		{
+			BacCountInVisit();
+			return 0;
+		}
+		return score;
+	}
 	return BacScore(m, now);
 }
 

@@ -1381,8 +1381,8 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 					 bool allow_forwarding)
 {
 	int			actual_nblocks = *nblocks;
-	int			requested_nblocks = *nblocks;
 	int			maxcombine = 0;
+	BacReadCut	bac_cut = BAC_CUT_END;
 	bool		did_start_io;
 	IOContext	io_context;
 	IOObject	io_object;
@@ -1500,15 +1500,19 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 * it in the next call.
 			 */
 			actual_nblocks = i;
+			bac_cut = (blockNum + i) / BAC_EXTENT_PAGES == blockNum / BAC_EXTENT_PAGES ?
+				BAC_CUT_SAME : BAC_CUT_NEXT;
 			break;
 		}
 		else
 		{
 			/*
-			 * BAC: a page that a read of several blocks brings in with the
-			 * default strategy is a page of a scan (BAC_SEQ).
+			 * BAC: a page that StartReadBuffers() (plural, the read_stream
+			 * path) brings in with the default strategy is a page of a scan
+			 * (BAC_SEQ), whatever the number of blocks.  StartReadBuffer()
+			 * (singular, ReadBuffer) does not mark.
 			 */
-			if (bac_enabled && !forwarded && requested_nblocks > 1 &&
+			if (bac_enabled && !forwarded && allow_forwarding &&
 				operation->strategy == NULL &&
 				operation->persistence != RELPERSISTENCE_TEMP)
 				BacOnSeqLoad(buffers[i] - 1);
@@ -1527,6 +1531,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 					elog(DEBUG2, "limiting nblocks at %u from %u to %u",
 						 blockNum, actual_nblocks, maxcombine);
 					actual_nblocks = maxcombine;
+					bac_cut = BAC_CUT_LIMIT;
 				}
 			}
 		}
@@ -1573,6 +1578,8 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		 */
 		did_start_io = AsyncReadBuffers(operation, nblocks);
 
+		if (*nblocks < actual_nblocks)
+			bac_cut = BAC_CUT_IO;
 		operation->nblocks = *nblocks;
 	}
 	else
@@ -1601,6 +1608,16 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		 * will initiate the necessary IO.
 		 */
 		did_start_io = true;
+	}
+
+	/* BAC: size and alignment of the reads started, for tracing */
+	if (bac_enabled && unlikely(bac_debug_trace) && did_start_io &&
+		operation->persistence != RELPERSISTENCE_TEMP)
+	{
+		int			n = operation->nblocks;
+
+		BacCountRead(blockNum, n, !allow_forwarding,
+					 n >= BAC_EXTENT_PAGES ? BAC_CUT_NONE : bac_cut);
 	}
 
 	CheckReadBuffersOperation(operation, !did_start_io);

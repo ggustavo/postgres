@@ -345,10 +345,27 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
  * up to bac_max_inspections unpinned buffers, and then evicts the dirty page
  * with the highest score.
  *
+ * With bac_extent_evict, each extent counts as one candidate: a buffer with
+ * a page of a scan (BAC_SEQ) of the same extent as the previous candidate is
+ * passed without a score and without counting, so that the L candidates are
+ * L different extents or pages.  As a safety limit, after
+ * 16 * bac_max_inspections buffers the best candidate seen wins.  With
+ * bac_extent_stats, a page of a scan whose extent is being visited (see
+ * BacCandidateScore) has score 0.
+ *
  * usage_count is not looked at, and the sweep does not change it.  The
  * buffer is returned pinned, as in the default sweep.
  */
 #define BAC_MAX_DIRTY_TRACKED 64
+
+/* Same relation, fork and extent (block / 16) */
+static inline bool
+BacSameExtent(const BufferTag *a, const BufferTag *b)
+{
+	return a->blockNum / BAC_EXTENT_PAGES == b->blockNum / BAC_EXTENT_PAGES &&
+		a->relNumber == b->relNumber && a->forkNum == b->forkNum &&
+		a->dbOid == b->dbOid && a->spcOid == b->spcOid;
+}
 
 static BufferDesc *
 BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
@@ -356,6 +373,11 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 	uint32		now = BacNow();
 	int			window = bac_target_inspections;
 	int			max_candidates = Max(bac_max_inspections, bac_target_inspections);
+	bool		unit = BacExtentEvictOn();	/* an extent is one candidate */
+	int			safety = 16 * max_candidates;
+	bool		have_prev = false;	/* previous candidate was a SEQ page */
+	BufferTag	prev_tag = {0};
+	int			skipped = 0;	/* buffers of the same extent passed */
 	int			trycounter = NBuffers;
 	int			inspections = 0;	/* buffers the hand passed, pinned ones too */
 	int			deferrals = 0;
@@ -397,30 +419,53 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 		else
 		{
 			BacMeta    *m = &BacMetaArray[buf->buf_id];
+			bool		skip = false;
 
-			score = BacPageScore(buf->buf_id, now);
-			candidates++;
-			if ((old_buf_state & BM_DIRTY) && m->defer < bac_dirty_max_defer)
+			if (unit && (m->flags & BAC_SEQ))
 			{
-				if (ndirty < BAC_MAX_DIRTY_TRACKED)
+				BufferTag	tag = buf->tag; /* read without a lock */
+
+				if (have_prev && BacSameExtent(&tag, &prev_tag))
+					skip = true;
+				else
 				{
-					dirty_ids[ndirty] = buf->buf_id;
-					dirty_scores[ndirty] = score;
-					ndirty++;
-				}
-				if (best_dirty_id < 0 || score > best_dirty_score)
-				{
-					best_dirty_id = buf->buf_id;
-					best_dirty_score = score;
+					prev_tag = tag;
+					have_prev = true;
 				}
 			}
-			else if (best_id < 0 || score > best_score)
+			else
+				have_prev = false;
+
+			if (skip)
+				skipped++;
+			else
 			{
-				best_id = buf->buf_id;
-				best_score = score;
+				score = BacCandidateScore(buf->buf_id, now);
+				candidates++;
+				if ((old_buf_state & BM_DIRTY) && m->defer < bac_dirty_max_defer)
+				{
+					if (ndirty < BAC_MAX_DIRTY_TRACKED)
+					{
+						dirty_ids[ndirty] = buf->buf_id;
+						dirty_scores[ndirty] = score;
+						ndirty++;
+					}
+					if (best_dirty_id < 0 || score > best_dirty_score)
+					{
+						best_dirty_id = buf->buf_id;
+						best_dirty_score = score;
+					}
+				}
+				else if (best_id < 0 || score > best_score)
+				{
+					best_id = buf->buf_id;
+					best_score = score;
+				}
 			}
 
-			if (candidates < window || (best_id < 0 && candidates < max_candidates))
+			if (!(candidates >= window &&
+				  (best_id >= 0 || candidates >= max_candidates)) &&
+				!(unit && inspections >= safety && candidates > 0))
 				continue;
 
 			/* choose the winner of the window */
@@ -476,7 +521,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 					}
 				}
 
-				BacAfterEviction(inspections, deferrals, fallback,
+				BacAfterEviction(inspections, skipped, deferrals, fallback,
 								 BUF_STATE_GET_REFCOUNT(local_buf_state) != 1,
 								 empty, score);
 				return buf;
@@ -488,6 +533,7 @@ BacClockSweep(BufferAccessStrategy strategy, uint64 *buf_state)
 		best_id = best_dirty_id = -1;
 		best_score = best_dirty_score = 0;
 		ndirty = 0;
+		have_prev = false;
 	}
 }
 

@@ -110,6 +110,17 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->sib_dirty, 0);
 	pg_atomic_init_u64(&BacCtl->sib_noseq, 0);
 	pg_atomic_init_u64(&BacCtl->sib_changed, 0);
+	pg_atomic_init_u64(&BacCtl->skipped, 0);
+	pg_atomic_init_u64(&BacCtl->in_visit, 0);
+	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
+		pg_atomic_init_u64(&BacCtl->read_hist[i], 0);
+	pg_atomic_init_u64(&BacCtl->read_misaligned, 0);
+	pg_atomic_init_u64(&BacCtl->read_single_api, 0);
+	pg_atomic_init_u64(&BacCtl->cut_same, 0);
+	pg_atomic_init_u64(&BacCtl->cut_next, 0);
+	pg_atomic_init_u64(&BacCtl->cut_end, 0);
+	pg_atomic_init_u64(&BacCtl->cut_limit, 0);
+	pg_atomic_init_u64(&BacCtl->cut_io, 0);
 	pg_atomic_init_u64(&BacCtl->win_insp, 0);
 	pg_atomic_init_u64(&BacCtl->win_score, 0);
 	pg_atomic_init_u32(&BacCtl->win_evict, 0);
@@ -160,7 +171,17 @@ static struct
 				sib_pinned,
 				sib_dirty,
 				sib_noseq,
-				sib_changed;
+				sib_changed,
+				skipped,
+				in_visit,
+				read_misaligned,
+				read_single_api,
+				cut_same,
+				cut_next,
+				cut_end,
+				cut_limit,
+				cut_io;
+	uint64		read_hist[BAC_EXTENT_PAGES];
 } local_ext;
 
 #define BAC_FLUSH_EXT(field) \
@@ -170,12 +191,13 @@ static struct
 	} while (0)
 
 void
-BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
-				 bool empty, uint32 score)
+BacAfterEviction(int inspections, int skipped, int deferrals, bool fallback,
+				 bool pinned, bool empty, uint32 score)
 {
 	uint32		win_evict;
 
 	local_deferrals += deferrals;
+	local_ext.skipped += skipped;
 	if (unlikely(pinned))
 	{
 		local_pinned++;
@@ -221,6 +243,17 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 	BAC_FLUSH_EXT(sib_dirty);
 	BAC_FLUSH_EXT(sib_noseq);
 	BAC_FLUSH_EXT(sib_changed);
+	BAC_FLUSH_EXT(skipped);
+	BAC_FLUSH_EXT(in_visit);
+	BAC_FLUSH_EXT(read_misaligned);
+	BAC_FLUSH_EXT(read_single_api);
+	BAC_FLUSH_EXT(cut_same);
+	BAC_FLUSH_EXT(cut_next);
+	BAC_FLUSH_EXT(cut_end);
+	BAC_FLUSH_EXT(cut_limit);
+	BAC_FLUSH_EXT(cut_io);
+	for (int i = 0; i < BAC_EXTENT_PAGES; i++)
+		BAC_FLUSH_EXT(read_hist[i]);
 	memset(&local_ext, 0, sizeof(local_ext));
 
 	/* the window of H (inspections and scores first, then evictions) */
@@ -268,7 +301,7 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 					 pg_atomic_read_u64(&BacCtl->empty_takes),
 					 BacNow());
 			if (unlikely(bac_debug_trace))
-				elog(LOG, "BAC extent seq_loads=" UINT64_FORMAT " ext_found=" UINT64_FORMAT " ext_new=" UINT64_FORMAT " ext_replaced=" UINT64_FORMAT " ext_evictions=" UINT64_FORMAT " sib_evicted=" UINT64_FORMAT " sib_absent=" UINT64_FORMAT " sib_pinned=" UINT64_FORMAT " sib_dirty=" UINT64_FORMAT " sib_noseq=" UINT64_FORMAT " sib_changed=" UINT64_FORMAT " empty_insp=" UINT64_FORMAT,
+				elog(LOG, "BAC extent seq_loads=" UINT64_FORMAT " ext_found=" UINT64_FORMAT " ext_new=" UINT64_FORMAT " ext_replaced=" UINT64_FORMAT " ext_evictions=" UINT64_FORMAT " sib_evicted=" UINT64_FORMAT " sib_absent=" UINT64_FORMAT " sib_pinned=" UINT64_FORMAT " sib_dirty=" UINT64_FORMAT " sib_noseq=" UINT64_FORMAT " sib_changed=" UINT64_FORMAT " empty_insp=" UINT64_FORMAT " skipped=" UINT64_FORMAT " in_visit=" UINT64_FORMAT,
 					 pg_atomic_read_u64(&BacCtl->seq_loads),
 					 pg_atomic_read_u64(&BacCtl->ext_found),
 					 pg_atomic_read_u64(&BacCtl->ext_new),
@@ -280,7 +313,28 @@ BacAfterEviction(int inspections, int deferrals, bool fallback, bool pinned,
 					 pg_atomic_read_u64(&BacCtl->sib_dirty),
 					 pg_atomic_read_u64(&BacCtl->sib_noseq),
 					 pg_atomic_read_u64(&BacCtl->sib_changed),
-					 pg_atomic_read_u64(&BacCtl->empty_insp));
+					 pg_atomic_read_u64(&BacCtl->empty_insp),
+					 pg_atomic_read_u64(&BacCtl->skipped),
+					 pg_atomic_read_u64(&BacCtl->in_visit));
+			if (unlikely(bac_debug_trace))
+			{
+				char		hist[BAC_EXTENT_PAGES * 21];
+				int			len = 0;
+
+				for (int i = 0; i < BAC_EXTENT_PAGES; i++)
+					len += snprintf(hist + len, sizeof(hist) - len, "%s" UINT64_FORMAT,
+									i ? "," : "",
+									pg_atomic_read_u64(&BacCtl->read_hist[i]));
+				elog(LOG, "BAC reads hist=%s misaligned=" UINT64_FORMAT " single_api=" UINT64_FORMAT " cut_same=" UINT64_FORMAT " cut_next=" UINT64_FORMAT " cut_end=" UINT64_FORMAT " cut_limit=" UINT64_FORMAT " cut_io=" UINT64_FORMAT,
+					 hist,
+					 pg_atomic_read_u64(&BacCtl->read_misaligned),
+					 pg_atomic_read_u64(&BacCtl->read_single_api),
+					 pg_atomic_read_u64(&BacCtl->cut_same),
+					 pg_atomic_read_u64(&BacCtl->cut_next),
+					 pg_atomic_read_u64(&BacCtl->cut_end),
+					 pg_atomic_read_u64(&BacCtl->cut_limit),
+					 pg_atomic_read_u64(&BacCtl->cut_io));
+			}
 		}
 	}
 }
@@ -362,7 +416,7 @@ BacExtentVisit(const BufferTag *tag)
 
 	local_ext.ext_found++;
 	d = BacElapsed(now, e->last);
-	if (d >= (uint32) Max(64, NBuffers / 256))
+	if (d >= BacExtentVisitWindow())
 	{
 		if (e->visits == 1)
 		{
@@ -383,9 +437,12 @@ BacExtentVisit(const BufferTag *tag)
 	e->last = now;
 }
 
-/* Score of the extent of a page (see BacScoreOf); false if it has no entry */
+/*
+ * Score of the extent of a page (see BacScoreOf) and time since its last
+ * touch; false if it has no entry.
+ */
 bool
-BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score)
+BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score, uint32 *age)
 {
 	uint64		hash = BacExtentHash(tag);
 	uint32		fingerprint = (uint32) (hash >> 32) | 1;
@@ -398,6 +455,7 @@ BacExtentScore(const BufferTag *tag, uint32 now, uint32 *score)
 		if (e->fingerprint == fingerprint)
 		{
 			*score = BacScoreOf(e->last, e->gap, e->err, e->visits, now);
+			*age = BacElapsed(now, e->last);
 			return true;
 		}
 	}
@@ -416,6 +474,47 @@ BacOnSeqLoad(int buf_id)
 	local_ext.seq_loads++;
 	if (BacExtentStatsOn())
 		BacExtentVisit(&GetBufferDescriptor(buf_id)->tag);
+}
+
+/* A candidate of the sweep had score 0: its extent is in a visit */
+void
+BacCountInVisit(void)
+{
+	local_ext.in_visit++;
+}
+
+/*
+ * bac_debug_trace: a read of nblocks blocks starting at 'first' was started
+ * (StartReadBuffer(s), shared buffers), and why it has fewer than 16 blocks.
+ */
+void
+BacCountRead(BlockNumber first, int nblocks, bool single_api, BacReadCut cut)
+{
+	local_ext.read_hist[Min(Max(nblocks, 1), BAC_EXTENT_PAGES) - 1]++;
+	if (first % BAC_EXTENT_PAGES != 0)
+		local_ext.read_misaligned++;
+	if (single_api)
+		local_ext.read_single_api++;
+	switch (cut)
+	{
+		case BAC_CUT_NONE:
+			break;
+		case BAC_CUT_SAME:
+			local_ext.cut_same++;
+			break;
+		case BAC_CUT_NEXT:
+			local_ext.cut_next++;
+			break;
+		case BAC_CUT_END:
+			local_ext.cut_end++;
+			break;
+		case BAC_CUT_LIMIT:
+			local_ext.cut_limit++;
+			break;
+		case BAC_CUT_IO:
+			local_ext.cut_io++;
+			break;
+	}
 }
 
 /* Outcome of the eviction of the siblings of a SEQ victim (for tracing) */
