@@ -74,3 +74,22 @@ BacShmemInit(void *arg)
 	pg_atomic_init_u64(&BacCtl->deferrals, 0);
 	pg_atomic_init_u64(&BacCtl->pinned_victims, 0);
 }
+
+/*
+ * bac_debug_trace: log the predictor state of one page out of 256 that leave
+ * the pool, so that nref/gap/err can be checked against the workload.
+ */
+void
+BacTraceUnload(int buf_id)
+{
+	static uint32 unloads = 0;
+	BacMeta    *m = &BacMetaArray[buf_id];
+	uint32		now;
+
+	if ((unloads++ & 255) != 0 || m->nref == 0)
+		return;
+	now = BacNow();
+	elog(LOG, "BAC unload buf=%d nref=%u gap=%u err=%u age=%u score=%u H=%u now=%u",
+		 buf_id, m->nref, m->gap, m->err, BacElapsed(now, m->last),
+		 BacScore(m, now), pg_atomic_read_u32(&BacCtl->threshold), now);
+}

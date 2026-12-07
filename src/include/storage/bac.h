@@ -67,4 +67,96 @@ typedef struct BacControl
 extern PGDLLIMPORT BacMeta *BacMetaArray;
 extern PGDLLIMPORT BacControl *BacCtl;
 
+/* Ages and intervals are capped at 2^31 (half the 32-bit time range) */
+#define BAC_MAX_AGE		((uint32) 0x80000000)
+
+extern void BacTraceUnload(int buf_id);
+
+/* Current virtual time (low 32 bits) */
+static inline uint32
+BacNow(void)
+{
+	return (uint32) pg_atomic_read_u64(&BacCtl->now);
+}
+
+/* Time elapsed since 'then', modulo 2^32, capped at BAC_MAX_AGE */
+static inline uint32
+BacElapsed(uint32 now, uint32 then)
+{
+	uint32		d = now - then;
+
+	return d > BAC_MAX_AGE ? BAC_MAX_AGE : d;
+}
+
+/*
+ * A page already in the pool was pinned by the default strategy.  Called by
+ * PinBuffer() after its CAS succeeded.  No lock: concurrent updates of the
+ * same entry only make the estimate less precise.
+ */
+static inline void
+BacOnAccess(int buf_id)
+{
+	BacMeta    *m = &BacMetaArray[buf_id];
+	uint32		now = BacNow();
+	uint32		d = BacElapsed(now, m->last);
+	uint16		nref = m->nref;
+
+	if (nref >= 1)
+	{
+		double		diff = (double) d - (double) m->gap;
+		double		gap;
+
+		m->err = (uint32) (diff < 0 ? -diff : diff);
+		gap = (double) m->gap + bac_alpha * diff;
+		m->gap = gap <= 0 ? 0 : (gap >= BAC_MAX_AGE ? BAC_MAX_AGE : (uint32) gap);
+	}
+	m->last = now;
+	if (nref < PG_UINT16_MAX)
+		m->nref = nref + 1;
+}
+
+/* A new page was loaded into the buffer (its new tag was just written) */
+static inline void
+BacOnLoad(int buf_id)
+{
+	BacMeta    *m = &BacMetaArray[buf_id];
+
+	m->last = BacNow();
+	m->gap = 0;
+	m->err = 0;
+	m->nref = 1;
+	m->defer = 0;
+	m->flags = 0;
+}
+
+/* The buffer's page left the pool (its tag was cleared) */
+static inline void
+BacOnInvalidate(int buf_id)
+{
+	if (unlikely(bac_debug_trace))
+		BacTraceUnload(buf_id);
+	memset(&BacMetaArray[buf_id], 0, sizeof(BacMeta));
+}
+
+/*
+ * Score of a page: when it is expected to be used again (in virtual time).
+ * Pages seen twice or more: max(gap + err, age); otherwise: age.  A higher
+ * score means the page comes back later.
+ */
+static inline uint32
+BacScore(const BacMeta *m, uint32 now)
+{
+	uint32		age = BacElapsed(now, m->last);
+
+	if (m->nref >= 2)
+	{
+		uint64		pred = (uint64) m->gap + m->err;
+
+		if (pred > BAC_MAX_AGE)
+			pred = BAC_MAX_AGE;
+		return Max((uint32) pred, age);
+	}
+	return age;
+}
+
 #endif							/* BAC_H */

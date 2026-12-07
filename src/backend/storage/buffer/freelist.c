@@ -17,6 +17,7 @@
 
 #include "pgstat.h"
 #include "port/atomics.h"
+#include "storage/bac.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/proc.h"
@@ -235,6 +236,10 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	 * strategy object are intentionally not counted here.
 	 */
 	pg_atomic_fetch_add_u32(&StrategyControl->numBufferAllocs, 1);
+
+	/* BAC: virtual time advances once per allocation by the sweep */
+	if (bac_enabled)
+		pg_atomic_fetch_add_u64(&BacCtl->now, 1);
 
 	/* Use the "clock sweep" algorithm to find a free buffer */
 	trycounter = NBuffers;

@@ -53,6 +53,7 @@
 #include "pgstat.h"
 #include "postmaster/bgwriter.h"
 #include "storage/aio.h"
+#include "storage/bac.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
@@ -2330,6 +2331,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	Assert(!(victim_buf_state & (BM_TAG_VALID | BM_VALID | BM_DIRTY | BM_IO_IN_PROGRESS)));
 
 	victim_buf_hdr->tag = newTag;
+	if (bac_enabled)
+		BacOnLoad(victim_buf_hdr->buf_id);
 
 	/*
 	 * Make sure BM_PERMANENT is set for buffers that must be written at every
@@ -2444,6 +2447,8 @@ retry:
 	 */
 	oldFlags = buf_state & BUF_FLAG_MASK;
 	ClearBufferTag(&buf->tag);
+	if (bac_enabled)
+		BacOnInvalidate(buf->buf_id);
 
 	UnlockBufHdrExt(buf, buf_state,
 					0,
@@ -2528,6 +2533,8 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	 * tag (see e.g. FlushDatabaseBuffers()).
 	 */
 	ClearBufferTag(&buf_hdr->tag);
+	if (bac_enabled)
+		BacOnInvalidate(buf_hdr->buf_id);
 	UnlockBufHdrExt(buf_hdr, buf_state,
 					0,
 					BUF_FLAG_MASK | BUF_USAGECOUNT_MASK,
@@ -3005,6 +3012,8 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			Assert(BUF_STATE_GET_REFCOUNT(buf_state) == 1);
 
 			victim_buf_hdr->tag = tag;
+			if (bac_enabled)
+				BacOnLoad(victim_buf_hdr->buf_id);
 
 			set_bits |= BM_TAG_VALID | BUF_USAGECOUNT_ONE;
 			if (bmr.relpersistence == RELPERSISTENCE_PERMANENT || fork == INIT_FORKNUM)
@@ -3356,6 +3365,10 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 											   buf_state))
 			{
 				result = (buf_state & BM_VALID) != 0;
+
+				/* BAC: a page already in the pool is used again */
+				if (strategy == NULL && bac_enabled)
+					BacOnAccess(buf->buf_id);
 
 				TrackNewBufferPin(b);
 				break;
