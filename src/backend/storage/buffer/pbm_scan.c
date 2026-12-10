@@ -1008,13 +1008,16 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
 /*
  * Time until the scan reaches the block group of the list element (original
  * ScanTimeToNextConsumption).  Note that the original shifts the distance,
- * stored in blocks, by the block group shift once more here; we keep it.
+ * stored in blocks, by the block group shift once more here; we keep it
+ * unless pbm_fix_scan_shift is on (EXP-16).
  */
 static uint64
 pbm_scan_time_to_next(const PbmScanListElem *elem, PbmTraceScan *tr)
 {
 	PbmScan    *s = elem->scan;
-	const BlockNumber blocks_behind = PBM_GROUP_TO_FIRST_BLOCK(elem->blocks_behind);
+	/* EXP-16: pbm_fix_scan_shift drops the second shift (the value is already in blocks) */
+	const BlockNumber blocks_behind = pbm_fix_scan_shift ? elem->blocks_behind :
+		PBM_GROUP_TO_FIRST_BLOCK(elem->blocks_behind);
 	BlockNumber blocks_remaining;
 	PbmScanStats stats;
 	long		res;

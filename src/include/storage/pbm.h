@@ -41,6 +41,9 @@ extern PGDLLIMPORT bool pbm_evict_use_idx_scan;
 extern PGDLLIMPORT int pbm_idx_scan_num_counts;
 extern PGDLLIMPORT bool pbm_lru_if_not_requested;
 extern PGDLLIMPORT bool pbm_fix_trailing_units;
+extern PGDLLIMPORT bool pbm_fix_scan_shift;	/* EXP-16 */
+extern PGDLLIMPORT bool pbm_group_freq;	/* EXP-16 */
+extern PGDLLIMPORT int pbm_group_freq_half_life_s;	/* EXP-16 */
 extern PGDLLIMPORT bool pbm_empty_stack;
 extern PGDLLIMPORT int pbm_max_scans;
 extern PGDLLIMPORT int pbm_max_bg_segments;
