@@ -53,6 +53,12 @@ extern PGDLLIMPORT bool pbm_debug_trace;
 extern PGDLLIMPORT bool pbm_debug_events;
 extern PGDLLIMPORT int pbm_debug_events_every;
 extern PGDLLIMPORT bool pbm_debug_autopsy;	/* EXP-15, test version only */
+extern PGDLLIMPORT char *pbm_debug_trace_dir;	/* EXP-17, test version only */
+
+/* pbm.c: EXP-17 access trace, one 24-byte record per PinBufferForBlock call */
+struct SMgrRelationData;
+extern void pbm_trace_access(const struct SMgrRelationData *smgr, int forkNum,
+							 uint32 blockNum, bool found, bool has_strategy);
 
 /* pbm_autopsy.c: read-miss hook (called from BufferAlloc only) */
 struct buftag;

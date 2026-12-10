@@ -16,11 +16,16 @@
 #include <math.h>
 #include <time.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include "access/xact.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "port/pg_bitutils.h"
+#include "storage/ipc.h"
 #include "storage/pbm_internal.h"
+#include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/hsearch.h"
@@ -50,6 +55,7 @@ bool		pbm_debug_trace = false;
 bool		pbm_debug_events = false;
 int			pbm_debug_events_every = 10000;
 bool		pbm_debug_autopsy = false;	/* EXP-15 */
+char	   *pbm_debug_trace_dir = NULL;	/* EXP-17 */
 
 uint64		pbm_bg_naest_max_age_ns = 10 * UINT64CONST(1000000000);
 
@@ -851,4 +857,115 @@ pbm_validade_stats(PG_FUNCTION_ARGS)
 		}
 
 	return (Datum) 0;
+}
+
+
+/*
+ * EXP-17 (test only): per-process access trace for offline OPT.
+ *
+ * One 24-byte record per PinBufferForBlock call on a shared buffer, written
+ * to <pbm_debug_trace_dir>/<pid>.trc through a 1 MiB private buffer.  The
+ * buffer is flushed when full and at process exit; a crash may truncate the
+ * file (the offline tool drops the incomplete record).  Never changes any
+ * eviction decision.
+ */
+typedef struct PbmTraceRec
+{
+	uint64		ts_ns;			/* CLOCK_MONOTONIC */
+	uint32		dbOid;
+	uint32		relNumber;
+	uint32		blockNum;
+	uint8		forkNum;
+	uint8		found;
+	uint8		has_strategy;
+	uint8		pad;
+} PbmTraceRec;
+
+StaticAssertDecl(sizeof(PbmTraceRec) == 24, "PbmTraceRec must be 24 bytes");
+
+#define PBM_TRACE_BUF_BYTES (1024 * 1024)
+
+static int	pbm_trace_fd = -1;
+static int	pbm_trace_pid = 0;
+static bool pbm_trace_failed = false;
+static char *pbm_trace_buf = NULL;
+static Size pbm_trace_len = 0;
+
+static void
+pbm_trace_flush(void)
+{
+	Size		off = 0;
+
+	while (pbm_trace_fd >= 0 && off < pbm_trace_len)
+	{
+		ssize_t		n = write(pbm_trace_fd, pbm_trace_buf + off, pbm_trace_len - off);
+
+		if (n < 0)
+		{
+			pbm_trace_failed = true;
+			break;
+		}
+		off += n;
+	}
+	pbm_trace_len = 0;
+}
+
+static void
+pbm_trace_at_exit(int code, Datum arg)
+{
+	if (pbm_trace_pid == MyProcPid)
+	{
+		pbm_trace_flush();
+		if (pbm_trace_fd >= 0)
+			close(pbm_trace_fd);
+		pbm_trace_fd = -1;
+	}
+}
+
+void
+pbm_trace_access(const SMgrRelationData *smgr, int forkNum, uint32 blockNum,
+				 bool found, bool has_strategy)
+{
+	PbmTraceRec rec;
+	struct timespec ts;
+
+	if (pbm_trace_failed && pbm_trace_pid == MyProcPid)
+		return;
+
+	if (pbm_trace_pid != MyProcPid)
+	{
+		char		path[MAXPGPATH];
+
+		/* first access in this process (state may be inherited from fork) */
+		pbm_trace_pid = MyProcPid;
+		pbm_trace_fd = -1;
+		pbm_trace_len = 0;
+		pbm_trace_failed = false;
+		if (pbm_trace_buf == NULL)
+			pbm_trace_buf = malloc(PBM_TRACE_BUF_BYTES);
+		snprintf(path, sizeof(path), "%s/%d.trc", pbm_debug_trace_dir, MyProcPid);
+		if (pbm_trace_buf != NULL)
+			pbm_trace_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | PG_BINARY, 0600);
+		if (pbm_trace_fd < 0)
+		{
+			pbm_trace_failed = true;
+			return;
+		}
+		before_shmem_exit(pbm_trace_at_exit, 0);
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	rec.ts_ns = (uint64) ts.tv_sec * PBM_NS_PER_SEC + ts.tv_nsec;
+	rec.dbOid = smgr->smgr_rlocator.locator.dbOid;
+	rec.relNumber = smgr->smgr_rlocator.locator.relNumber;
+	rec.blockNum = blockNum;
+	rec.forkNum = (uint8) forkNum;
+	rec.found = found ? 1 : 0;
+	rec.has_strategy = has_strategy ? 1 : 0;
+	rec.pad = 0;
+
+	memcpy(pbm_trace_buf + pbm_trace_len, &rec, sizeof(rec));
+	pbm_trace_len += sizeof(rec);
+	if (pbm_trace_len + sizeof(rec) > PBM_TRACE_BUF_BYTES)
+		pbm_trace_flush();
 }

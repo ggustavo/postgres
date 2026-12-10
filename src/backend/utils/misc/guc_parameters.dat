@@ -2410,6 +2410,13 @@
   boot_val => 'false',
 },
 
+{ name => 'pbm_debug_trace_dir', type => 'string', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
+  short_desc => 'Directory for per-process buffer access traces (EXP-17, test only); empty disables.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_debug_trace_dir',
+  boot_val => '""',
+},
+
 { name => 'pbm_empty_stack', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
   short_desc => 'With PBM enabled, takes empty buffers from a stack before sampling (free list of the original).',
   long_desc => 'Has no effect when pbm_enabled is off.',

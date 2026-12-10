@@ -1260,6 +1260,11 @@ PinBufferForBlock(Relation rel,
 	if (pbm_enabled && persistence != RELPERSISTENCE_TEMP)
 		pbm_on_access(bufHdr);
 
+	/* EXP-17, test only: access trace for offline OPT */
+	if (unlikely(pbm_debug_trace_dir != NULL && pbm_debug_trace_dir[0] != '\0') &&
+		persistence != RELPERSISTENCE_TEMP)
+		pbm_trace_access(smgr, (int) forkNum, blockNum, *foundPtr, strategy != NULL);
+
 	if (*foundPtr)
 		TrackBufferHit(io_object, io_context, rel, persistence, smgr, forkNum, blockNum);
 
