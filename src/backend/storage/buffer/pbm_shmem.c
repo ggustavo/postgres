@@ -180,6 +180,9 @@ PbmShmemInit(void *arg)
 	pg_atomic_init_u64(&pbm->n_abort_cleanups, 0);
 	pg_atomic_init_u64(&pbm->ev_seq, 0);	/* EXP-08-PBM-VALIDADE T1 */
 	pg_atomic_init_u64(&pbm->n_trace_seen, 0);
+	pg_atomic_init_u64(&pbm->n_group_visits, 0);	/* EXP-16 */
+	pg_atomic_init_u64(&pbm->n_gf_decisions, 0);
+	pg_atomic_init_u64(&pbm->n_gf_ties, 0);
 	for (int i = 0; i < PBMV_NCOUNTERS + PBMV_T3_TOTAL; i++)
 		pg_atomic_init_u64(&pbm->val[i], 0);	/* EXP-08-PBM-VALIDADE */
 	pbm->nidxscans_used = 0;

@@ -13,6 +13,7 @@
  */
 #include "postgres.h"
 
+#include <math.h>
 #include <time.h>
 
 #include "access/xact.h"
@@ -96,6 +97,50 @@ pbm_init_block_group(PbmBlockGroup *bg)
 	/* the next access estimate starts invalid */
 	pg_atomic_init_u64(&bg->est_invalid_at, 0);
 	pg_atomic_init_u64(&bg->est_next_access, PBM_NOT_REQUESTED);
+	pg_atomic_init_u64(&bg->visit_last_ns, 0);	/* EXP-16 */
+	pg_atomic_init_u32(&bg->freq_bits, pbm_float_to_u32(0.0f));
+}
+
+/*
+ * EXP-16: count a visit of the block group at time 'now', if the last counted
+ * visit is at least PBM_GROUP_VISIT_GAP_NS old: freq = freq * 2^(-dt/half life) + 1.
+ * One query reading the whole group in a few milliseconds is one visit.  The
+ * backend that wins the compare-and-swap on visit_last_ns updates the
+ * frequency; a visit lost in a race is accepted.
+ */
+void
+pbm_group_visit(PbmBlockGroup *bg, uint64 now)
+{
+	uint64		last = pg_atomic_read_u64(&bg->visit_last_ns);
+	float		f;
+
+	if (last != 0 && (now <= last || now - last < PBM_GROUP_VISIT_GAP_NS))
+		return;
+	if (!pg_atomic_compare_exchange_u64(&bg->visit_last_ns, &last, now))
+		return;
+
+	f = pbm_u32_to_float(pg_atomic_read_u32(&bg->freq_bits));
+	if (last != 0)
+		f *= exp2f(-(float) ((double) (now - last) / (double) PBM_NS_PER_SEC /
+							 (double) pbm_group_freq_half_life_s));
+	pg_atomic_write_u32(&bg->freq_bits, pbm_float_to_u32(f + 1.0f));
+	pg_atomic_fetch_add_u64(&pbm->n_group_visits, 1);
+}
+
+/* EXP-16: frequency of the block group aged up to 'now' (0 if never visited) */
+float
+pbm_group_freq_aged(PbmBlockGroup *bg, uint64 now)
+{
+	uint64		last = pg_atomic_read_u64(&bg->visit_last_ns);
+	float		f;
+
+	if (last == 0)
+		return 0.0f;
+	f = pbm_u32_to_float(pg_atomic_read_u32(&bg->freq_bits));
+	if (now > last)
+		f *= exp2f(-(float) ((double) (now - last) / (double) PBM_NS_PER_SEC /
+							 (double) pbm_group_freq_half_life_s));
+	return f;
 }
 
 /*
@@ -223,6 +268,10 @@ pbm_on_new_buffer(BufferDesc *buf)
 	/* published last: samplers read it under the buffer header lock */
 	meta->bg = group;
 
+	/* EXP-16: a new page is an access to its group (the overflow group keeps no frequency) */
+	if (pbm_group_freq && group != &pbm->overflow_group)
+		pbm_group_visit(group, pbm_now_ns());
+
 	/* EXP-08-PBM-VALIDADE T1 */
 	PBM_EV("NB", "buf=%d tag=%u.%u.%u.%d.%u", buf->buf_id, rlocator.spcOid, rlocator.dbOid,
 		   rlocator.relNumber, (int) BufTagGetForkNum(&buf->tag), buf->tag.blockNum);
@@ -333,6 +382,10 @@ pbm_on_access(BufferDesc *buf)
 
 	PBM_EV_BEGIN();
 	now = pbm_now_ns();
+
+	/* EXP-16: meta->bg is stable, the caller holds a pin */
+	if (pbm_group_freq && meta->bg != NULL && meta->bg != &pbm->overflow_group)
+		pbm_group_visit(meta->bg, now);
 
 	SpinLockAcquire(&meta->slock);
 	pbm_buffer_access_update(&meta->nrecent_accesses, &meta->avg_recent_inter_access,
@@ -582,6 +635,9 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "empty_stack_size", pg_atomic_read_u32(&pbm->nempty));
 
 	pbm_stats_row(rsinfo, "abort_cleanups", pg_atomic_read_u64(&pbm->n_abort_cleanups));
+	pbm_stats_row(rsinfo, "group_visits", pg_atomic_read_u64(&pbm->n_group_visits));	/* EXP-16 */
+	pbm_stats_row(rsinfo, "group_freq_decisions", pg_atomic_read_u64(&pbm->n_gf_decisions));
+	pbm_stats_row(rsinfo, "group_freq_ties", pg_atomic_read_u64(&pbm->n_gf_ties));
 
 	SpinLockAcquire(&pbm->victim_lock);
 	nidx = pbm->nvictims;

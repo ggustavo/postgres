@@ -29,6 +29,7 @@ typedef struct PbmSample
 	uint64		next_access_time;	/* time to next access (not an instant) */
 	uint64		last_access;
 	uint8		aut_cls;		/* EXP-15: class of the estimate (test only) */
+	float		gfreq;			/* EXP-16: aged group frequency (not requested samples only) */
 } PbmSample;
 
 /* EXP-15 (test only): class and predicted time of the victim being returned */
@@ -481,9 +482,22 @@ bh_bufsamp_cmp(const PbmSample *a, const PbmSample *b)
 	if (a->next_access_time > b->next_access_time)
 		return true;
 
-	/* if equal (usually: both not requested) evict the one accessed earlier (LRU) */
 	if (a->next_access_time == b->next_access_time)
+	{
+		/* EXP-16: both not requested, the one of the group used least goes first */
+		if (pbm_group_freq && a->next_access_time == PBM_NOT_REQUESTED)
+		{
+			if (a->gfreq != b->gfreq)
+			{
+				pg_atomic_fetch_add_u64(&pbm->n_gf_decisions, 1);
+				return (a->gfreq < b->gfreq);
+			}
+			pg_atomic_fetch_add_u64(&pbm->n_gf_ties, 1);
+		}
+
+		/* if equal (usually: both not requested) evict the one accessed earlier (LRU) */
 		return (a->last_access < b->last_access);
+	}
 
 	/* `b` is further away */
 	return false;
@@ -736,6 +750,8 @@ pbm_evict_sample(uint64 *buf_state)
 		samples[n_selected].next_access_time = next_access;
 		samples[n_selected].last_access = last_access;
 		samples[n_selected].aut_cls = aut_cls;
+		samples[n_selected].gfreq = (pbm_group_freq && next_access == PBM_NOT_REQUESTED) ?
+			pbm_group_freq_aged(bgdata, now) : 0.0f;
 		n_selected++;
 	}
 

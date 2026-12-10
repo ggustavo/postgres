@@ -69,6 +69,9 @@
 /* "Not requested" = infinite time to next access (original AccessTimeNotRequested) */
 #define PBM_NOT_REQUESTED			PG_UINT64_MAX
 
+/* EXP-16: minimum time between two counted visits of a block group */
+#define PBM_GROUP_VISIT_GAP_NS		PBM_NS_PER_SEC
+
 #define PBM_NS_PER_US				UINT64CONST(1000)
 #define PBM_NS_PER_MS				(UINT64CONST(1000) * PBM_NS_PER_US)
 #define PBM_NS_PER_SEC				(UINT64CONST(1000) * PBM_NS_PER_MS)
@@ -166,6 +169,15 @@ typedef struct PbmBlockGroup
 	/* cached estimate of the next access time */
 	pg_atomic_uint64 est_next_access;
 	pg_atomic_uint64 est_invalid_at;
+
+	/*
+	 * EXP-16: access frequency of the group, aged with a half life.  It
+	 * lives as long as the group segment (segments are never freed), so it
+	 * survives the eviction of all the pages of the group.  visit_last_ns = 0
+	 * means no visit yet; freq_bits is a float (pbm_float_to_u32).
+	 */
+	pg_atomic_uint64 visit_last_ns;
+	pg_atomic_uint32 freq_bits;
 } PbmBlockGroup;
 
 /* Key of the block group map: one entry = one segment of 256 groups */
@@ -417,6 +429,9 @@ typedef struct PbmShared
 	pg_atomic_uint64 n_stack_pushed;
 	pg_atomic_uint64 n_stack_stale;		/* stacked buffers found pinned/reused */
 	pg_atomic_uint64 n_abort_cleanups;	/* scans dropped by an aborted transaction */
+	pg_atomic_uint64 n_group_visits;	/* EXP-16: group visits counted */
+	pg_atomic_uint64 n_gf_decisions;	/* EXP-16: comparisons decided by the group frequency */
+	pg_atomic_uint64 n_gf_ties;			/* EXP-16: equal frequencies, decided by LRU */
 	pg_atomic_uint64 n_trace_seen;		/* eviction decisions seen by the thinning of pbm_debug_trace */
 	int32		nidxscans_used;			/* idxscan_pool_lock */
 
@@ -524,6 +539,8 @@ pbm_scan_stats_write(PbmScan *scan, PbmScanStats s)
 /* pbm.c */
 extern uint64 pbm_now_ns(void);
 extern void pbm_init_block_group(PbmBlockGroup *bg);
+extern void pbm_group_visit(PbmBlockGroup *bg, uint64 now);
+extern float pbm_group_freq_aged(PbmBlockGroup *bg, uint64 now);
 extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
 
 /* access frequency statistics of a buffer, as read by the estimate (trace) */
