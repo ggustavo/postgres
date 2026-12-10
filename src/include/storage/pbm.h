@@ -49,6 +49,11 @@ extern PGDLLIMPORT int pbm_max_concurrent_idx_scans;
 extern PGDLLIMPORT bool pbm_debug_trace;
 extern PGDLLIMPORT bool pbm_debug_events;
 extern PGDLLIMPORT int pbm_debug_events_every;
+extern PGDLLIMPORT bool pbm_debug_autopsy;	/* EXP-15, test version only */
+
+/* pbm_autopsy.c: read-miss hook (called from BufferAlloc only) */
+struct buftag;
+extern void pbm_autopsy_miss(const struct buftag *tag);
 
 /* Derived from pbm_bg_naest_max_age_s by the GUC assign hook */
 extern PGDLLIMPORT uint64 pbm_bg_naest_max_age_ns;

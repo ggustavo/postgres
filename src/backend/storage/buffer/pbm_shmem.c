@@ -29,6 +29,7 @@ PbmScanListElem *pbm_elems = NULL;
 char	   *pbm_idxscans = NULL;
 HTAB	   *pbm_bg_map = NULL;
 HTAB	   *pbm_idxrel_map = NULL;
+PbmAutopsy *pbm_aut = NULL;
 
 static void PbmShmemRequest(void *arg);
 static void PbmShmemInit(void *arg);
@@ -68,6 +69,13 @@ PbmShmemRequest(void *arg)
 						   .size = (Size) NBuffers * sizeof(int32),
 						   .alignment = 64,
 						   .ptr = (void **) &pbm_empty_ids);
+
+	if (pbm_debug_autopsy)		/* EXP-15, test only */
+		ShmemRequestStruct(.name = "PBM Autopsy",
+						   .size = offsetof(PbmAutopsy, ghost) +
+						   (Size) PBM_AUT_GHOST_N * sizeof(PbmGhostEntry),
+						   .alignment = 64,
+						   .ptr = (void **) &pbm_aut);
 
 	ShmemRequestStruct(.name = "PBM Scans",
 					   .size = (Size) pbm_max_scans * sizeof(PbmScan),
@@ -109,6 +117,10 @@ PbmShmemInit(void *arg)
 		return;
 
 	memset(pbm, 0, sizeof(PbmShared));
+
+	if (pbm_debug_autopsy)		/* EXP-15, test only */
+		memset(pbm_aut, 0, offsetof(PbmAutopsy, ghost) +
+			   (Size) PBM_AUT_GHOST_N * sizeof(PbmGhostEntry));
 
 	/* Record the start time; the PBM clock counts from here */
 	clock_gettime(CLOCK_MONOTONIC, &ts);

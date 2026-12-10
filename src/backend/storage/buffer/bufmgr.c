@@ -2361,7 +2361,11 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
 	if (pbm_enabled)
+	{
 		pbm_on_new_buffer(victim_buf_hdr);
+		if (unlikely(pbm_debug_autopsy))	/* EXP-15, test only */
+			pbm_autopsy_miss(&newTag);
+	}
 
 	LWLockRelease(newPartitionLock);
 

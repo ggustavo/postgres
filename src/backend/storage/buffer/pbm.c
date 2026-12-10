@@ -45,6 +45,7 @@ int			pbm_max_concurrent_idx_scans = 1024;
 bool		pbm_debug_trace = false;
 bool		pbm_debug_events = false;
 int			pbm_debug_events_every = 10000;
+bool		pbm_debug_autopsy = false;	/* EXP-15 */
 
 uint64		pbm_bg_naest_max_age_ns = 10 * UINT64CONST(1000000000);
 
@@ -606,6 +607,9 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "index_relation_overflows", pg_atomic_read_u64(&pbm->n_idxrel_overflow));
 	pbm_stats_row(rsinfo, "index_relations_used",
 				  pbm_idxrel_map ? hash_get_num_entries(pbm_idxrel_map) : 0);
+
+	if (pbm_debug_autopsy)		/* EXP-15 */
+		pbm_autopsy_stats(rsinfo);
 
 	return (Datum) 0;
 }

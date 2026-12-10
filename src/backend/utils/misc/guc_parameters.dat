@@ -2380,6 +2380,13 @@
   assign_hook => 'assign_pbm_bg_naest_max_age',
 },
 
+{ name => 'pbm_debug_autopsy', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
+  short_desc => 'Counts why evicted pages are read again (ghost memory of 64 MB; EXP-15, test only).',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_debug_autopsy',
+  boot_val => 'false',
+},
+
 { name => 'pbm_debug_events', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Writes the inputs and the state of the PBM to pbm_events.txt (test of the port, T1).',
   flags => 'GUC_NOT_IN_SAMPLE',

@@ -28,7 +28,42 @@ typedef struct PbmSample
 	BufferTag	tag;			/* its tag when it was sampled */
 	uint64		next_access_time;	/* time to next access (not an instant) */
 	uint64		last_access;
+	uint8		aut_cls;		/* EXP-15: class of the estimate (test only) */
 } PbmSample;
+
+/* EXP-15 (test only): class and predicted time of the victim being returned */
+static uint8 pbm_aut_cls = PBM_AUT_RND;
+static uint64 pbm_aut_pred = PBM_NOT_REQUESTED;
+
+/* Which estimate gave the smallest time (same combination as the sampling) */
+static uint8
+pbm_aut_classify(bool requested_seq, uint64 t_seq, bool requested_idx, uint64 t_idx,
+				 bool use_freq, uint64 t_freq, bool has_trailing, uint64 t_trail)
+{
+	uint8		cls = PBM_AUT_NR;
+	uint64		best = INT64_MAX;
+
+	if (requested_seq)
+	{
+		cls = PBM_AUT_SEQ;
+		best = t_seq;
+	}
+	if (requested_idx && t_idx < best)
+	{
+		cls = PBM_AUT_IDX;
+		best = t_idx;
+	}
+	if (use_freq && t_freq < best)
+	{
+		cls = PBM_AUT_FREQ;
+		best = t_freq;
+	}
+	if (has_trailing && t_trail < best)
+		cls = PBM_AUT_TRAIL;
+	if (cls == PBM_AUT_NR && (requested_idx || has_trailing))
+		cls = requested_idx ? PBM_AUT_IDX : PBM_AUT_TRAIL;	/* equal to INT64_MAX */
+	return cls;
+}
 
 /*
  * Trace of the eviction decisions (pbm_debug_trace, only for the replica test
@@ -394,6 +429,8 @@ pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *except)
 		{
 			vics[nvics].buf_id = ids[i];
 			vics[nvics].tag = b->tag;
+			vics[nvics].aut_cls = PBM_AUT_RND;
+			vics[nvics].aut_pred = PBM_NOT_REQUESTED;
 			nvics++;
 		}
 		UnlockBufHdr(b);
@@ -423,6 +460,8 @@ pbm_stack_get(uint64 *buf_state)
 			pbm_trace_stack("P", v.buf_id, &v.tag, ok ? "ok" : "stale");
 		if (ok)
 		{
+			pbm_aut_cls = v.aut_cls;
+			pbm_aut_pred = v.aut_pred;
 			pbm_count(&pbm->n_ev_stack, 1);
 			return buf;
 		}
@@ -545,6 +584,7 @@ pbm_evict_sample(uint64 *buf_state)
 		bool		requested_idx = false;
 		bool		requested_seq = false;
 		bool		has_trailing;
+		uint8		aut_cls = PBM_AUT_NR;
 		int			naccesses;
 		uint64		bg_next_consumption;
 		uint64		idx_next_consumption;
@@ -653,6 +693,13 @@ pbm_evict_sample(uint64 *buf_state)
 		if (!requested)
 			next_access = PBM_NOT_REQUESTED;
 
+		if (unlikely(pbm_debug_autopsy) && requested)	/* EXP-15 */
+			aut_cls = pbm_aut_classify(requested_seq, bg_next_consumption,
+									   requested_idx, idx_next_consumption,
+									   pbm_evict_use_freq && naccesses > 1,
+									   buffer_est_inter_access, has_trailing,
+									   pbm_fix_trailing_units ? trailing - now : trailing);
+
 		if (pbm_tracing)
 			pbm_trace_sample(now, buf, &tag, &snap, trailing,
 							 bg_next_consumption, requested_seq,
@@ -670,6 +717,8 @@ pbm_evict_sample(uint64 *buf_state)
 			{
 				if (pbm_evict_whole_group)
 					pbm_evict_rest_of_group(bgdata, buf);
+				pbm_aut_cls = PBM_AUT_NR;	/* EXP-15 */
+				pbm_aut_pred = PBM_NOT_REQUESTED;
 				pbm_count(&pbm->n_samples, n_drawn);
 				pbm_count(&pbm->n_ev_not_requested, 1);
 				if (pbm_tracing)
@@ -686,6 +735,7 @@ pbm_evict_sample(uint64 *buf_state)
 		samples[n_selected].tag = tag;
 		samples[n_selected].next_access_time = next_access;
 		samples[n_selected].last_access = last_access;
+		samples[n_selected].aut_cls = aut_cls;
 		n_selected++;
 	}
 
@@ -722,6 +772,8 @@ pbm_evict_sample(uint64 *buf_state)
 
 				if (pbm_evict_whole_group)
 					pbm_evict_rest_of_group(bg, buf);
+				pbm_aut_cls = samples[0].aut_cls;	/* EXP-15 */
+				pbm_aut_pred = samples[0].next_access_time;
 				pbm_count(&pbm->n_samples, n_drawn);
 				pbm_count(&pbm->n_ev_best, 1);
 				if (pbm_tracing)
@@ -739,6 +791,8 @@ pbm_evict_sample(uint64 *buf_state)
 
 				v.buf_id = buf->buf_id;
 				v.tag = samples[0].tag;
+				v.aut_cls = samples[0].aut_cls;
+				v.aut_pred = samples[0].next_access_time;
 				pbm_stack_push(&v, 1);
 			}
 		}
@@ -763,8 +817,27 @@ pbm_evict_sample(uint64 *buf_state)
  * else a random unpinned buffer.  The buffer is returned pinned, but not yet
  * tracked: the caller calls TrackNewBufferPin().
  */
+static BufferDesc *pbm_get_victim_inner(uint64 *buf_state);
+
 BufferDesc *
 pbm_get_victim(uint64 *buf_state)
+{
+	BufferDesc *buf;
+
+	if (likely(!pbm_debug_autopsy))
+		return pbm_get_victim_inner(buf_state);
+
+	/* EXP-15 (test only): remember the page of the victim and why it was chosen */
+	pbm_aut_cls = PBM_AUT_RND;
+	pbm_aut_pred = PBM_NOT_REQUESTED;
+	buf = pbm_get_victim_inner(buf_state);
+	if (buf != NULL && (*buf_state & BM_TAG_VALID))
+		pbm_autopsy_evict(&buf->tag, pbm_aut_cls, pbm_aut_pred);
+	return buf;
+}
+
+static BufferDesc *
+pbm_get_victim_inner(uint64 *buf_state)
 {
 	BufferDesc *buf;
 	int64		pinned_streak = 0;

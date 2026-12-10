@@ -303,7 +303,64 @@ typedef struct PbmVictim
 {
 	int32		buf_id;
 	BufferTag	tag;
+	uint8		aut_cls;		/* EXP-15: class of the eviction (test only) */
+	uint64		aut_pred;		/* EXP-15: predicted time to next access */
 } PbmVictim;
+
+/*-------------------------------------------------------------------------
+ * EXP-15 autopsy (test version only, pbm_debug_autopsy): ghost memory of the
+ * evicted pages and counters of what happens when they are read again.  Read
+ * nothing a decision uses; nothing is allocated or executed with the GUC off.
+ *-------------------------------------------------------------------------
+ */
+#define PBM_AUT_NR		0		/* not requested */
+#define PBM_AUT_SEQ		1		/* requested; min time from a table/bitmap scan */
+#define PBM_AUT_IDX		2		/* requested; min time from an index scan */
+#define PBM_AUT_TRAIL	3		/* requested by the trailing marker */
+#define PBM_AUT_RND		4		/* random choice, or not classified (group/stack) */
+#define PBM_AUT_FREQ	5		/* requested; min time from access frequency */
+#define PBM_AUT_NCLASS	6
+
+#define PBM_AUT_GHOST_BITS		22
+#define PBM_AUT_GHOST_N			(1U << PBM_AUT_GHOST_BITS)
+#define PBM_AUT_NRELS			8
+
+typedef struct PbmGhostEntry	/* 16 bytes */
+{
+	uint32		check;			/* BufTableHashCode of the tag */
+	uint32		evict_ms;		/* time of the eviction (ms, wraps) */
+	uint32		pred_ms;		/* predicted time to next access (ms, saturated) */
+	uint32		cls;			/* PBM_AUT_*, plus 0x100 when valid */
+} PbmGhostEntry;
+
+typedef enum PbmAutCounter
+{
+	AUT_CALLS,					/* misses seen (calls from BufferAlloc) */
+	AUT_MISS_FIRST,				/* no ghost entry: first read or lost entry */
+	AUT_GHOST_OVERWRITTEN,
+	AUT_EVICT,					/* + class: evictions recorded */
+	AUT_REREAD = AUT_EVICT + PBM_AUT_NCLASS,	/* + class */
+	AUT_EARLY = AUT_REREAD + PBM_AUT_NCLASS,	/* + class (not used for nr, rnd) */
+	AUT_NR_LT1S = AUT_EARLY + PBM_AUT_NCLASS,
+	AUT_NR_1TO10S,
+	AUT_NR_10TO60S,
+	AUT_NR_GE60S,
+	AUT_NCOUNTERS
+} PbmAutCounter;
+
+typedef struct PbmAutopsy
+{
+	pg_atomic_uint64 c[AUT_NCOUNTERS];
+	pg_atomic_uint32 rel_number[PBM_AUT_NRELS];	/* 0 = slot free */
+	pg_atomic_uint64 rel_miss[PBM_AUT_NRELS];
+	pg_atomic_uint64 rel_reread_nr[PBM_AUT_NRELS];
+	PbmGhostEntry ghost[FLEXIBLE_ARRAY_MEMBER];
+} PbmAutopsy;
+
+extern PGDLLIMPORT PbmAutopsy *pbm_aut;
+extern void pbm_autopsy_evict(const BufferTag *tag, uint8 cls, uint64 pred_ns);
+struct ReturnSetInfo;
+extern void pbm_autopsy_stats(struct ReturnSetInfo *rsinfo);
 
 /*-------------------------------------------------------------------------
  * Main shared structure
