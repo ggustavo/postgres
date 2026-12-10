@@ -17,6 +17,7 @@
  */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "funcapi.h"
 #include "storage/pbm_internal.h"
 #include "utils/builtins.h"
@@ -86,7 +87,7 @@ pbm_autopsy_miss(const struct buftag *tagp)
 	aut_add(AUT_CALLS, 1);
 
 	/* per relation: the first PBM_AUT_NRELS relations seen */
-	for (int i = 0; i < PBM_AUT_NRELS; i++)
+	for (int i = 0; i < PBM_AUT_NRELS && tag->relNumber >= FirstNormalObjectId; i++)
 	{
 		uint32		cur = pg_atomic_read_u32(&pbm_aut->rel_number[i]);
 

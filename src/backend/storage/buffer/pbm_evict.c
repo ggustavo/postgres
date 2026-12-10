@@ -396,7 +396,8 @@ pbm_stack_pop(PbmVictim *v)
  * order is header lock, then group lock, so they cannot be nested).
  */
 static void
-pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *except)
+pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *except,
+						uint8 aut_cls, uint64 aut_pred)
 {
 	int32		ids[PBM_GROUP_NBLOCKS];
 	PbmVictim	vics[PBM_GROUP_NBLOCKS];
@@ -430,8 +431,10 @@ pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *except)
 		{
 			vics[nvics].buf_id = ids[i];
 			vics[nvics].tag = b->tag;
-			vics[nvics].aut_cls = PBM_AUT_RND;
-			vics[nvics].aut_pred = PBM_NOT_REQUESTED;
+			/* EXP-16 (test only): the pages of the group get the class and the
+			 * prediction of the main victim */
+			vics[nvics].aut_cls = aut_cls;
+			vics[nvics].aut_pred = aut_pred;
 			nvics++;
 		}
 		UnlockBufHdr(b);
@@ -730,7 +733,7 @@ pbm_evict_sample(uint64 *buf_state)
 			if (pbm_try_pin(buf, &tag, buf_state))
 			{
 				if (pbm_evict_whole_group)
-					pbm_evict_rest_of_group(bgdata, buf);
+					pbm_evict_rest_of_group(bgdata, buf, PBM_AUT_NR, PBM_NOT_REQUESTED);
 				pbm_aut_cls = PBM_AUT_NR;	/* EXP-15 */
 				pbm_aut_pred = PBM_NOT_REQUESTED;
 				pbm_count(&pbm->n_samples, n_drawn);
@@ -787,7 +790,8 @@ pbm_evict_sample(uint64 *buf_state)
 				*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
 
 				if (pbm_evict_whole_group)
-					pbm_evict_rest_of_group(bg, buf);
+					pbm_evict_rest_of_group(bg, buf, samples[0].aut_cls,
+											samples[0].next_access_time);
 				pbm_aut_cls = samples[0].aut_cls;	/* EXP-15 */
 				pbm_aut_pred = samples[0].next_access_time;
 				pbm_count(&pbm->n_samples, n_drawn);
@@ -800,7 +804,8 @@ pbm_evict_sample(uint64 *buf_state)
 			/* not the last victim: stack it (or its group), no pin needed */
 			UnlockBufHdr(buf);
 			if (pbm_evict_whole_group)
-				pbm_evict_rest_of_group(bg, NULL);
+				pbm_evict_rest_of_group(bg, NULL, samples[0].aut_cls,
+										samples[0].next_access_time);
 			else
 			{
 				PbmVictim	v;
