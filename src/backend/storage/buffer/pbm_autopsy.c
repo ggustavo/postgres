@@ -67,7 +67,7 @@ pbm_autopsy_evict(const BufferTag *tag, uint8 cls, uint64 pred_ns)
 	e->pred_ms = (pred_ns == PBM_NOT_REQUESTED || pred_ns / 1000000 >= PG_UINT32_MAX) ?
 		PG_UINT32_MAX : aut_ms(pred_ns);
 	e->cls = cls | PBM_AUT_VALID;
-	aut_add((PbmAutCounter) (AUT_EVICT + cls), 1);
+	aut_add((PbmAutCounter) (AUT_EVICT + (cls & PBM_AUT_CLSMASK)), 1);
 }
 
 /* A read miss in BufferAlloc (not a relation extension) */
@@ -121,10 +121,12 @@ pbm_autopsy_miss(const struct buftag *tagp)
 	else
 	{
 		uint32		cls = e->cls & 0xff;
+		bool		grp = (cls & PBM_AUT_GROUPREST) != 0;	/* EXP-18 */
 		uint32		since = aut_ms(pbm_now_ns()) - e->evict_ms;
 		uint32		pred = e->pred_ms;
 
 		e->cls = 0;
+		cls &= PBM_AUT_CLSMASK;
 		if (cls >= PBM_AUT_NCLASS)
 			cls = PBM_AUT_RND;
 		aut_add((PbmAutCounter) (AUT_REREAD + cls), 1);

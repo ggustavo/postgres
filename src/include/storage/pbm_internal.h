@@ -332,6 +332,8 @@ typedef struct PbmVictim
 #define PBM_AUT_RND		4		/* random choice, or not classified (group/stack) */
 #define PBM_AUT_FREQ	5		/* requested; min time from access frequency */
 #define PBM_AUT_NCLASS	6
+#define PBM_AUT_GROUPREST	0x40	/* EXP-18: taken along with the group, not chosen */
+#define PBM_AUT_CLSMASK		0x3f
 
 #define PBM_AUT_GHOST_BITS		22
 #define PBM_AUT_GHOST_N			(1U << PBM_AUT_GHOST_BITS)

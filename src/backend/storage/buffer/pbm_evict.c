@@ -433,7 +433,7 @@ pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *except,
 			vics[nvics].tag = b->tag;
 			/* EXP-16 (test only): the pages of the group get the class and the
 			 * prediction of the main victim */
-			vics[nvics].aut_cls = aut_cls;
+			vics[nvics].aut_cls = aut_cls | PBM_AUT_GROUPREST;	/* EXP-18 */
 			vics[nvics].aut_pred = aut_pred;
 			nvics++;
 		}
