@@ -53,6 +53,7 @@ extern PGDLLIMPORT bool pbm_debug_trace;
 extern PGDLLIMPORT bool pbm_debug_events;
 extern PGDLLIMPORT int pbm_debug_events_every;
 extern PGDLLIMPORT bool pbm_debug_autopsy;	/* EXP-15, test version only */
+extern PGDLLIMPORT uint8 pbm_aut_last_miss;	/* EXP-18 */
 extern PGDLLIMPORT char *pbm_debug_trace_dir;	/* EXP-17, test version only */
 
 /* pbm.c: EXP-17 access trace, one 24-byte record per PinBufferForBlock call */

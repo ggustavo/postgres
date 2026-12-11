@@ -56,6 +56,7 @@ bool		pbm_debug_events = false;
 int			pbm_debug_events_every = 10000;
 bool		pbm_debug_autopsy = false;	/* EXP-15 */
 char	   *pbm_debug_trace_dir = NULL;	/* EXP-17 */
+uint8		pbm_aut_last_miss = 0;		/* EXP-18 */
 
 uint64		pbm_bg_naest_max_age_ns = 10 * UINT64CONST(1000000000);
 
@@ -962,7 +963,8 @@ pbm_trace_access(const SMgrRelationData *smgr, int forkNum, uint32 blockNum,
 	rec.forkNum = (uint8) forkNum;
 	rec.found = found ? 1 : 0;
 	rec.has_strategy = has_strategy ? 1 : 0;
-	rec.pad = 0;
+	rec.pad = pbm_aut_last_miss;	/* EXP-18: autopsy miss code, 0 on a hit */
+	pbm_aut_last_miss = 0;
 
 	memcpy(pbm_trace_buf + pbm_trace_len, &rec, sizeof(rec));
 	pbm_trace_len += sizeof(rec);

@@ -116,6 +116,7 @@ pbm_autopsy_miss(const struct buftag *tagp)
 	if (!found)
 	{
 		aut_add(AUT_MISS_FIRST, 1);
+		pbm_aut_last_miss = 0x80 | 7;	/* EXP-18: no ghost */
 		return;
 	}
 	else
@@ -124,6 +125,7 @@ pbm_autopsy_miss(const struct buftag *tagp)
 		bool		grp = (cls & PBM_AUT_GROUPREST) != 0;	/* EXP-18 */
 		uint32		since = aut_ms(pbm_now_ns()) - e->evict_ms;
 		uint32		pred = e->pred_ms;
+		bool		early = false;
 
 		e->cls = 0;
 		cls &= PBM_AUT_CLSMASK;
@@ -145,7 +147,18 @@ pbm_autopsy_miss(const struct buftag *tagp)
 				aut_add(AUT_NR_GE60S, 1);
 		}
 		else if (cls != PBM_AUT_RND && since < pred)
+		{
 			aut_add((PbmAutCounter) (AUT_EARLY + cls), 1);
+			early = true;
+		}
+
+		/*
+		 * EXP-18: miss code for the access trace (see pbm_trace_access):
+		 * bits 0-2 class, 3 early, 4 group, 5-6 time since the eviction.
+		 */
+		pbm_aut_last_miss = 0x80 | (uint8) cls | (early ? 0x08 : 0) |
+			(grp ? 0x10 : 0) |
+			(since < 1000 ? 0 : since < 10000 ? 0x20 : since < 60000 ? 0x40 : 0x60);
 	}
 }
 
