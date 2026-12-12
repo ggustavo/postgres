@@ -26,6 +26,10 @@
  * says that region was too small: with pbm_janus_adapt the target moves
  * towards it.
  *
+ * Background writer: with pbm_janus_bgw_align it runs the same rule ahead of
+ * the hand and writes only the page the rule would evict in each window, so it
+ * does not clean pages that are not about to leave.
+ *
  * Nothing here is allocated or called with pbm_janus off.
  *
  * src/backend/storage/buffer/pbm_janus.c
@@ -322,6 +326,53 @@ janus_best(const JanusCand *cands, int n, bool clean_only)
 			best = i;
 	}
 	return best;
+}
+
+/* Window of the background writer, built from the buffers ahead of the hand */
+static JanusCand bgw_window[PBM_JANUS_MAX_WINDOW];
+static int	bgw_n = 0;
+
+/* The background writer moved back to the hand: forget the window */
+void
+pbm_janus_bgw_reset(void)
+{
+	bgw_n = 0;
+}
+
+/*
+ * The next buffer ahead of the hand.  When it completes a window of candidates,
+ * return the one the rule of the point region would evict, else -1.  The
+ * deferral of a dirty page is taken into account but left to the eviction.
+ */
+int
+pbm_janus_bgw_feed(int buf_id)
+{
+	BufferDesc *buf = GetBufferDescriptor(buf_id);
+	uint64		state;
+	int			best;
+
+	if (janus_is_s[buf_id])
+		return -1;
+	state = pg_atomic_read_u64(&buf->state);
+	if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
+		BUF_STATE_GET_USAGECOUNT(state) != 0)
+		return -1;
+
+	janus_cand_init(&bgw_window[bgw_n++], buf, state, pbm_now_ns());
+	if (bgw_n < pbm_janus_window)
+		return -1;
+
+	best = janus_best(bgw_window, bgw_n, false);
+	if (pbm_janus_dirty_defer && bgw_window[best].dirty &&
+		!bgw_window[best].deferred)
+	{
+		int			clean = janus_best(bgw_window, bgw_n, true);
+
+		if (clean >= 0)
+			best = clean;
+	}
+	bgw_n = 0;
+	return bgw_window[best].buf->buf_id;
 }
 
 /* Under pbm_debug_trace: one line per choice, checked by the test T1/T4 */

@@ -2526,6 +2526,13 @@
   boot_val => 'true',
 },
 
+{ name => 'pbm_janus_bgw_align', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Makes the background writer clean the pages JANUS will evict next.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_bgw_align',
+  boot_val => 'true',
+},
+
 { name => 'pbm_janus_demote', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Moves a JANUS scan page hit with no registered scan on its block group to the point region.',
   flags => 'GUC_NOT_IN_SAMPLE',

@@ -3984,6 +3984,8 @@ BgBufferSync(WritebackContext *wb_context)
 	long		new_strategy_delta;
 	uint32		new_recent_alloc;
 
+	bool		aligned = pbm_janus_on() && pbm_janus_bgw_align;	/* EXP-20 */
+
 	/*
 	 * Find out where the clock-sweep currently is, and how many buffer
 	 * allocations have happened since our last call.
@@ -4059,6 +4061,8 @@ BgBufferSync(WritebackContext *wb_context)
 			next_to_clean = strategy_buf_id;
 			next_passes = strategy_passes;
 			bufs_to_lap = NBuffers;
+			if (aligned)
+				pbm_janus_bgw_reset();
 		}
 	}
 	else
@@ -4075,6 +4079,8 @@ BgBufferSync(WritebackContext *wb_context)
 		next_to_clean = strategy_buf_id;
 		next_passes = strategy_passes;
 		bufs_to_lap = NBuffers;
+		if (aligned)
+			pbm_janus_bgw_reset();
 	}
 
 	/* Update saved info for next time */
@@ -4163,8 +4169,26 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Execute the LRU scan */
 	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
 	{
-		int			sync_state = SyncOneBuffer(next_to_clean, true,
-											   wb_context);
+		int			sync_state = 0;
+
+		if (!aligned)
+			sync_state = SyncOneBuffer(next_to_clean, true, wb_context);
+		else
+		{
+			/*
+			 * EXP-20: of each window of candidates only the next victim is
+			 * written, and the window counts as one reusable buffer.
+			 */
+			int			pick = pbm_janus_bgw_feed(next_to_clean);
+
+			if (pick >= 0)
+			{
+				sync_state = SyncOneBuffer(pick, true, wb_context) |
+					BUF_REUSABLE;
+				if (sync_state & BUF_WRITTEN)
+					pg_atomic_fetch_add_u64(&pbm->janus_aligned_cleans, 1);
+			}
+		}
 
 		if (++next_to_clean >= NBuffers)
 		{
@@ -4264,10 +4288,11 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	/*
 	 * With PBM every unpinned buffer counts as reusable, as in the original
 	 * (p4 bufmgr.c:2595-2602); otherwise only those with usage_count 0, as in
-	 * the CLOCK.
+	 * the CLOCK.  EXP-20: JANUS keeps usage_count in its point region, as
+	 * the CLOCK does.
 	 */
 	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-		(pbm_enabled || BUF_STATE_GET_USAGECOUNT(buf_state) == 0))
+		((pbm_enabled && !pbm_janus) || BUF_STATE_GET_USAGECOUNT(buf_state) == 0))
 	{
 		result |= BUF_REUSABLE;
 	}

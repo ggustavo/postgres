@@ -53,6 +53,7 @@ int			pbm_janus_window = 16;
 bool		pbm_janus_dirty_defer = true;
 int			pbm_janus_target_pct = 10;
 bool		pbm_janus_adapt = true;
+bool		pbm_janus_bgw_align = true;
 double		pbm_janus_scan_weight = 0.25;
 int			pbm_max_scans = 1024;
 int			pbm_max_bg_segments = 4096;
@@ -698,6 +699,7 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "janus_evictions_s", pg_atomic_read_u64(&pbm->janus_evict_count[1]));
 	pbm_stats_row(rsinfo, "janus_evictions_p", pg_atomic_read_u64(&pbm->janus_evict_count[0]));
 	pbm_stats_row(rsinfo, "janus_deferrals", pg_atomic_read_u64(&pbm->janus_deferrals));
+	pbm_stats_row(rsinfo, "janus_aligned_cleans", pg_atomic_read_u64(&pbm->janus_aligned_cleans));
 	pbm_stats_row(rsinfo, "janus_fallbacks", pg_atomic_read_u64(&pbm->janus_fallbacks));
 
 	SpinLockAcquire(&pbm->victim_lock);

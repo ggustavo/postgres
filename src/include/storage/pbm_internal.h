@@ -467,6 +467,7 @@ typedef struct PbmShared
 	pg_atomic_uint64 janus_ghost_hits[2];	/* by region */
 	pg_atomic_uint64 janus_evict_count[2];	/* by region: 0 = P, 1 = S */
 	pg_atomic_uint64 janus_deferrals;
+	pg_atomic_uint64 janus_aligned_cleans;	/* writes of the aligned bgwriter */
 	pg_atomic_uint64 janus_fallbacks;	/* neither region had a victim */
 
 	/* victim stack */
@@ -563,6 +564,8 @@ extern void pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode);
 extern void pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
 extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
+extern void pbm_janus_bgw_reset(void);
+extern int	pbm_janus_bgw_feed(int buf_id);
 extern uint64 pbm_janus_target_x16(void);
 
 /* pbm_evict.c */

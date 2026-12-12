@@ -54,6 +54,7 @@ extern PGDLLIMPORT int pbm_janus_window;
 extern PGDLLIMPORT bool pbm_janus_dirty_defer;
 extern PGDLLIMPORT int pbm_janus_target_pct;
 extern PGDLLIMPORT bool pbm_janus_adapt;
+extern PGDLLIMPORT bool pbm_janus_bgw_align;
 extern PGDLLIMPORT double pbm_janus_scan_weight;
 extern PGDLLIMPORT int pbm_max_scans;
 extern PGDLLIMPORT int pbm_max_bg_segments;
