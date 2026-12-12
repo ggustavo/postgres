@@ -47,6 +47,8 @@ bool		pbm_fix_scan_shift = false;	/* EXP-16 */
 bool		pbm_group_freq = false;	/* EXP-16 */
 int			pbm_group_freq_half_life_s = 60;	/* EXP-16 */
 bool		pbm_empty_stack = true;
+bool		pbm_janus = false;	/* EXP-20 */
+bool		pbm_janus_demote = true;
 int			pbm_max_scans = 1024;
 int			pbm_max_bg_segments = 4096;
 int			pbm_max_idx_rels = 1024;
@@ -106,6 +108,7 @@ pbm_init_block_group(PbmBlockGroup *bg)
 	pg_atomic_init_u64(&bg->est_next_access, PBM_NOT_REQUESTED);
 	pg_atomic_init_u64(&bg->visit_last_ns, 0);	/* EXP-16 */
 	pg_atomic_init_u32(&bg->freq_bits, pbm_float_to_u32(0.0f));
+	pg_atomic_init_u32(&bg->nscans, 0);	/* EXP-20 */
 }
 
 /*
@@ -231,7 +234,7 @@ pbm_clear_buffer_stats(PbmBufferMeta *meta)
  * the caller, so no sampler can be looking at it.
  */
 void
-pbm_on_new_buffer(BufferDesc *buf)
+pbm_on_new_buffer(BufferDesc *buf, bool is_extend)
 {
 	PbmBufferMeta *meta = pbm_buffer_meta(buf);
 	PbmBlockGroup *group;
@@ -275,6 +278,10 @@ pbm_on_new_buffer(BufferDesc *buf)
 	/* published last: samplers read it under the buffer header lock */
 	meta->bg = group;
 
+	/* EXP-20: the region of the new page */
+	if (pbm_janus_on())
+		pbm_janus_on_load(buf, group, is_extend);
+
 	/* EXP-16: a new page is an access to its group (the overflow group keeps no frequency) */
 	if (pbm_group_freq && group != &pbm->overflow_group)
 		pbm_group_visit(group, pbm_now_ns());
@@ -299,6 +306,9 @@ pbm_on_evict(BufferDesc *buf)
 	Assert(group != NULL);
 
 	PBM_EV_BEGIN();	/* EXP-08-PBM-VALIDADE T1 */
+
+	if (pbm_janus_on())			/* EXP-20 */
+		pbm_janus_on_remove(buf);
 
 	if (group != NULL && group != &pbm->overflow_group)
 	{
@@ -466,6 +476,9 @@ pbm_check_invariants(PG_FUNCTION_ARGS)
 		}
 		SpinLockRelease(&pbm->empty_lock);
 	}
+
+	if (pbm_janus_on())			/* EXP-20 */
+		nbad += pbm_janus_check_invariants();
 
 	PG_RETURN_INT64(nbad);
 }
@@ -645,6 +658,10 @@ pbm_stats(PG_FUNCTION_ARGS)
 	pbm_stats_row(rsinfo, "group_visits", pg_atomic_read_u64(&pbm->n_group_visits));	/* EXP-16 */
 	pbm_stats_row(rsinfo, "group_freq_decisions", pg_atomic_read_u64(&pbm->n_gf_decisions));
 	pbm_stats_row(rsinfo, "group_freq_ties", pg_atomic_read_u64(&pbm->n_gf_ties));
+
+	/* EXP-20 JANUS: all zero with pbm_janus off */
+	pbm_stats_row(rsinfo, "janus_s_size", pg_atomic_read_u32(&pbm->janus_s_count));
+	pbm_stats_row(rsinfo, "janus_demotions", pg_atomic_read_u64(&pbm->janus_demotions));
 
 	SpinLockAcquire(&pbm->victim_lock);
 	nidx = pbm->nvictims;

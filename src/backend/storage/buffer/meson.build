@@ -11,6 +11,7 @@ backend_sources += files(
   'pbm_events.c',
   'pbm_evict.c',
   'pbm_index.c',
+  'pbm_janus.c',
   'pbm_scan.c',
   'pbm_shmem.c',
 )

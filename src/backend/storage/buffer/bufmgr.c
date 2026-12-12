@@ -1260,6 +1260,10 @@ PinBufferForBlock(Relation rel,
 	if (pbm_enabled && persistence != RELPERSISTENCE_TEMP)
 		pbm_on_access(bufHdr);
 
+	/* EXP-20 JANUS: a hit may move a scan page to the point region */
+	if (pbm_janus_on() && persistence != RELPERSISTENCE_TEMP && *foundPtr)
+		pbm_janus_on_hit(bufHdr);
+
 	/* EXP-17, test only: access trace for offline OPT */
 	if (unlikely(pbm_debug_trace_dir != NULL && pbm_debug_trace_dir[0] != '\0') &&
 		persistence != RELPERSISTENCE_TEMP)
@@ -2367,7 +2371,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
 	if (pbm_enabled)
 	{
-		pbm_on_new_buffer(victim_buf_hdr);
+		pbm_on_new_buffer(victim_buf_hdr, false);
 		if (unlikely(pbm_debug_autopsy))	/* EXP-15, test only */
 			pbm_autopsy_miss(&newTag);
 	}
@@ -3069,7 +3073,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			/* PBM: new buffer, accessed once */
 			if (pbm_enabled)
 			{
-				pbm_on_new_buffer(victim_buf_hdr);
+				pbm_on_new_buffer(victim_buf_hdr, true);
 				pbm_on_access(victim_buf_hdr);
 			}
 
@@ -3395,13 +3399,17 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			if (pbm_enabled)
+			if (pbm_enabled &&
+				!(pbm_janus && janus_is_s[buf->buf_id] == 0))
 			{
 				/*
 				 * PBM, original rules: a pin does not raise usage_count (the
 				 * original compiled the increase out unless the CLOCK mode
 				 * was selected, p4 bufmgr.c:1774-1792).  A new tag still gets
 				 * usage_count 1 in BufferAlloc, as in the original.
+				 *
+				 * EXP-20: the point pages of JANUS follow the CLOCK rules
+				 * below.
 				 */
 			}
 			else if (strategy == NULL)

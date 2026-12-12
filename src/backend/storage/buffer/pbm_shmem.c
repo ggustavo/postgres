@@ -51,7 +51,15 @@ static void
 PbmShmemRequest(void *arg)
 {
 	if (!pbm_enabled)
+	{
+		if (pbm_janus)			/* EXP-20 */
+			ereport(WARNING,
+					(errmsg("pbm_janus is ignored because pbm_enabled is off")));
 		return;
+	}
+
+	if (pbm_janus)				/* EXP-20 */
+		pbm_janus_shmem_request();
 
 	ShmemRequestStruct(.name = "PBM Shared State",
 					   .size = sizeof(PbmShared),
@@ -186,6 +194,12 @@ PbmShmemInit(void *arg)
 	for (int i = 0; i < PBMV_NCOUNTERS + PBMV_T3_TOTAL; i++)
 		pg_atomic_init_u64(&pbm->val[i], 0);	/* EXP-08-PBM-VALIDADE */
 	pbm->nidxscans_used = 0;
+
+	/* EXP-20 JANUS */
+	pg_atomic_init_u32(&pbm->janus_s_count, 0);
+	pg_atomic_init_u64(&pbm->janus_demotions, 0);
+	if (pbm_janus)
+		pbm_janus_shmem_init();
 
 	/* Stack of empty buffers */
 	SpinLockInit(&pbm->empty_lock);

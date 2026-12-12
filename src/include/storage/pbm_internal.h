@@ -178,6 +178,9 @@ typedef struct PbmBlockGroup
 	 */
 	pg_atomic_uint64 visit_last_ns;
 	pg_atomic_uint32 freq_bits;
+
+	/* EXP-20: elements of scans_list, maintained only with pbm_janus_on() */
+	pg_atomic_uint32 nscans;
 } PbmBlockGroup;
 
 /* Key of the block group map: one entry = one segment of 256 groups */
@@ -454,6 +457,10 @@ typedef struct PbmShared
 	pg_atomic_uint64 n_empty_pops;
 	pg_atomic_uint64 n_empty_discards;	/* popped but no longer empty or pinned */
 
+	/* EXP-20 JANUS (only updated when pbm_janus_on()) */
+	pg_atomic_uint32 janus_s_count;	/* bits set in janus_is_s */
+	pg_atomic_uint64 janus_demotions;
+
 	/* victim stack */
 	slock_t		victim_lock;
 	int32		nvictims;
@@ -537,6 +544,13 @@ pbm_scan_stats_write(PbmScan *scan, PbmScanStats s)
 						((uint64) pbm_float_to_u32(s.est_speed) << 32) |
 						(uint64) s.blocks_scanned);
 }
+
+/* pbm_janus.c (EXP-20) */
+extern void pbm_janus_shmem_request(void);
+extern void pbm_janus_shmem_init(void);
+extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend);
+extern void pbm_janus_on_remove(BufferDesc *buf);
+extern int64 pbm_janus_check_invariants(void);
 
 /* pbm.c */
 extern uint64 pbm_now_ns(void);

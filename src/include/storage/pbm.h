@@ -45,6 +45,8 @@ extern PGDLLIMPORT bool pbm_fix_scan_shift;	/* EXP-16 */
 extern PGDLLIMPORT bool pbm_group_freq;	/* EXP-16 */
 extern PGDLLIMPORT int pbm_group_freq_half_life_s;	/* EXP-16 */
 extern PGDLLIMPORT bool pbm_empty_stack;
+extern PGDLLIMPORT bool pbm_janus;	/* EXP-20 */
+extern PGDLLIMPORT bool pbm_janus_demote;
 extern PGDLLIMPORT int pbm_max_scans;
 extern PGDLLIMPORT int pbm_max_bg_segments;
 extern PGDLLIMPORT int pbm_max_idx_rels;
@@ -149,17 +151,33 @@ extern void pbm_ev_emit(const char *kind, const char *fmt,...) pg_attribute_prin
 struct BufferDesc;
 
 /*
+ * EXP-20 JANUS (pbm_janus.c): the buffer pool is split in a scan region (S),
+ * handled by the PBM rule, and a point region (P).  janus_is_s[buf_id] = 1
+ * marks the pages of S; the vector exists only when pbm_janus_on().
+ */
+static inline bool
+pbm_janus_on(void)
+{
+	return pbm_enabled && pbm_janus;
+}
+
+extern PGDLLIMPORT uint8 *janus_is_s;
+
+/* a shared buffer was found in the pool (the caller holds a pin) */
+extern void pbm_janus_on_hit(struct BufferDesc *buf);
+
+/*
  * Hooks of the buffer manager.  They must only be called for shared buffers
  * (never RELPERSISTENCE_TEMP) and only when pbm_enabled is on.
  *
  * pbm_on_new_buffer: a shared buffer got a new tag (BufferAlloc,
- *		ExtendBufferedRelShared); the caller holds a pin and the buffer
+ *		ExtendBufferedRelShared, which passes is_extend); the caller holds a pin and the buffer
  *		mapping partition lock, and the buffer header lock is NOT held.
  * pbm_on_evict: the tag of a buffer is about to be cleared; the caller holds
  *		the buffer header lock.
  * pbm_on_access: a backend pinned the buffer for a block (hit or miss).
  */
-extern void pbm_on_new_buffer(struct BufferDesc *buf);
+extern void pbm_on_new_buffer(struct BufferDesc *buf, bool is_extend);
 extern void pbm_on_evict(struct BufferDesc *buf);
 extern void pbm_on_access(struct BufferDesc *buf);
 

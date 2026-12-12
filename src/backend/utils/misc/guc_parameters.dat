@@ -2511,6 +2511,21 @@
   max => '16777216',
 },
 
+{ name => 'pbm_janus', type => 'bool', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
+  short_desc => 'Splits the PBM buffer pool in a scan region and a point region (JANUS, EXP-20).',
+  long_desc => 'Ignored, with a warning, when pbm_enabled is off.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus',
+  boot_val => 'false',
+},
+
+{ name => 'pbm_janus_demote', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Moves a JANUS scan page hit with no registered scan on its block group to the point region.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_demote',
+  boot_val => 'true',
+},
+
 { name => 'pbm_lru_if_not_requested', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Breaks ties among PBM samples that are not requested by last access time.',
   flags => 'GUC_NOT_IN_SAMPLE',

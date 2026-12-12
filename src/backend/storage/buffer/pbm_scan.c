@@ -191,6 +191,8 @@ pbm_bg_delete_scan(PbmScan *scan, PbmBlockGroup *bg)
 		if (elem->scan == scan)
 		{
 			slist_delete_current(&iter);
+			if (pbm_janus_on())	/* EXP-20 */
+				pg_atomic_fetch_sub_u32(&bg->nscans, 1);
 			SpinLockRelease(&bg->scan_lock);
 			pbm_free_scan_elem(elem);
 			return true;
@@ -409,6 +411,8 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 
 			SpinLockAcquire(&bg->scan_lock);
 			slist_push_head(&bg->scans_list, &elem->snode);
+			if (pbm_janus_on())	/* EXP-20 */
+				pg_atomic_fetch_add_u32(&bg->nscans, 1);
 			SpinLockRelease(&bg->scan_lock);
 
 			/* invalidate the cached next access estimate */
@@ -922,6 +926,8 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 
 		SpinLockAcquire(&bg->scan_lock);
 		slist_push_head(&bg->scans_list, &elem->snode);
+		if (pbm_janus_on())		/* EXP-20 */
+			pg_atomic_fetch_add_u32(&bg->nscans, 1);
 		SpinLockRelease(&bg->scan_lock);
 		pg_atomic_write_u64(&bg->est_invalid_at, 0);
 
