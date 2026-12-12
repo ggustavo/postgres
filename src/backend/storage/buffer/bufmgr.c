@@ -3995,6 +3995,9 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Report buffer alloc counts to pgstat */
 	PendingBgWriterStats.buf_alloc += recent_alloc;
 
+	if (pbm_janus_on())
+		pbm_janus_bgw_trace();
+
 	/*
 	 * If we're not running the LRU scan, just stop after doing the stats
 	 * stuff.  We mark the saved state invalid so that we can recover sanely

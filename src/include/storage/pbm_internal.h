@@ -565,6 +565,7 @@ extern void pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
 extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
 extern void pbm_janus_bgw_reset(void);
+extern void pbm_janus_bgw_trace(void);
 extern int	pbm_janus_bgw_feed(int buf_id);
 extern uint64 pbm_janus_target_x16(void);
 

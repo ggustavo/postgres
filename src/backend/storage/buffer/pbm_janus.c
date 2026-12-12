@@ -184,6 +184,15 @@ pbm_janus_check_invariants(void)
 	if (nbits != pg_atomic_read_u32(&pbm->janus_s_count))
 		nbad++;
 
+	/* the target stays within 1% and 99% of the buffers */
+	{
+		uint64		target = pbm_janus_target_x16();
+
+		if (target < (uint64) NBuffers * 16 / 100 ||
+			target > (uint64) NBuffers * 16 * 99 / 100)
+			nbad++;
+	}
+
 	/* nscans is the length of the list of scans of each block group */
 	LWLockAcquire(PbmBlocksLock, LW_SHARED);
 	hash_seq_init(&status, pbm_bg_map);
@@ -326,6 +335,30 @@ janus_best(const JanusCand *cands, int n, bool clean_only)
 			best = i;
 	}
 	return best;
+}
+
+#define JANUS_TRACE_INTERVAL_NS	UINT64CONST(10000000000)
+
+/* One LOG line every 10 s from the background writer: the state of JANUS */
+void
+pbm_janus_bgw_trace(void)
+{
+	static uint64 last = 0;
+	uint64		now = pbm_now_ns();
+
+	if (last != 0 && now - last < JANUS_TRACE_INTERVAL_NS)
+		return;
+	last = now;
+
+	elog(LOG, "JANUS s_size=%u target=" UINT64_FORMAT
+		 " ghost_hits_s=" UINT64_FORMAT " ghost_hits_p=" UINT64_FORMAT
+		 " evictions_s=" UINT64_FORMAT " evictions_p=" UINT64_FORMAT,
+		 pg_atomic_read_u32(&pbm->janus_s_count),
+		 pbm_janus_target_x16() / 16,
+		 pg_atomic_read_u64(&pbm->janus_ghost_hits[1]),
+		 pg_atomic_read_u64(&pbm->janus_ghost_hits[0]),
+		 pg_atomic_read_u64(&pbm->janus_evict_count[1]),
+		 pg_atomic_read_u64(&pbm->janus_evict_count[0]));
 }
 
 /* Window of the background writer, built from the buffers ahead of the hand */
