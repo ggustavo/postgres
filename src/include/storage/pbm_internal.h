@@ -463,6 +463,8 @@ typedef struct PbmShared
 	/* EXP-20 JANUS (only updated when pbm_janus_on()) */
 	pg_atomic_uint32 janus_s_count;	/* bits set in janus_is_s */
 	pg_atomic_uint64 janus_demotions;
+	pg_atomic_uint64 janus_target_x16;	/* adapted target of S, 1/16 buffer */
+	pg_atomic_uint64 janus_ghost_hits[2];	/* by region */
 	pg_atomic_uint64 janus_evict_count[2];	/* by region: 0 = P, 1 = S */
 	pg_atomic_uint64 janus_deferrals;
 	pg_atomic_uint64 janus_fallbacks;	/* neither region had a victim */
@@ -557,7 +559,8 @@ extern void pbm_janus_shmem_init(void);
 extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend);
 extern void pbm_janus_on_remove(BufferDesc *buf);
 extern int64 pbm_janus_check_invariants(void);
-extern void pbm_janus_on_victim(BufferDesc *buf);
+extern void pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode);
+extern void pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
 extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
 extern uint64 pbm_janus_target_x16(void);

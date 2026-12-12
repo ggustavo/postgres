@@ -2279,6 +2279,10 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	 */
 	LWLockRelease(newPartitionLock);
 
+	/* EXP-20: a miss on a page JANUS evicted not long ago (a ghost) */
+	if (pbm_janus_on())
+		pbm_janus_on_miss(&newTag, newHash);
+
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
 	 * don't hold any conflicting locks. If so we'll have to undo our work
@@ -2578,7 +2582,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	{
 		/* EXP-20: before pbm_on_evict() forgets the region */
 		if (pbm_janus)
-			pbm_janus_on_victim(buf_hdr);
+			pbm_janus_on_victim(buf_hdr, hash);
 		pbm_on_evict(buf_hdr);
 	}
 

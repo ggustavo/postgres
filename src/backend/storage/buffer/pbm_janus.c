@@ -20,6 +20,12 @@
  * with usage_count 0, and the one whose predicted time to the next access is
  * the largest is the victim.
  *
+ * Target of S: the policy leaves a ghost of every page it evicts (one entry per
+ * hash slot and region: a fingerprint of the tag and the eviction count of the
+ * region).  A miss on a ghost no older than NBuffers evictions of its region
+ * says that region was too small: with pbm_janus_adapt the target moves
+ * towards it.
+ *
  * Nothing here is allocated or called with pbm_janus off.
  *
  * src/backend/storage/buffer/pbm_janus.c
@@ -28,13 +34,21 @@
  */
 #include "postgres.h"
 
+#include "common/hashfn.h"
 #include "lib/stringinfo.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
 #include "storage/shmem.h"
 #include "utils/hsearch.h"
 
+#include <math.h>
+
 uint8	   *janus_is_s = NULL;
+
+/* Ghosts: NBuffers entries for each region, (fingerprint << 32) | stamp */
+static pg_atomic_uint64 *janus_ghost = NULL;
+
+#define JANUS_GHOST_SEED	UINT64CONST(0x4A414E5553)
 
 /* A candidate of the point region */
 typedef struct JanusCand
@@ -55,12 +69,20 @@ pbm_janus_shmem_request(void)
 					   .size = (Size) NBuffers,
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_is_s);
+	ShmemRequestStruct(.name = "PBM JANUS Ghosts",
+					   .size = mul_size(2 * sizeof(pg_atomic_uint64), NBuffers),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_ghost);
 }
 
 void
 pbm_janus_shmem_init(void)
 {
 	memset(janus_is_s, 0, NBuffers);
+	for (int64 i = 0; i < 2 * (int64) NBuffers; i++)
+		pg_atomic_init_u64(&janus_ghost[i], 0);
+	pg_atomic_write_u64(&pbm->janus_target_x16,
+						(uint64) NBuffers * 16 * pbm_janus_target_pct / 100);
 }
 
 /*
@@ -185,11 +207,72 @@ pbm_janus_check_invariants(void)
 	return nbad;
 }
 
+static inline uint64
+janus_ghost_fingerprint(const BufferTag *tag)
+{
+	uint32		fp = (uint32) hash_bytes_extended((const unsigned char *) tag,
+												  sizeof(BufferTag),
+												  JANUS_GHOST_SEED);
+
+	return (uint64) (fp | 1) << 32; /* never 0, the empty entry */
+}
+
 /* The page is being evicted by the replacement policy (header lock held) */
 void
-pbm_janus_on_victim(BufferDesc *buf)
+pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode)
 {
-	pg_atomic_fetch_add_u64(&pbm->janus_evict_count[janus_is_s[buf->buf_id]], 1);
+	int			region = janus_is_s[buf->buf_id];
+	uint32		stamp;
+
+	stamp = (uint32) pg_atomic_fetch_add_u64(&pbm->janus_evict_count[region], 1);
+	pg_atomic_write_u64(&janus_ghost[(int64) region * NBuffers +
+									 hashcode % NBuffers],
+						janus_ghost_fingerprint(&buf->tag) | stamp);
+}
+
+/* Move the target of S by 'delta' sixteenths of a buffer, within 1% and 99% */
+static void
+janus_adjust_target(int64 delta)
+{
+	int64		low = (int64) NBuffers * 16 / 100;
+	int64		high = (int64) NBuffers * 16 * 99 / 100;
+	uint64		old = pg_atomic_read_u64(&pbm->janus_target_x16);
+	uint64		new;
+
+	do
+	{
+		new = (uint64) Max(low, Min(high, (int64) old + delta));
+	} while (new != old &&
+			 !pg_atomic_compare_exchange_u64(&pbm->janus_target_x16, &old, new));
+}
+
+/* A page is about to be read: was it evicted from a region not long ago? */
+void
+pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
+{
+	uint64		fp = janus_ghost_fingerprint(tag);
+
+	for (int region = 0; region < 2; region++)
+	{
+		pg_atomic_uint64 *slot = &janus_ghost[(int64) region * NBuffers +
+											  hashcode % NBuffers];
+		uint64		entry = pg_atomic_read_u64(slot);
+		uint32		age;
+
+		if ((entry & ~UINT64CONST(0xFFFFFFFF)) != fp)
+			continue;
+		age = (uint32) pg_atomic_read_u64(&pbm->janus_evict_count[region]) -
+			(uint32) entry;
+		/* only the one who empties the entry counts the hit */
+		if (age > (uint32) NBuffers ||
+			!pg_atomic_compare_exchange_u64(slot, &entry, 0))
+			continue;
+
+		pg_atomic_fetch_add_u64(&pbm->janus_ghost_hits[region], 1);
+		if (pbm_janus_adapt)
+			janus_adjust_target(region == 1 ?
+								(int64) rint(16 * pbm_janus_scan_weight) : -16);
+	}
 }
 
 /* Fill a candidate from a buffer whose header state was just read */
@@ -413,6 +496,8 @@ pbm_janus_get_point(uint64 *buf_state)
 uint64
 pbm_janus_target_x16(void)
 {
+	if (pbm_janus_adapt)
+		return pg_atomic_read_u64(&pbm->janus_target_x16);
 	return (uint64) NBuffers * 16 * pbm_janus_target_pct / 100;
 }
 

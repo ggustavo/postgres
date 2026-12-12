@@ -2519,6 +2519,13 @@
   boot_val => 'false',
 },
 
+{ name => 'pbm_janus_adapt', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Adapts the size of the JANUS scan region from its ghost hits.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_adapt',
+  boot_val => 'true',
+},
+
 { name => 'pbm_janus_demote', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Moves a JANUS scan page hit with no registered scan on its block group to the point region.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -2531,6 +2538,15 @@
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'pbm_janus_dirty_defer',
   boot_val => 'true',
+},
+
+{ name => 'pbm_janus_scan_weight', type => 'real', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Buffers the JANUS scan region gains for one of its ghost hits.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_scan_weight',
+  boot_val => '0.25',
+  min => '0.0625',
+  max => '1.0',
 },
 
 { name => 'pbm_janus_target_pct', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
