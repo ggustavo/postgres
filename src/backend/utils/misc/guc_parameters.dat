@@ -2526,6 +2526,22 @@
   boot_val => 'true',
 },
 
+{ name => 'pbm_janus_dirty_defer', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'JANUS passes over a dirty point page once when a clean candidate exists.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_dirty_defer',
+  boot_val => 'true',
+},
+
+{ name => 'pbm_janus_window', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Number of candidates the JANUS rule for point pages chooses from.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_window',
+  boot_val => '16',
+  min => '1',
+  max => 'PBM_JANUS_MAX_WINDOW',
+},
+
 { name => 'pbm_lru_if_not_requested', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Breaks ties among PBM samples that are not requested by last access time.',
   flags => 'GUC_NOT_IN_SAMPLE',

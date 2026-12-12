@@ -49,6 +49,8 @@ int			pbm_group_freq_half_life_s = 60;	/* EXP-16 */
 bool		pbm_empty_stack = true;
 bool		pbm_janus = false;	/* EXP-20 */
 bool		pbm_janus_demote = true;
+int			pbm_janus_window = 16;
+bool		pbm_janus_dirty_defer = true;
 int			pbm_max_scans = 1024;
 int			pbm_max_bg_segments = 4096;
 int			pbm_max_idx_rels = 1024;
@@ -216,6 +218,7 @@ pbm_clear_buffer_stats(PbmBufferMeta *meta)
 	meta->nrecent_accesses = 0;
 	meta->avg_recent_inter_access = 0.0;
 	meta->last_access = PBM_NOT_REQUESTED;
+	meta->janus_deferred = false;
 	SpinLockRelease(&meta->slock);
 
 	SpinLockAcquire(&meta->idx_slock);
@@ -344,9 +347,10 @@ pbm_on_evict(BufferDesc *buf)
  * disabled).  *last_access is always set; if 'snap' is not NULL it gets the
  * statistics as they were read (for the trace).
  */
-uint64
-pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
-							uint64 *last_access, PbmFreqSnap *snap)
+static inline uint64
+pbm_est_inter_access_internal(PbmBufferMeta *meta, uint64 now, bool use_freq,
+							  int *n_accesses, uint64 *last_access,
+							  PbmFreqSnap *snap)
 {
 	uint64		est_inter_access,
 				t_since_last;
@@ -365,7 +369,7 @@ pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
 	SpinLockRelease(&meta->slock);
 
 	/* ignore the statistics if they are disabled */
-	if (!pbm_evict_use_freq)
+	if (!use_freq)
 		num_accesses = 0;
 
 	*n_accesses = num_accesses;
@@ -381,6 +385,28 @@ pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
 		return (est_inter_access + t_since_last) / 2;
 	else
 		return est_inter_access;
+}
+
+uint64
+pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
+							uint64 *last_access, PbmFreqSnap *snap)
+{
+	return pbm_est_inter_access_internal(meta, now, pbm_evict_use_freq,
+										 n_accesses, last_access, snap);
+}
+
+/*
+ * EXP-20: predicted time to the next access of a point page, for JANUS.  The
+ * same estimate, but pbm_evict_use_freq does not gate it (that GUC belongs to
+ * the sampling rule, used by the scan region).
+ */
+uint64
+pbm_janus_predict(PbmBufferMeta *meta, uint64 now, uint64 *last_access)
+{
+	int			n_accesses;
+
+	return pbm_est_inter_access_internal(meta, now, true, &n_accesses,
+										 last_access, NULL);
 }
 
 /*
@@ -662,6 +688,9 @@ pbm_stats(PG_FUNCTION_ARGS)
 	/* EXP-20 JANUS: all zero with pbm_janus off */
 	pbm_stats_row(rsinfo, "janus_s_size", pg_atomic_read_u32(&pbm->janus_s_count));
 	pbm_stats_row(rsinfo, "janus_demotions", pg_atomic_read_u64(&pbm->janus_demotions));
+	pbm_stats_row(rsinfo, "janus_evictions_s", pg_atomic_read_u64(&pbm->janus_evict_count[1]));
+	pbm_stats_row(rsinfo, "janus_evictions_p", pg_atomic_read_u64(&pbm->janus_evict_count[0]));
+	pbm_stats_row(rsinfo, "janus_deferrals", pg_atomic_read_u64(&pbm->janus_deferrals));
 
 	SpinLockAcquire(&pbm->victim_lock);
 	nidx = pbm->nvictims;

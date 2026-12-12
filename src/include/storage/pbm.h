@@ -30,6 +30,9 @@
 /* Block groups: 2^PBM_BLOCK_GROUP_SHIFT blocks (128 blocks = 1 MiB) */
 #define PBM_BLOCK_GROUP_SHIFT 7
 
+/* Largest candidate window of the JANUS point region (EXP-20) */
+#define PBM_JANUS_MAX_WINDOW 64
+
 /* GUC variables */
 extern PGDLLIMPORT bool pbm_enabled;
 extern PGDLLIMPORT int pbm_evict_num_samples;
@@ -47,6 +50,8 @@ extern PGDLLIMPORT int pbm_group_freq_half_life_s;	/* EXP-16 */
 extern PGDLLIMPORT bool pbm_empty_stack;
 extern PGDLLIMPORT bool pbm_janus;	/* EXP-20 */
 extern PGDLLIMPORT bool pbm_janus_demote;
+extern PGDLLIMPORT int pbm_janus_window;
+extern PGDLLIMPORT bool pbm_janus_dirty_defer;
 extern PGDLLIMPORT int pbm_max_scans;
 extern PGDLLIMPORT int pbm_max_bg_segments;
 extern PGDLLIMPORT int pbm_max_idx_rels;

@@ -198,6 +198,9 @@ PbmShmemInit(void *arg)
 	/* EXP-20 JANUS */
 	pg_atomic_init_u32(&pbm->janus_s_count, 0);
 	pg_atomic_init_u64(&pbm->janus_demotions, 0);
+	pg_atomic_init_u64(&pbm->janus_evict_count[0], 0);
+	pg_atomic_init_u64(&pbm->janus_evict_count[1], 0);
+	pg_atomic_init_u64(&pbm->janus_deferrals, 0);
 	if (pbm_janus)
 		pbm_janus_shmem_init();
 

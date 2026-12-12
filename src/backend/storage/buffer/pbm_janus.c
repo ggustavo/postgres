@@ -15,6 +15,11 @@
  * lock held, no other pin).  It is read without any lock: a stale value only
  * means one choice in the wrong region.
  *
+ * Rule of the point region: a CLOCK hand (the one of the clock sweep) with the
+ * usage_count of CLOCK collects a window of up to pbm_janus_window candidates
+ * with usage_count 0, and the one whose predicted time to the next access is
+ * the largest is the victim.
+ *
  * Nothing here is allocated or called with pbm_janus off.
  *
  * src/backend/storage/buffer/pbm_janus.c
@@ -23,12 +28,25 @@
  */
 #include "postgres.h"
 
+#include "lib/stringinfo.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
 #include "storage/shmem.h"
 #include "utils/hsearch.h"
 
 uint8	   *janus_is_s = NULL;
+
+/* A candidate of the point region */
+typedef struct JanusCand
+{
+	BufferDesc *buf;
+	BufferTag	tag;
+	bool		valid;			/* the buffer holds a page */
+	bool		dirty;
+	bool		deferred;
+	uint64		pred;			/* PBM_NOT_REQUESTED = no prediction */
+	uint64		last;			/* last access, 0 = never */
+} JanusCand;
 
 void
 pbm_janus_shmem_request(void)
@@ -165,4 +183,228 @@ pbm_janus_check_invariants(void)
 	LWLockRelease(PbmBlocksLock);
 
 	return nbad;
+}
+
+/* The page is being evicted by the replacement policy (header lock held) */
+void
+pbm_janus_on_victim(BufferDesc *buf)
+{
+	pg_atomic_fetch_add_u64(&pbm->janus_evict_count[janus_is_s[buf->buf_id]], 1);
+}
+
+/* Fill a candidate from a buffer whose header state was just read */
+static void
+janus_cand_init(JanusCand *c, BufferDesc *buf, uint64 state, uint64 now)
+{
+	PbmBufferMeta *meta = pbm_buffer_meta(buf);
+
+	c->buf = buf;
+	c->valid = (state & BM_TAG_VALID) != 0;
+	c->dirty = (state & BM_DIRTY) != 0;
+	c->deferred = false;
+	c->pred = PBM_NOT_REQUESTED;
+	c->last = 0;
+
+	if (c->valid)
+	{
+		/* not pinned: a torn tag only makes pbm_try_pin() fail */
+		c->tag = buf->tag;
+		c->deferred = meta->janus_deferred;
+		c->pred = pbm_janus_predict(meta, now, &c->last);
+		if (c->last == PBM_NOT_REQUESTED)
+			c->last = 0;
+	}
+}
+
+/* Should 'a' be evicted before 'b'? */
+static inline bool
+janus_cand_before(const JanusCand *a, const JanusCand *b)
+{
+	if (a->pred != b->pred)
+		return a->pred > b->pred;
+	return a->last < b->last;
+}
+
+/* Index of the best candidate (of the clean ones only, if asked), or -1 */
+static int
+janus_best(const JanusCand *cands, int n, bool clean_only)
+{
+	int			best = -1;
+
+	for (int i = 0; i < n; i++)
+	{
+		if (clean_only && cands[i].dirty)
+			continue;
+		if (best < 0 || janus_cand_before(&cands[i], &cands[best]))
+			best = i;
+	}
+	return best;
+}
+
+/* Under pbm_debug_trace: one line per choice, checked by the test T1/T4 */
+static void
+janus_trace_choice(const JanusCand *cands, int n, int chosen,
+				   const JanusCand *passed)
+{
+	StringInfoData str;
+
+	initStringInfo(&str);
+	for (int i = 0; i < n; i++)
+		appendStringInfo(&str, "%s%d:" UINT64_FORMAT ":" UINT64_FORMAT ":%d:%d",
+						 i ? "," : "", cands[i].buf->buf_id, cands[i].pred,
+						 cands[i].last, cands[i].dirty, cands[i].deferred);
+	if (passed->buf != NULL)
+		elog(LOG, "PBMTRACE JP chosen=%d tag=%u.%u passed=%d:" UINT64_FORMAT ":" UINT64_FORMAT ":%u.%u cands=%s",
+			 cands[chosen].buf->buf_id, cands[chosen].tag.relNumber,
+			 cands[chosen].tag.blockNum, passed->buf->buf_id, passed->pred,
+			 passed->last, passed->tag.relNumber, passed->tag.blockNum, str.data);
+	else
+		elog(LOG, "PBMTRACE JP chosen=%d tag=%u.%u passed=-1 cands=%s",
+			 cands[chosen].buf->buf_id, cands[chosen].tag.relNumber,
+			 cands[chosen].tag.blockNum, str.data);
+	pfree(str.data);
+}
+
+/*
+ * Pin the victim of the window: the candidate with the largest predicted time.
+ * A dirty one is passed over once, when a clean candidate exists.  Candidates
+ * that can no longer be pinned are dropped and the next best is tried.
+ */
+static BufferDesc *
+janus_pick(JanusCand *cands, int n, uint64 *buf_state)
+{
+	JanusCand	passed = {0};
+	bool		clean_only = false; /* a dirty one was passed over */
+
+	while (n > 0)
+	{
+		int			i = janus_best(cands, n, clean_only);
+		JanusCand  *c;
+
+		if (i < 0)				/* no clean candidate left */
+		{
+			clean_only = false;
+			continue;
+		}
+		c = &cands[i];
+
+		if (pbm_janus_dirty_defer && passed.buf == NULL && c->valid && c->dirty && !c->deferred)
+		{
+			int			clean = janus_best(cands, n, true);
+
+			if (clean >= 0)
+			{
+				PbmBufferMeta *meta = pbm_buffer_meta(c->buf);
+				bool		mine = false;
+
+				SpinLockAcquire(&meta->slock);
+				if (!meta->janus_deferred)
+				{
+					meta->janus_deferred = true;
+					mine = true;
+				}
+				SpinLockRelease(&meta->slock);
+
+				if (mine)
+				{
+					pg_atomic_fetch_add_u64(&pbm->janus_deferrals, 1);
+					passed = *c;
+					cands[i] = cands[--n];	/* not evicted this time */
+					clean_only = true;
+					continue;
+				}
+				/* someone else passed it over already: it goes now */
+			}
+		}
+
+		if (pbm_try_pin(c->buf, c->valid ? &c->tag : NULL, buf_state))
+		{
+			if (unlikely(pbm_debug_trace))
+				janus_trace_choice(cands, n, i, &passed);
+			return c->buf;
+		}
+		cands[i] = cands[--n];
+	}
+	return NULL;
+}
+
+/*
+ * Victim of the point region, pinned but not tracked, or NULL when a whole
+ * turn of the hand finds no candidate.
+ */
+BufferDesc *
+pbm_janus_get_point(uint64 *buf_state)
+{
+	JanusCand	cands[PBM_JANUS_MAX_WINDOW];
+	int			window = pbm_janus_window;
+	int			n = 0;
+	int64		npos = 0;		/* positions since the window was empty */
+	int			trycounter = NBuffers;
+	uint64		now = pbm_now_ns();
+
+	for (;;)
+	{
+		uint32		id = StrategyClockTick();
+		BufferDesc *buf = GetBufferDescriptor(id);
+		bool		stop = false;
+
+		npos++;
+
+		if (janus_is_s[id])
+			stop = (--trycounter <= 0);
+		else
+		{
+			uint64		old_state = pg_atomic_read_u64(&buf->state);
+
+			/* the same steps as the clock sweep of StrategyGetBuffer() */
+			for (;;)
+			{
+				uint64		state = old_state;
+
+				if (BUF_STATE_GET_REFCOUNT(state) != 0)
+				{
+					stop = (--trycounter <= 0);
+					break;
+				}
+				if (unlikely(state & BM_LOCKED))
+				{
+					old_state = WaitBufHdrUnlocked(buf);
+					continue;
+				}
+				if (BUF_STATE_GET_USAGECOUNT(state) != 0)
+				{
+					state -= BUF_USAGECOUNT_ONE;
+					if (pg_atomic_compare_exchange_u64(&buf->state, &old_state,
+													   state))
+					{
+						trycounter = NBuffers;
+						break;
+					}
+				}
+				else
+				{
+					bool		seen = false;
+
+					for (int i = 0; i < n && !seen; i++)
+						seen = (cands[i].buf == buf);
+					if (!seen)
+						janus_cand_init(&cands[n++], buf, state, now);
+					stop = (--trycounter <= 0);
+					break;
+				}
+			}
+		}
+
+		if (n == window || (n > 0 && (stop || npos >= (int64) 64 * window)))
+		{
+			buf = janus_pick(cands, n, buf_state);
+			if (buf != NULL)
+				return buf;
+			/* every candidate was taken by someone else: keep going */
+			n = 0;
+			npos = 0;
+		}
+		if (stop)
+			return NULL;
+	}
 }

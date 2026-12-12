@@ -292,6 +292,9 @@ typedef struct PbmBufferMeta
 	/* true while the buffer is in the stack of empty buffers; pbm->empty_lock */
 	bool		in_empty_stack;
 
+	/* EXP-20: passed over once by JANUS because it was dirty; slock */
+	bool		janus_deferred;
+
 	pg_atomic_uint64 trailing_idx_next_access;
 
 	/* access frequency statistics, protected by slock */
@@ -460,6 +463,8 @@ typedef struct PbmShared
 	/* EXP-20 JANUS (only updated when pbm_janus_on()) */
 	pg_atomic_uint32 janus_s_count;	/* bits set in janus_is_s */
 	pg_atomic_uint64 janus_demotions;
+	pg_atomic_uint64 janus_evict_count[2];	/* by region: 0 = P, 1 = S */
+	pg_atomic_uint64 janus_deferrals;
 
 	/* victim stack */
 	slock_t		victim_lock;
@@ -551,6 +556,14 @@ extern void pbm_janus_shmem_init(void);
 extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend);
 extern void pbm_janus_on_remove(BufferDesc *buf);
 extern int64 pbm_janus_check_invariants(void);
+extern void pbm_janus_on_victim(BufferDesc *buf);
+extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
+
+/* pbm_evict.c */
+extern bool pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state);
+
+/* freelist.c */
+extern uint32 StrategyClockTick(void);
 
 /* pbm.c */
 extern uint64 pbm_now_ns(void);
@@ -567,6 +580,8 @@ typedef struct PbmFreqSnap
 	uint64		last;
 } PbmFreqSnap;
 
+extern uint64 pbm_janus_predict(PbmBufferMeta *meta, uint64 now,
+								uint64 *last_access);
 extern uint64 pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now,
 										  int *n_accesses, uint64 *last_access,
 										  PbmFreqSnap *snap);

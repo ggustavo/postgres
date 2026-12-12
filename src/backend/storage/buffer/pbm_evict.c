@@ -211,7 +211,7 @@ pbm_random_buffer(void)
  * success returns true and the new state in *new_state; the caller must
  * TrackNewBufferPin() the buffer.
  */
-static bool
+bool
 pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state)
 {
 	uint64		state = LockBufHdr(buf);
@@ -869,6 +869,14 @@ pbm_get_victim_inner(uint64 *buf_state)
 	buf = pbm_empty_pop(buf_state);
 	if (buf != NULL)
 		return buf;
+
+	/* EXP-20: JANUS chooses in its point region */
+	if (pbm_janus)
+	{
+		buf = pbm_janus_get_point(buf_state);
+		if (buf != NULL)
+			return buf;
+	}
 
 	/* buffers stacked by an earlier round (5.7 of the plan) come first */
 	buf = pbm_stack_get(buf_state);

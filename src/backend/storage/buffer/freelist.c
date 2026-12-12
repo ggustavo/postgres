@@ -20,6 +20,7 @@
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm.h"
+#include "storage/pbm_internal.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
@@ -164,6 +165,16 @@ ClockSweepTick(void)
 		}
 	}
 	return victim;
+}
+
+/*
+ * The clock hand for the JANUS point region (EXP-20): it is the same hand, so
+ * that StrategySyncStart() tells the bgwriter where the next victims are.
+ */
+uint32
+StrategyClockTick(void)
+{
+	return ClockSweepTick();
 }
 
 /*

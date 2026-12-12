@@ -59,6 +59,7 @@
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "storage/pbm.h"
+#include "storage/pbm_internal.h"
 #include "storage/proc.h"
 #include "storage/proclist.h"
 #include "storage/procsignal.h"
@@ -2574,7 +2575,12 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 
 	/* PBM: forget the page (buffer header lock held) */
 	if (pbm_enabled)
+	{
+		/* EXP-20: before pbm_on_evict() forgets the region */
+		if (pbm_janus)
+			pbm_janus_on_victim(buf_hdr);
 		pbm_on_evict(buf_hdr);
+	}
 
 	ClearBufferTag(&buf_hdr->tag);
 	UnlockBufHdrExt(buf_hdr, buf_state,
