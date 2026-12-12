@@ -205,6 +205,13 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	 * If given a strategy object, see whether it can select a buffer. We
 	 * assume strategy objects don't need buffer_strategy_lock.
 	 */
+	/*
+	 * EXP-20: with JANUS a bulk read uses no ring; its pages compete in the
+	 * scan region.
+	 */
+	if (pbm_janus_on() && strategy != NULL && strategy->btype == BAS_BULKREAD)
+		strategy = NULL;
+
 	if (strategy != NULL)
 	{
 		buf = GetBufferFromRing(strategy, buf_state);
@@ -542,8 +549,11 @@ GetAccessStrategyWithSize(BufferAccessStrategyType btype, int ring_size_kb)
 
 	Assert(ring_size_kb >= 0);
 
-	/* PBM reproduces the original: no access strategy rings */
-	if (pbm_enabled)
+	/*
+	 * PBM reproduces the original: no access strategy rings.  EXP-20: JANUS
+	 * keeps them (StrategyGetBuffer() skips the one of bulk reads).
+	 */
+	if (pbm_enabled && !pbm_janus)
 		return NULL;
 
 	/* Figure out how many buffers ring_size_kb is */

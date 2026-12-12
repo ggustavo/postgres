@@ -2533,6 +2533,15 @@
   boot_val => 'true',
 },
 
+{ name => 'pbm_janus_target_pct', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'Size of the JANUS scan region, as a percentage of shared buffers.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'pbm_janus_target_pct',
+  boot_val => '10',
+  min => '1',
+  max => '99',
+},
+
 { name => 'pbm_janus_window', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'Number of candidates the JANUS rule for point pages chooses from.',
   flags => 'GUC_NOT_IN_SAMPLE',

@@ -408,3 +408,65 @@ pbm_janus_get_point(uint64 *buf_state)
 			return NULL;
 	}
 }
+
+/* Target size of the scan region, in 1/16 of a buffer */
+uint64
+pbm_janus_target_x16(void)
+{
+	return (uint64) NBuffers * 16 * pbm_janus_target_pct / 100;
+}
+
+/*
+ * Neither region gave a victim: the clock sweep of StrategyGetBuffer() over all
+ * the buffers.
+ */
+BufferDesc *
+pbm_janus_get_any(uint64 *buf_state)
+{
+	int			trycounter = NBuffers;
+
+	pg_atomic_fetch_add_u64(&pbm->janus_fallbacks, 1);
+
+	for (;;)
+	{
+		BufferDesc *buf = GetBufferDescriptor(StrategyClockTick());
+		uint64		old_state = pg_atomic_read_u64(&buf->state);
+
+		for (;;)
+		{
+			uint64		state = old_state;
+
+			if (BUF_STATE_GET_REFCOUNT(state) != 0)
+			{
+				if (--trycounter == 0)
+					elog(ERROR, "no unpinned buffers available");
+				break;
+			}
+			if (unlikely(state & BM_LOCKED))
+			{
+				old_state = WaitBufHdrUnlocked(buf);
+				continue;
+			}
+			if (BUF_STATE_GET_USAGECOUNT(state) != 0)
+			{
+				state -= BUF_USAGECOUNT_ONE;
+				if (pg_atomic_compare_exchange_u64(&buf->state, &old_state,
+												   state))
+				{
+					trycounter = NBuffers;
+					break;
+				}
+			}
+			else
+			{
+				state += BUF_REFCOUNT_ONE;
+				if (pg_atomic_compare_exchange_u64(&buf->state, &old_state,
+												   state))
+				{
+					*buf_state = state;
+					return buf;
+				}
+			}
+		}
+	}
+}

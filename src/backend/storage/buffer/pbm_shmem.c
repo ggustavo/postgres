@@ -201,6 +201,7 @@ PbmShmemInit(void *arg)
 	pg_atomic_init_u64(&pbm->janus_evict_count[0], 0);
 	pg_atomic_init_u64(&pbm->janus_evict_count[1], 0);
 	pg_atomic_init_u64(&pbm->janus_deferrals, 0);
+	pg_atomic_init_u64(&pbm->janus_fallbacks, 0);
 	if (pbm_janus)
 		pbm_janus_shmem_init();
 

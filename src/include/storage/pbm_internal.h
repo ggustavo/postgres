@@ -465,6 +465,7 @@ typedef struct PbmShared
 	pg_atomic_uint64 janus_demotions;
 	pg_atomic_uint64 janus_evict_count[2];	/* by region: 0 = P, 1 = S */
 	pg_atomic_uint64 janus_deferrals;
+	pg_atomic_uint64 janus_fallbacks;	/* neither region had a victim */
 
 	/* victim stack */
 	slock_t		victim_lock;
@@ -558,6 +559,8 @@ extern void pbm_janus_on_remove(BufferDesc *buf);
 extern int64 pbm_janus_check_invariants(void);
 extern void pbm_janus_on_victim(BufferDesc *buf);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
+extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
+extern uint64 pbm_janus_target_x16(void);
 
 /* pbm_evict.c */
 extern bool pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state);
