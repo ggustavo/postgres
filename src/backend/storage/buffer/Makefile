@@ -17,6 +17,11 @@ OBJS = \
 	buf_table.o \
 	bufmgr.o \
 	freelist.o \
-	localbuf.o
+	localbuf.o \
+	pbm.o \
+	pbm_evict.o \
+	pbm_index.o \
+	pbm_scan.o \
+	pbm_shmem.o
 
 include $(top_srcdir)/src/backend/common.mk
