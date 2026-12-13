@@ -375,9 +375,9 @@ pbm_evict_sample(uint64 *buf_state)
 }
 
 /*
- * Victim for StrategyGetBuffer() (5.2 of the plan): sampling,
- * else a random unpinned buffer.  The buffer is returned pinned, but not yet
- * tracked: the caller calls TrackNewBufferPin().
+ * Victim for StrategyGetBuffer() (5.2 of the plan): empty buffers, sampling,
+ * empty buffers again, else a random unpinned buffer.  The buffer is returned
+ * pinned, but not yet tracked: the caller calls TrackNewBufferPin().
  */
 BufferDesc *
 pbm_get_victim(uint64 *buf_state)
@@ -391,6 +391,15 @@ pbm_get_victim(uint64 *buf_state)
 		return buf;
 
 	buf = pbm_evict_sample(buf_state);
+	if (buf != NULL)
+		return buf;
+
+	/*
+	 * The sampling failed: look at the empty buffers again before the random
+	 * choice, as the original checks its free list a second time (others may
+	 * have freed buffers meanwhile).
+	 */
+	buf = pbm_empty_pop(buf_state);
 	if (buf != NULL)
 		return buf;
 
