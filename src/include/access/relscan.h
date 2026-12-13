@@ -105,6 +105,16 @@ typedef struct ParallelBlockTableScanDescData
 								 * no limit */
 	pg_atomic_uint64 phs_nallocated;	/* number of blocks allocated to
 										 * workers so far. */
+
+	/*
+	 * PBM: the registration of the scan (made by the leader) and the progress
+	 * and speed of the participants, which update them concurrently.
+	 */
+	struct PbmScan *pbm_scan;	/* NULL = not registered */
+	uint64		pbm_scan_id;	/* to detect that the entry was reused */
+	pg_atomic_uint32 pbm_nscanned;	/* total # scanned so far */
+	slock_t		pbm_speed_lk;	/* lock for the speed estimate */
+	float		pbm_est_scan_speed; /* combined speed estimate */
 }			ParallelBlockTableScanDescData;
 typedef struct ParallelBlockTableScanDescData *ParallelBlockTableScanDesc;
 
@@ -117,6 +127,13 @@ typedef struct ParallelBlockTableScanWorkerData
 	uint32		phsw_chunk_remaining;	/* # blocks left in this chunk */
 	uint32		phsw_chunk_size;	/* The number of blocks to allocate in
 									 * each I/O chunk for the scan */
+
+	/* PBM: progress and speed of this participant */
+	bool		pbm_inited;
+	BlockNumber pbm_last_reported_pos;
+	BlockNumber pbm_scanned_since_last_report;
+	uint64		pbm_last_report_time;
+	float		pbm_worker_speed;
 } ParallelBlockTableScanWorkerData;
 typedef struct ParallelBlockTableScanWorkerData *ParallelBlockTableScanWorker;
 
@@ -202,6 +219,9 @@ typedef struct IndexScanDescData
 
 	/* parallel index scan information, in shared memory */
 	struct ParallelIndexScanDescData *parallel_scan;
+
+	/* PBM: statistics of this scan, if registered (NULL otherwise) */
+	struct PbmIdxScan *pbm_stats;
 } IndexScanDescData;
 
 /* Generic structure for parallel scans */
@@ -210,6 +230,7 @@ typedef struct ParallelIndexScanDescData
 	RelFileLocator ps_locator;	/* physical table relation to scan */
 	RelFileLocator ps_indexlocator; /* physical index relation to scan */
 	Size		ps_offset_am;	/* Offset to am-specific structure */
+	struct PbmIdxScan *pbm_stats;	/* PBM: statistics of the scan, if the leader registered it */
 	char		ps_snapshot_data[FLEXIBLE_ARRAY_MEMBER];
 }			ParallelIndexScanDescData;
 
