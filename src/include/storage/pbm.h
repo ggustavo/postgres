@@ -34,19 +34,21 @@ extern PGDLLIMPORT int pbm_max_idx_rels;
 extern PGDLLIMPORT int pbm_max_concurrent_idx_scans;
 
 struct BufferDesc;
+struct buftag;
 
 /*
  * Hooks of the buffer manager.  They must only be called for shared buffers
  * (never RELPERSISTENCE_TEMP).
  *
  * pbm_on_new_buffer: a shared buffer got a new tag (BufferAlloc,
- *		ExtendBufferedRelShared); the caller holds a pin and the buffer
- *		mapping partition lock, and the buffer header lock is NOT held.
+ *		ExtendBufferedRelShared, which passes is_extend); the caller holds a
+ *		pin and the buffer mapping partition lock, and the buffer header lock
+ *		is NOT held.
  * pbm_on_evict: the tag of a buffer is about to be cleared; the caller holds
  *		the buffer header lock.
  * pbm_on_access: a backend pinned the buffer for a block (hit or miss).
  */
-extern void pbm_on_new_buffer(struct BufferDesc *buf);
+extern void pbm_on_new_buffer(struct BufferDesc *buf, bool is_extend);
 extern void pbm_on_evict(struct BufferDesc *buf);
 extern void pbm_on_access(struct BufferDesc *buf);
 
@@ -60,6 +62,25 @@ extern void pbm_empty_push(struct BufferDesc *buf);
 
 /* Victim choice for StrategyGetBuffer() (pbm_evict.c) */
 extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
+
+/*
+ * JANUS (pbm_janus.c): the buffer pool is split in a scan region (S), handled
+ * by the PBM-G rule, and a point region (P), handled by a windowed CLOCK.
+ * janus_is_s[buf_id] = 1 marks the pages of S.
+ *
+ * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
+ * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held).
+ * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
+ * pbm_janus_bgw_feed/reset: the background writer, aligned with the point
+ *		rule (BgBufferSync).
+ */
+extern PGDLLIMPORT uint8 *janus_is_s;
+
+extern void pbm_janus_on_hit(struct BufferDesc *buf);
+extern void pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
+extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
+extern int	pbm_janus_bgw_feed(int buf_id);
+extern void pbm_janus_bgw_reset(void);
 
 /*
  * Scans.  The shared state lives in the PBM scan map; the scan descriptor of

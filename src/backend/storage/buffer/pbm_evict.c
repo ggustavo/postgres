@@ -7,7 +7,8 @@
  * commit 4c71828), adapted to PostgreSQL 19: buffers are pinned by taking the
  * buffer header lock and bumping the refcount in one atomic step, the random
  * numbers come from a backend-local pg_prng state, and the number of
- * consecutive pinned draws is limited like in the clock sweep.
+ * consecutive pinned draws is limited.  JANUS (pbm_janus.c) draws only pages
+ * of its scan region here.
  *
  * IDENTIFICATION
  *	  src/backend/storage/buffer/pbm_evict.c
@@ -51,7 +52,7 @@ pbm_random_buffer(void)
  * success returns true and the new state in *new_state; the caller must
  * TrackNewBufferPin() the buffer.
  */
-static bool
+bool
 pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state)
 {
 	uint64		state = LockBufHdr(buf);
@@ -200,7 +201,7 @@ pbm_stack_pop(PbmVictim *v)
 
 /*
  * Push the unpinned buffers of a block group but the victim on the stack
- * (original evict_rest_of_block_group).  The chain is read under the group
+ * (original evict_rest_of_block_group); JANUS: only those of the scan region.  The chain is read under the group
  * lock; each buffer's tag is then read under its own header lock (the lock
  * order is header lock, then group lock, so they cannot be nested).
  */
@@ -235,7 +236,8 @@ pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *victim)
 			continue;
 
 		st = LockBufHdr(b);
-		if (BUF_STATE_GET_REFCOUNT(st) == 0 && (st & BM_TAG_VALID))
+		if (BUF_STATE_GET_REFCOUNT(st) == 0 && (st & BM_TAG_VALID) &&
+			janus_is_s[ids[i]])
 		{
 			vics[nvics].buf_id = ids[i];
 			vics[nvics].tag = b->tag;
@@ -250,7 +252,8 @@ pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *victim)
 
 /*
  * Take a buffer from the victim stack: the first stacked buffer that is still
- * unpinned and has the tag it had when stacked; stale entries are discarded.
+ * in the scan region, unpinned and has the tag it had when stacked; stale
+ * entries are discarded.
  */
 static BufferDesc *
 pbm_stack_get(uint64 *buf_state)
@@ -261,7 +264,9 @@ pbm_stack_get(uint64 *buf_state)
 	{
 		BufferDesc *buf = GetBufferDescriptor(v.buf_id);
 
-		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
+		/* a page moved to the point region since it was stacked is skipped */
+		if (janus_is_s[v.buf_id] &&
+			BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
 			pbm_try_pin(buf, &v.tag, buf_state))
 			return buf;
 	}
@@ -339,6 +344,10 @@ bh_fix_down(size_t i, PbmSample *h, size_t n)
 static inline void
 bh_heapify(PbmSample *h, size_t n)
 {
+	/* bh_parent(0) wraps around; a round of JANUS can end with one sample */
+	if (n < 2)
+		return;
+
 	for (size_t i = bh_parent(n - 1) + 1; i > 0; --i)
 		bh_fix_down(i - 1, h, n);
 }
@@ -351,19 +360,40 @@ bh_pop(PbmSample *h, size_t n)
 }
 
 /*
- * Choose a victim by sampling (original PBM_EvictPage).  Returns the buffer
- * pinned (the caller must TrackNewBufferPin() it), with its state in
- * *buf_state, or NULL if every sample was pinned or changed by someone else
- * (the caller then picks a buffer at random).
+ * One draw of the scan rule: from a random buffer, the first one of the scan
+ * region within PBM_JANUS_DRAW_WALK positions, or -1.
+ */
+static int
+pbm_janus_draw_scan(void)
+{
+	int			id = (int) pbm_random_buffer();
+
+	for (int i = 0; i < PBM_JANUS_DRAW_WALK; i++)
+	{
+		if (janus_is_s[id])
+			return id;
+		if (++id == NBuffers)
+			id = 0;
+	}
+	return -1;
+}
+
+/*
+ * Choose a victim of the scan region by sampling (original PBM_EvictPage,
+ * drawing only pages of the region).  Returns the buffer pinned (the caller
+ * must TrackNewBufferPin() it), with its state in *buf_state, or NULL if no
+ * page of the region was found or every sample was pinned or changed by
+ * someone else.
  */
 static BufferDesc *
 pbm_evict_sample(uint64 *buf_state)
 {
 	PbmSample	samples[PBM_EVICT_NUM_SAMPLES];
 	int			n_selected = 0;
+	int			n_lost = 0;		/* draws that found no page of the region */
 	int64		pinned_streak = 0;
 
-	while (n_selected < PBM_EVICT_NUM_SAMPLES)
+	while (n_selected + n_lost < PBM_EVICT_NUM_SAMPLES)
 	{
 		BufferDesc *buf;
 		PbmBufferMeta *meta;
@@ -382,14 +412,26 @@ pbm_evict_sample(uint64 *buf_state)
 		uint64		last_access;
 		uint64		next_access;
 
-		/* pick a random buffer; pinned buffers do not count as samples */
-		buf = GetBufferDescriptor(pbm_random_buffer());
+		/*
+		 * pick a random page of the scan region; pinned buffers do not count
+		 * as samples, and the region may be all pinned: then give up
+		 */
+		{
+			int			id = pbm_janus_draw_scan();
+
+			if (id < 0)
+			{
+				n_lost++;
+				continue;
+			}
+			buf = GetBufferDescriptor(id);
+		}
 		meta = pbm_buffer_meta(buf);
 
 		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) != 0)
 		{
-			if (++pinned_streak >= 2 * (int64) NBuffers)
-				elog(ERROR, "no unpinned buffers available");
+			if (++pinned_streak >= 2 * PBM_EVICT_NUM_SAMPLES)
+				break;
 			continue;
 		}
 
@@ -397,8 +439,8 @@ pbm_evict_sample(uint64 *buf_state)
 		if (BUF_STATE_GET_REFCOUNT(state) != 0)
 		{
 			UnlockBufHdr(buf);
-			if (++pinned_streak >= 2 * (int64) NBuffers)
-				elog(ERROR, "no unpinned buffers available");
+			if (++pinned_streak >= 2 * PBM_EVICT_NUM_SAMPLES)
+				break;
 			continue;
 		}
 		pinned_streak = 0;
@@ -458,6 +500,10 @@ pbm_evict_sample(uint64 *buf_state)
 		n_selected++;
 	}
 
+	/* no page of the scan region found */
+	if (n_selected == 0)
+		return NULL;
+
 	/* sort the samples: best victim first */
 	bh_heapify(samples, n_selected);
 
@@ -497,45 +543,53 @@ pbm_evict_sample(uint64 *buf_state)
 }
 
 /*
- * Victim for StrategyGetBuffer() (5.2 of the plan): sampling,
- * else a random unpinned buffer.  The buffer is returned pinned, but not yet
- * tracked: the caller calls TrackNewBufferPin().
+ * Victim of the scan region: the PBM-G rule (victim stack, then sampling)
+ * restricted to its pages.
+ */
+static BufferDesc *
+pbm_janus_get_scan(uint64 *buf_state)
+{
+	BufferDesc *buf;
+
+	if (pg_atomic_read_u32(&pbm->janus_s_count) == 0)
+		return NULL;
+
+	buf = pbm_stack_get(buf_state);
+	if (buf != NULL)
+		return buf;
+
+	return pbm_evict_sample(buf_state);
+}
+
+/*
+ * Victim for StrategyGetBuffer(): empty buffers first, as the free list of the
+ * original; then JANUS: the region above its share gives the victim, the other
+ * one if it has none, and a plain clock sweep over all buffers if neither
+ * does.  The buffer is returned pinned, but not yet tracked: the caller calls
+ * TrackNewBufferPin().
  */
 BufferDesc *
 pbm_get_victim(uint64 *buf_state)
 {
 	BufferDesc *buf;
-	int64		pinned_streak = 0;
+	bool		scan_first;
 
-	/* empty buffers first, as the free list of the original */
 	buf = pbm_empty_pop(buf_state);
 	if (buf != NULL)
 		return buf;
 
-	/* then the rest of the block group of an earlier victim */
-	buf = pbm_stack_get(buf_state);
-	if (buf != NULL)
-		return buf;
+	scan_first = (uint64) pg_atomic_read_u32(&pbm->janus_s_count) * 16 >
+		pg_atomic_read_u64(&pbm->janus_target_x16);
 
-	buf = pbm_evict_sample(buf_state);
-	if (buf != NULL)
-		return buf;
-
-	/*
-	 * Every sample got pinned or reused by someone else: pick any unpinned
-	 * buffer at random.
-	 */
-	for (;;)
+	for (int attempt = 0; attempt < 2; attempt++)
 	{
-		buf = GetBufferDescriptor(pbm_random_buffer());
-
-		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
-			pbm_try_pin(buf, NULL, buf_state))
-		{
+		if (scan_first == (attempt == 0))
+			buf = pbm_janus_get_scan(buf_state);
+		else
+			buf = pbm_janus_get_point(buf_state);
+		if (buf != NULL)
 			return buf;
-		}
-
-		if (++pinned_streak >= 2 * (int64) NBuffers)
-			elog(ERROR, "no unpinned buffers available");
 	}
+
+	return pbm_janus_get_any(buf_state);
 }

@@ -77,15 +77,26 @@
  * Fixed configuration of the policy: number of buffers sampled per eviction,
  * and the age after which the cached next access estimate of a block group is
  * recomputed (the defaults of the original).  PBM-G differs from PBM in two
- * choices, fixed in the code: the access frequency of a buffer is not used
- * (so it is not computed), and when a victim is chosen the other unpinned
- * buffers of its 1 MiB block group are stacked as the next victims (the
- * whole block group of the original, evict_rest_of_block_group).  The rest is
- * as in PBM: index scans are used, not requested samples are ordered by last
- * access (LRU), empty buffers first.
+ * choices, fixed in the code: the access frequency of a buffer is not used by
+ * the sampling, and when a victim is chosen the other unpinned buffers of its
+ * 1 MiB block group are stacked as the next victims (the whole block group of
+ * the original, evict_rest_of_block_group).  The rest is as in PBM: index
+ * scans are used, not requested samples are ordered by last access (LRU),
+ * empty buffers first.
+ *
+ * JANUS (pbm_janus.c) applies that rule to the scan region and has its own
+ * fixed parameters: the candidate window of the point region, the initial
+ * target of the scan region (percent of the buffers), the weight of a ghost
+ * hit of the scan region against one of the point region, and how far a draw
+ * of the scan rule walks from a random buffer to find a page of the region.
  */
 #define PBM_EVICT_NUM_SAMPLES		10
 #define PBM_BG_NAEST_MAX_AGE_NS		(10 * PBM_NS_PER_SEC)
+
+#define PBM_JANUS_WINDOW			16
+#define PBM_JANUS_TARGET_PCT		10
+#define PBM_JANUS_SCAN_WEIGHT		0.25
+#define PBM_JANUS_DRAW_WALK			256
 
 /* Minimum number of average accesses per block to track an index scan */
 #define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f
@@ -178,6 +189,9 @@ typedef struct PbmBlockGroup
 	/* cached estimate of the next access time */
 	pg_atomic_uint64 est_next_access;
 	pg_atomic_uint64 est_invalid_at;
+
+	/* JANUS: number of elements of scans_list (read without the lock) */
+	pg_atomic_uint32 nscans;
 } PbmBlockGroup;
 
 /* Key of the block group map: one entry = one segment of 256 groups */
@@ -288,8 +302,17 @@ typedef struct PbmBufferMeta
 	/* true while the buffer has an entry in the victim stack; pbm->victim_lock */
 	bool		on_stack;
 
-	/* time of the last access (for LRU among not requested buffers), slock */
+	/* JANUS: passed over once by the point rule because it was dirty; slock */
+	bool		janus_deferred;
+
+	/*
+	 * Access statistics, protected by slock: the time of the last access
+	 * (LRU of the scan rule) and the frequency of the original (only the
+	 * point rule of JANUS uses it)
+	 */
 	slock_t		slock;
+	int32		nrecent_accesses;
+	double		avg_recent_inter_access;
 	uint64		last_access;
 
 	/* index scan markers, protected by idx_slock */
@@ -370,6 +393,11 @@ typedef struct PbmShared
 	int32		nvictims;
 	int32		victim_start;
 	PbmVictim	victims[PBM_VICTIMS_MAX];
+
+	/* JANUS */
+	pg_atomic_uint32 janus_s_count;	/* pages of the scan region */
+	pg_atomic_uint64 janus_target_x16;	/* target of the scan region, 1/16 buffer */
+	pg_atomic_uint64 janus_evict_count[2];	/* evictions by region: 0 = P, 1 = S */
 } PbmShared;
 
 /* Shared areas (pointers set by the shmem machinery in every process) */
@@ -455,6 +483,22 @@ extern void pbm_init_block_group(PbmBlockGroup *bg);
 extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
 
 extern uint64 pbm_buffer_last_access(PbmBufferMeta *meta);
+extern uint64 pbm_janus_predict(PbmBufferMeta *meta, uint64 now,
+								uint64 *last_access);
+
+/* pbm_evict.c */
+extern bool pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state);
+
+/* pbm_janus.c */
+extern void pbm_janus_shmem_request(void);
+extern void pbm_janus_shmem_init(void);
+extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend);
+extern void pbm_janus_on_remove(BufferDesc *buf);
+extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
+extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
+
+/* freelist.c */
+extern uint32 StrategyClockTick(void);
 
 /* Snapshot of the fields of an index scan entry that the estimators read */
 typedef struct PbmIdxSnap

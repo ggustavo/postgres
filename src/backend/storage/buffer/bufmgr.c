@@ -1258,7 +1258,12 @@ PinBufferForBlock(Relation rel,
 
 	/* PBM: an access to a shared buffer, hit or miss */
 	if (persistence != RELPERSISTENCE_TEMP)
+	{
 		pbm_on_access(bufHdr);
+		/* JANUS: a hit may move a scan page to the point region */
+		if (*foundPtr)
+			pbm_janus_on_hit(bufHdr);
+	}
 
 	if (*foundPtr)
 		TrackBufferHit(io_object, io_context, rel, persistence, smgr, forkNum, blockNum);
@@ -2269,6 +2274,9 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	 */
 	LWLockRelease(newPartitionLock);
 
+	/* JANUS: a miss on a page evicted not long ago (a ghost) */
+	pbm_janus_on_miss(&newTag, newHash);
+
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
 	 * don't hold any conflicting locks. If so we'll have to undo our work
@@ -2356,7 +2364,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 					set_bits, 0, 0);
 
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
-	pbm_on_new_buffer(victim_buf_hdr);
+	pbm_on_new_buffer(victim_buf_hdr, false);
 
 	LWLockRelease(newPartitionLock);
 
@@ -2550,7 +2558,11 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	 * tag (see e.g. FlushDatabaseBuffers()).
 	 */
 
-	/* PBM: forget the page (buffer header lock held) */
+	/*
+	 * PBM: forget the page (buffer header lock held); JANUS leaves a ghost of
+	 * it first, while its region is known
+	 */
+	pbm_janus_on_victim(buf_hdr, hash);
 	pbm_on_evict(buf_hdr);
 
 	ClearBufferTag(&buf_hdr->tag);
@@ -3044,7 +3056,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 							0);
 
 			/* PBM: new buffer, accessed once */
-			pbm_on_new_buffer(victim_buf_hdr);
+			pbm_on_new_buffer(victim_buf_hdr, true);
 			pbm_on_access(victim_buf_hdr);
 
 			LWLockRelease(partition_lock);
@@ -3369,12 +3381,31 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			/*
-			 * PBM, original rules: a pin does not raise usage_count (the
-			 * original compiled the increase out unless the CLOCK mode was
-			 * selected, p4 bufmgr.c:1774-1792).  A new tag still gets
-			 * usage_count 1 in BufferAlloc, as in the original.
-			 */
+			if (janus_is_s[buf->buf_id])
+			{
+				/*
+				 * JANUS scan region, PBM rules: a pin does not raise
+				 * usage_count (the original compiled the increase out unless
+				 * the CLOCK mode was selected, p4 bufmgr.c:1774-1792).  A new
+				 * tag still gets usage_count 1 in BufferAlloc, as in the
+				 * original.
+				 */
+			}
+			else if (strategy == NULL)
+			{
+				/* Default case: increase usagecount unless already max. */
+				if (BUF_STATE_GET_USAGECOUNT(buf_state) < BM_MAX_USAGE_COUNT)
+					buf_state += BUF_USAGECOUNT_ONE;
+			}
+			else
+			{
+				/*
+				 * Ring buffers shouldn't evict others from pool.  Thus we
+				 * don't make usagecount more than 1.
+				 */
+				if (BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
+					buf_state += BUF_USAGECOUNT_ONE;
+			}
 
 			if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
 											   buf_state))
@@ -3997,6 +4028,7 @@ BgBufferSync(WritebackContext *wb_context)
 			next_to_clean = strategy_buf_id;
 			next_passes = strategy_passes;
 			bufs_to_lap = NBuffers;
+			pbm_janus_bgw_reset();
 		}
 	}
 	else
@@ -4013,6 +4045,7 @@ BgBufferSync(WritebackContext *wb_context)
 		next_to_clean = strategy_buf_id;
 		next_passes = strategy_passes;
 		bufs_to_lap = NBuffers;
+		pbm_janus_bgw_reset();
 	}
 
 	/* Update saved info for next time */
@@ -4101,8 +4134,16 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Execute the LRU scan */
 	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
 	{
-		int			sync_state = SyncOneBuffer(next_to_clean, true,
-											   wb_context);
+		/*
+		 * JANUS: the scan follows the rule of the point region; of each
+		 * window of candidates only the next victim is written, and the
+		 * window counts as one reusable buffer.
+		 */
+		int			sync_state = 0;
+		int			pick = pbm_janus_bgw_feed(next_to_clean);
+
+		if (pick >= 0)
+			sync_state = SyncOneBuffer(pick, true, wb_context) | BUF_REUSABLE;
 
 		if (++next_to_clean >= NBuffers)
 		{
@@ -4199,11 +4240,8 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	 */
 	buf_state = LockBufHdr(bufHdr);
 
-	/*
-	 * PBM: every unpinned buffer counts as reusable, as in the original
-	 * (p4 bufmgr.c:2595-2602).
-	 */
-	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0)
+	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
+		BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
 	{
 		result |= BUF_REUSABLE;
 	}

@@ -48,6 +48,8 @@ pbm_idxscan_stride(void)
 static void
 PbmShmemRequest(void *arg)
 {
+	pbm_janus_shmem_request();
+
 	ShmemRequestStruct(.name = "PBM Shared State",
 					   .size = sizeof(PbmShared),
 					   .alignment = PG_CACHE_LINE_SIZE,
@@ -151,6 +153,13 @@ PbmShmemInit(void *arg)
 	pbm->nvictims = 0;
 	pbm->victim_start = 0;
 
+	/* JANUS: every page starts in no region, the target of S at its default */
+	pg_atomic_init_u32(&pbm->janus_s_count, 0);
+	pg_atomic_init_u64(&pbm->janus_target_x16, 0);
+	pg_atomic_init_u64(&pbm->janus_evict_count[0], 0);
+	pg_atomic_init_u64(&pbm->janus_evict_count[1], 0);
+	pbm_janus_shmem_init();
+
 	/* Side vector of buffer metadata: all buffers start without a page */
 	for (int i = 0; i < NBuffers; i++)
 	{
@@ -165,6 +174,7 @@ PbmShmemInit(void *arg)
 		SpinLockInit(&m->slock);
 		SpinLockInit(&m->idx_slock);
 		m->on_stack = false;
+		m->janus_deferred = false;
 		m->last_access = PBM_NOT_REQUESTED;
 	}
 

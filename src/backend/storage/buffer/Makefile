@@ -21,6 +21,7 @@ OBJS = \
 	pbm.o \
 	pbm_evict.o \
 	pbm_index.o \
+	pbm_janus.o \
 	pbm_scan.o \
 	pbm_shmem.o
 

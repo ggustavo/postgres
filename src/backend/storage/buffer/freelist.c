@@ -20,6 +20,7 @@
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm.h"
+#include "storage/pbm_internal.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
@@ -167,6 +168,16 @@ ClockSweepTick(void)
 }
 
 /*
+ * The clock hand of the JANUS point region: it is the same hand, so that
+ * StrategySyncStart() tells the bgwriter where the next victims are.
+ */
+uint32
+StrategyClockTick(void)
+{
+	return ClockSweepTick();
+}
+
+/*
  * StrategyGetBuffer
  *
  *	Called by the bufmgr to get the next candidate buffer to use in
@@ -188,6 +199,12 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	int			bgwprocno;
 
 	*from_ring = false;
+
+	/*
+	 * JANUS: a bulk read uses no ring; its pages compete in the scan region.
+	 */
+	if (strategy != NULL && strategy->btype == BAS_BULKREAD)
+		strategy = NULL;
 
 	/*
 	 * If given a strategy object, see whether it can select a buffer. We
@@ -237,7 +254,7 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	pg_atomic_fetch_add_u32(&StrategyControl->numBufferAllocs, 1);
 
 	/*
-	 * PBM: choose the victim by sampling instead of the clock sweep.  The
+	 * PBM/JANUS: choose the victim with the policy (pbm_evict.c).  The
 	 * buffer comes back pinned; track the pin and add it to the ring like the
 	 * clock sweep does.
 	 */
@@ -443,10 +460,34 @@ GetAccessStrategy(BufferAccessStrategyType btype)
 BufferAccessStrategy
 GetAccessStrategyWithSize(BufferAccessStrategyType btype, int ring_size_kb)
 {
+	int			ring_buffers;
+	BufferAccessStrategy strategy;
+
 	Assert(ring_size_kb >= 0);
 
-	/* PBM reproduces the original: no access strategy rings */
-	return NULL;
+	/* Figure out how many buffers ring_size_kb is */
+	ring_buffers = ring_size_kb / (BLCKSZ / 1024);
+
+	/* 0 means unlimited, so no BufferAccessStrategy required */
+	if (ring_buffers == 0)
+		return NULL;
+
+	/* Cap to 1/8th of shared_buffers */
+	ring_buffers = Min(NBuffers / 8, ring_buffers);
+
+	/* NBuffers should never be less than 16, so this shouldn't happen */
+	Assert(ring_buffers > 0);
+
+	/* Allocate the object and initialize all elements to zeroes */
+	strategy = (BufferAccessStrategy)
+		palloc0(offsetof(BufferAccessStrategyData, buffers) +
+				ring_buffers * sizeof(Buffer));
+
+	/* Set fields that don't start out zero */
+	strategy->btype = btype;
+	strategy->nbuffers = ring_buffers;
+
+	return strategy;
 }
 
 /*
