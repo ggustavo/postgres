@@ -24,8 +24,7 @@
 #include "storage/relfilelocator.h"
 #include "utils/relcache.h"
 
-/* Block groups: 2^PBM_BLOCK_GROUP_SHIFT blocks (128 blocks = 1 MiB) */
-#define PBM_BLOCK_GROUP_SHIFT 7
+/* PBM_BLOCK_GROUP_SHIFT (block group size) comes from pbm_update.h */
 
 /* GUC variables */
 extern PGDLLIMPORT int pbm_max_scans;
