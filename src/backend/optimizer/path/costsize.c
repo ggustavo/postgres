@@ -627,6 +627,11 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	path->indextotalcost = indexTotalCost;
 	path->indexselectivity = indexSelectivity;
 
+	/* PBM: loop count, index correlation and table tuples, for the plan node */
+	path->path.loops = loop_count;
+	path->path.idx_correlation = indexCorrelation;
+	path->path.rel_tuples = baserel->tuples;
+
 	/* all costs for touching index itself included here */
 	startup_cost += indexStartupCost;
 	run_cost += indexTotalCost - indexStartupCost;

@@ -120,6 +120,7 @@ RelationGetIndexScan(Relation indexRelation, int nkeys, int norderbys)
 
 	scan->opaque = NULL;
 	scan->instrument = NULL;
+	scan->pbm_stats = NULL;
 
 	scan->xs_itup = NULL;
 	scan->xs_itupdesc = NULL;

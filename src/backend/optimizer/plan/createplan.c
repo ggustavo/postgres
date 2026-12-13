@@ -5431,6 +5431,9 @@ copy_generic_path_info(Plan *dest, Path *src)
 	dest->total_cost = src->total_cost;
 	dest->plan_rows = src->rows;
 	dest->plan_width = src->pathtarget->width;
+	dest->plan_loops = src->loops;
+	dest->plan_idx_correlation = src->idx_correlation;
+	dest->plan_rel_tuples = src->rel_tuples;
 	dest->parallel_aware = src->parallel_aware;
 	dest->parallel_safe = src->parallel_safe;
 }

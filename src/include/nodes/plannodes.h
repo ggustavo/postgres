@@ -213,6 +213,14 @@ typedef struct Plan
 	int			plan_width;
 
 	/*
+	 * PBM: estimates for index scans (zero for other nodes): repetitions of
+	 * the scan, correlation of the index with the table, tuples in the table
+	 */
+	double		plan_loops;
+	double		plan_idx_correlation;
+	double		plan_rel_tuples;
+
+	/*
 	 * information needed for parallel query
 	 */
 	/* engage parallel-aware logic? */
