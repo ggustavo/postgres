@@ -28,6 +28,11 @@
 #ifndef PBM_UPDATE_H
 #define PBM_UPDATE_H
 
+/* Block groups: 2^PBM_BLOCK_GROUP_SHIFT blocks (128 blocks = 1 MiB) */
+#ifndef PBM_BLOCK_GROUP_SHIFT
+#define PBM_BLOCK_GROUP_SHIFT 7
+#endif
+
 /* the first accesses are averaged exactly, later ones exponentially */
 #ifndef PBM_BUFFER_NUM_EXACT
 #define PBM_BUFFER_NUM_EXACT		4
@@ -184,10 +189,6 @@ pbm_bitmap_passed(const PbmBmGroup *groups, int len, int i, BlockNumber bg, uint
  * (original internal_PBM_ParallelWorker_ReportSeqScanPosition)
  *-------------------------------------------------------------------------
  */
-#ifndef PBM_BLOCK_GROUP_SHIFT
-#define PBM_BLOCK_GROUP_SHIFT 7
-#endif
-
 /*
  * The participant moved to new_page at time cur_time.  Updates its own state;
  * returns the position of the previous report and the blocks since then in

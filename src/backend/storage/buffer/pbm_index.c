@@ -132,7 +132,7 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 		return;
 	}
 
-	stats->id = id;
+	pg_atomic_write_u64(&stats->id, id);
 	stats->plan_rows = rows;
 	stats->plan_loops = loops;
 	stats->nblocks = nblocks;
@@ -155,7 +155,7 @@ pbm_register_index_scan(Relation rel, double rows, double loops, double idx_corr
 	stats->leading_scan_delay = PBM_NOT_REQUESTED;
 
 	/* attach to the scan */
-	pbm_registry_add(PBM_REG_IDX, stats, id);
+	pbm_registry_add(PBM_REG_IDX, stats);
 	scandesc->pbm_stats = stats;
 	if (pscan != NULL)
 		pscan->pbm_stats = stats;
@@ -174,7 +174,7 @@ pbm_idx_unregister_leading_scan(PbmIdxScan *stats)
 {
 	SpinLockAcquire(&stats->leading_scan_lock);
 	if (stats->leading_scan != NULL &&
-		stats->leading_scan_id == stats->leading_scan->id &&
+		stats->leading_scan_id == pg_atomic_read_u64(&stats->leading_scan->id) &&
 		stats->leading_scan_delay == pg_atomic_read_u64(&stats->leading_scan->trailing_delay))
 	{
 		pg_atomic_write_u64(&stats->leading_scan->trailing_delay, PBM_NOT_REQUESTED);
@@ -212,16 +212,14 @@ pbm_unregister_index_scan(IndexScanDesc scandesc)
 	LWLockRelease(&stats->rel_entry->lock);
 
 	scandesc->pbm_stats = NULL;
-	pbm_registry_remove(stats, stats->id);
+	pbm_registry_remove(PBM_REG_IDX, stats);
 	pbm_free_idxscan(stats);
 }
 
-/* An aborted transaction left the entry registered: drop it (no speed update) */
+/* Its resource owner was released with the entry registered: drop it (no speed update) */
 void
-pbm_idx_abort_cleanup(PbmIdxScan *stats, uint64 id)
+pbm_idx_abort_cleanup(PbmIdxScan *stats)
 {
-	if (stats->id != id)
-		return;
 
 	pbm_idx_unregister_leading_scan(stats);
 
@@ -248,7 +246,7 @@ pbm_check_trailing_scan(const PbmIdxMarker *old_mark, const PbmIdxMarker *new_ma
 		return;
 
 	/* the leading scan must not have ended or restarted */
-	if (!((uint32) old_mark->entry->id == old_mark->scan_id &&
+	if (!((uint32) pg_atomic_read_u64(&old_mark->entry->id) == old_mark->scan_id &&
 		  pg_atomic_read_u32(&old_mark->entry->loop_count) == old_mark->scan_loop_num))
 		return;
 
@@ -292,7 +290,7 @@ pbm_index_scan_buf_marker(IndexScanDesc scandesc, PbmIdxScan *stats)
 	/* marker to write for this scan */
 	new_mark.access_time = now;
 	new_mark.entry = stats;
-	new_mark.scan_id = (uint32) stats->id;
+	new_mark.scan_id = (uint32) pg_atomic_read_u64(&stats->id);
 	new_mark.scan_loop_num = pg_atomic_read_u32(&stats->loop_count);
 	new_mark.idx_rel_id = scandesc->indexRelation->rd_locator.relNumber;
 	new_mark.tuple = ItemPointerGetOffsetNumber(&scandesc->xs_heaptid);
@@ -622,7 +620,7 @@ pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested)
 			continue;
 
 		/* read the fields the estimators use, once */
-		sn.scan_id = e->id;
+		sn.scan_id = pg_atomic_read_u64(&e->id);
 		sn.nblocks = e->nblocks;
 		sn.correlation = e->correlation;
 		sn.plan_rows = e->plan_rows;

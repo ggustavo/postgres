@@ -124,6 +124,7 @@ PbmShmemInit(void *arg)
 		PbmScan    *s = &pbm_scans[i];
 
 		memset(s, 0, sizeof(PbmScan));
+		pg_atomic_init_u64(&s->id, 0);
 		pg_atomic_init_u64(&s->stats, 0);
 		pg_atomic_init_u64(&s->nalloced, 0);
 		s->next_free = (i + 1 < pbm_max_scans) ? i + 1 : -1;
@@ -140,6 +141,17 @@ PbmShmemInit(void *arg)
 	pbm->idxscan_free_head = -1;
 	pbm->idxscan_next_unused = 0;
 	pbm->idxscan_stride = pbm_idxscan_stride();
+	if (pbm_idxscans != NULL)
+	{
+		/* the entries are filled lazily, but their id is read by others */
+		for (int i = 0; i < pbm_max_concurrent_idx_scans; i++)
+		{
+			PbmIdxScan *s = (PbmIdxScan *) (pbm_idxscans +
+											(Size) i * pbm->idxscan_stride);
+
+			pg_atomic_init_u64(&s->id, 0);
+		}
+	}
 
 	/* Overflow block group */
 	pbm_init_block_group(&pbm->overflow_group);
@@ -269,7 +281,7 @@ pbm_alloc_scan(void)
 		s = &pbm_scans[pbm->scan_free_head];
 		pbm->scan_free_head = s->next_free;
 		s->next_free = -1;
-		s->id = pg_atomic_fetch_add_u64(&pbm->next_scan_id, 1);
+		pg_atomic_write_u64(&s->id, pg_atomic_fetch_add_u64(&pbm->next_scan_id, 1));
 	}
 	LWLockRelease(PbmScansLock);
 
@@ -280,8 +292,8 @@ void
 pbm_free_scan(PbmScan *scan)
 {
 	LWLockAcquire(PbmScansLock, LW_EXCLUSIVE);
-	Assert(scan->id != 0);
-	scan->id = 0;
+	Assert(pg_atomic_read_u64(&scan->id) != 0);
+	pg_atomic_write_u64(&scan->id, 0);
 	scan->next_free = pbm->scan_free_head;
 	pbm->scan_free_head = (int32) (scan - pbm_scans);
 	LWLockRelease(PbmScansLock);
@@ -319,7 +331,7 @@ pbm_free_idxscan(PbmIdxScan *stats)
 {
 	int32		idx = (int32) (((char *) stats - pbm_idxscans) / pbm->idxscan_stride);
 
-	stats->id = 0;
+	pg_atomic_write_u64(&stats->id, 0);
 	SpinLockAcquire(&pbm->idxscan_pool_lock);
 	stats->next_free = pbm->idxscan_free_head;
 	pbm->idxscan_free_head = idx;
