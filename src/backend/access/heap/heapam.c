@@ -718,9 +718,6 @@ heap_setscanlimits(TableScanDesc sscan, BlockNumber startBlk, BlockNumber numBlk
 	/* Check startBlk is valid (but allow case of zero blocks...) */
 	Assert(startBlk == 0 || startBlk < scan->rs_nblocks);
 
-	/* PBM: the registration was made for the whole relation */
-	heap_pbm_unregister(scan, true);
-
 	scan->rs_startblock = startBlk;
 	scan->rs_numblocks = numBlks;
 }
