@@ -58,6 +58,7 @@
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
+#include "storage/pbm.h"
 #include "storage/proc.h"
 #include "storage/proclist.h"
 #include "storage/procsignal.h"
@@ -1255,6 +1256,10 @@ PinBufferForBlock(Relation rel,
 		bufHdr = BufferAlloc(smgr, persistence, forkNum, blockNum,
 							 strategy, foundPtr, io_context);
 
+	/* PBM: an access to a shared buffer, hit or miss */
+	if (persistence != RELPERSISTENCE_TEMP)
+		pbm_on_access(bufHdr);
+
 	if (*foundPtr)
 		TrackBufferHit(io_object, io_context, rel, persistence, smgr, forkNum, blockNum);
 
@@ -2305,6 +2310,12 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
 
+		/*
+		 * PBM: the victim buffer was given up without a page; the PG19 has no
+		 * free list, so the PBM keeps it in its stack of empty buffers.
+		 */
+		pbm_empty_push(victim_buf_hdr);
+
 		*foundPtr = true;
 
 		if (!valid)
@@ -2343,6 +2354,9 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 
 	UnlockBufHdrExt(victim_buf_hdr, victim_buf_state,
 					set_bits, 0, 0);
+
+	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
+	pbm_on_new_buffer(victim_buf_hdr);
 
 	LWLockRelease(newPartitionLock);
 
@@ -2443,6 +2457,11 @@ retry:
 	 * linear scans of the buffer array don't think the buffer is valid.
 	 */
 	oldFlags = buf_state & BUF_FLAG_MASK;
+
+	/* PBM: forget the page (buffer header lock held) */
+	if ((oldFlags & BM_TAG_VALID))
+		pbm_on_evict(buf);
+
 	ClearBufferTag(&buf->tag);
 
 	UnlockBufHdrExt(buf, buf_state,
@@ -2460,6 +2479,9 @@ retry:
 	 * Done with mapping lock.
 	 */
 	LWLockRelease(oldPartitionLock);
+
+	/* PBM: the buffer has no page now (the PG19 has no free list) */
+	pbm_empty_push(buf);
 }
 
 /*
@@ -2527,6 +2549,10 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	 * cheaper pre-check for several linear scans of shared buffers use the
 	 * tag (see e.g. FlushDatabaseBuffers()).
 	 */
+
+	/* PBM: forget the page (buffer header lock held) */
+	pbm_on_evict(buf_hdr);
+
 	ClearBufferTag(&buf_hdr->tag);
 	UnlockBufHdrExt(buf_hdr, buf_state,
 					0,
@@ -2962,6 +2988,9 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			LWLockRelease(partition_lock);
 			UnpinBuffer(victim_buf_hdr);
 
+			/* PBM: the victim buffer was given up without a page */
+			pbm_empty_push(victim_buf_hdr);
+
 			buffers[i] = BufferDescriptorGetBuffer(existing_hdr);
 			buf_block = BufHdrGetBlock(existing_hdr);
 
@@ -3013,6 +3042,10 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			UnlockBufHdrExt(victim_buf_hdr, buf_state,
 							set_bits, 0,
 							0);
+
+			/* PBM: new buffer, accessed once */
+			pbm_on_new_buffer(victim_buf_hdr);
+			pbm_on_access(victim_buf_hdr);
 
 			LWLockRelease(partition_lock);
 
@@ -3336,21 +3369,12 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			if (strategy == NULL)
-			{
-				/* Default case: increase usagecount unless already max. */
-				if (BUF_STATE_GET_USAGECOUNT(buf_state) < BM_MAX_USAGE_COUNT)
-					buf_state += BUF_USAGECOUNT_ONE;
-			}
-			else
-			{
-				/*
-				 * Ring buffers shouldn't evict others from pool.  Thus we
-				 * don't make usagecount more than 1.
-				 */
-				if (BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
-					buf_state += BUF_USAGECOUNT_ONE;
-			}
+			/*
+			 * PBM, original rules: a pin does not raise usage_count (the
+			 * original compiled the increase out unless the CLOCK mode was
+			 * selected, p4 bufmgr.c:1774-1792).  A new tag still gets
+			 * usage_count 1 in BufferAlloc, as in the original.
+			 */
 
 			if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
 											   buf_state))
@@ -4175,8 +4199,11 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	 */
 	buf_state = LockBufHdr(bufHdr);
 
-	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-		BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
+	/*
+	 * PBM: every unpinned buffer counts as reusable, as in the original
+	 * (p4 bufmgr.c:2595-2602).
+	 */
+	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0)
 	{
 		result |= BUF_REUSABLE;
 	}

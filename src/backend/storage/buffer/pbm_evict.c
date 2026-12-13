@@ -1,0 +1,413 @@
+/*-------------------------------------------------------------------------
+ *
+ * pbm_evict.c
+ *	  Predictive Buffer Manager (PBM-sampling): choice of the victim buffer.
+ *
+ * This is PBM_EvictPage() of the original implementation (pbm.c:3459-3639 of
+ * commit 4c71828), adapted to PostgreSQL 19: buffers are pinned by taking the
+ * buffer header lock and bumping the refcount in one atomic step, the random
+ * numbers come from a backend-local pg_prng state, and the number of
+ * consecutive pinned draws is limited like in the clock sweep.
+ *
+ * IDENTIFICATION
+ *	  src/backend/storage/buffer/pbm_evict.c
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "common/pg_prng.h"
+#include "storage/bufmgr.h"
+#include "storage/pbm_internal.h"
+
+/* A randomly chosen buffer with the estimates computed for it */
+typedef struct PbmSample
+{
+	BufferDesc *buf;			/* the chosen buffer */
+	BufferTag	tag;			/* its tag when it was sampled */
+	uint64		next_access_time;	/* time to next access (not an instant) */
+	uint64		last_access;
+} PbmSample;
+
+/* Backend-local random state, seeded on first use */
+static pg_prng_state pbm_prng_state;
+static bool pbm_prng_seeded = false;
+
+static inline uint64
+pbm_random_buffer(void)
+{
+	if (unlikely(!pbm_prng_seeded))
+	{
+		pg_prng_seed(&pbm_prng_state, pg_prng_uint64(&pg_global_prng_state));
+		pbm_prng_seeded = true;
+	}
+	return pg_prng_uint64_range(&pbm_prng_state, 0, NBuffers - 1);
+}
+
+/*
+ * Pin the buffer if it is not pinned and (when 'tag' is not NULL) still has
+ * the given tag.  Takes the buffer header lock and raises the refcount in one
+ * atomic step, so a buffer being modified (BM_LOCKED) is waited for.  On
+ * success returns true and the new state in *new_state; the caller must
+ * TrackNewBufferPin() the buffer.
+ */
+static bool
+pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state)
+{
+	uint64		state = LockBufHdr(buf);
+	uint64		old_state;
+
+	if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
+		(tag != NULL && !BufferTagsEqual(&buf->tag, tag)))
+	{
+		UnlockBufHdr(buf);
+		return false;
+	}
+
+	old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+	*new_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+	return true;
+}
+
+/*
+ * Stack of empty buffers (D1 of REVIEW-5): the free list of the original
+ * (p4 freelist.c:337-341, check_free_list), which the PG19 removed.  A shared
+ * vector of buffer ids with a mark per buffer (no duplicates), protected by
+ * pbm->empty_lock.  Entries are hints: a stacked buffer can be pinned or get a
+ * page before it is popped, so pbm_empty_pop() checks it with the buffer
+ * header locked (as the original does with the free list) and drops it if it
+ * is no longer empty.  Never called with a buffer header lock held.
+ */
+void
+pbm_empty_push(BufferDesc *buf)
+{
+	PbmBufferMeta *meta;
+	uint32		n;
+
+	meta = pbm_buffer_meta(buf);
+	SpinLockAcquire(&pbm->empty_lock);
+	if (!meta->in_empty_stack)
+	{
+		n = pg_atomic_read_u32(&pbm->nempty);
+		Assert(n < (uint32) NBuffers);
+		pbm_empty_ids[n] = buf->buf_id;
+		meta->in_empty_stack = true;
+		pg_atomic_write_u32(&pbm->nempty, n + 1);
+	}
+	SpinLockRelease(&pbm->empty_lock);
+}
+
+/*
+ * Pop empty buffers until one is still empty and unpinned; return it pinned
+ * (not yet tracked) or NULL if the stack is exhausted.
+ */
+static BufferDesc *
+pbm_empty_pop(uint64 *buf_state)
+{
+	/* cheap test without the lock: nothing stacked, nothing to do */
+	while (pg_atomic_read_u32(&pbm->nempty) > 0)
+	{
+		BufferDesc *buf;
+		int32		id = -1;
+		uint32		n;
+		uint64		state;
+		uint64		old_state;
+
+		SpinLockAcquire(&pbm->empty_lock);
+		n = pg_atomic_read_u32(&pbm->nempty);
+		if (n > 0)
+		{
+			id = pbm_empty_ids[n - 1];
+			pbm_meta[id].in_empty_stack = false;
+			pg_atomic_write_u32(&pbm->nempty, n - 1);
+		}
+		SpinLockRelease(&pbm->empty_lock);
+		if (id < 0)
+			break;
+
+		buf = GetBufferDescriptor(id);
+		state = LockBufHdr(buf);
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 || (state & BM_TAG_VALID))
+		{
+			UnlockBufHdr(buf);
+			continue;
+		}
+
+		/* no page, so no block group */
+		Assert(pbm_meta[id].bg == NULL);
+		old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+		*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+		return buf;
+	}
+	return NULL;
+}
+
+/*
+ * Heap of samples, copied from the original: a max-heap (heapify, then pop the
+ * root repeatedly) ordered so that the best victim is first.
+ */
+static inline bool
+bh_bufsamp_cmp(const PbmSample *a, const PbmSample *b)
+{
+	/* `a` accessed further in the future or not requested while `b` is */
+	if (a->next_access_time > b->next_access_time)
+		return true;
+
+	/* if equal (usually: both not requested) evict the one accessed earlier (LRU) */
+	if (a->next_access_time == b->next_access_time)
+		return (a->last_access < b->last_access);
+
+	/* `b` is further away */
+	return false;
+}
+
+static inline size_t
+bh_parent(size_t i)
+{
+	return (i - 1) / 2;
+}
+
+static inline size_t
+bh_left(size_t i)
+{
+	return 2 * i + 1;
+}
+
+static inline size_t
+bh_right(size_t i)
+{
+	return 2 * i + 2;
+}
+
+static inline void
+bh_fix_down(size_t i, PbmSample *h, size_t n)
+{
+	for (;;)
+	{
+		size_t		l = bh_left(i);
+		size_t		r = bh_right(i);
+		size_t		m;			/* child to evict first */
+		PbmSample	tmp;
+
+		if (l >= n)
+			return;
+
+		if (r >= n)
+			m = l;
+		else if (bh_bufsamp_cmp(&h[l], &h[r]))
+			m = l;
+		else
+			m = r;
+
+		/* stop if the current one is already better */
+		if (bh_bufsamp_cmp(&h[i], &h[m]))
+			return;
+
+		tmp = h[i];
+		h[i] = h[m];
+		h[m] = tmp;
+		i = m;
+	}
+}
+
+static inline void
+bh_heapify(PbmSample *h, size_t n)
+{
+	for (size_t i = bh_parent(n - 1) + 1; i > 0; --i)
+		bh_fix_down(i - 1, h, n);
+}
+
+static inline void
+bh_pop(PbmSample *h, size_t n)
+{
+	h[0] = h[n - 1];
+	bh_fix_down(0, h, n - 1);
+}
+
+/*
+ * Choose a victim by sampling (original PBM_EvictPage).  Returns the buffer
+ * pinned (the caller must TrackNewBufferPin() it), with its state in
+ * *buf_state, or NULL if every sample was pinned or changed by someone else
+ * (the caller then picks a buffer at random).
+ */
+static BufferDesc *
+pbm_evict_sample(uint64 *buf_state)
+{
+	PbmSample	samples[PBM_EVICT_NUM_SAMPLES];
+	int			n_selected = 0;
+	int64		pinned_streak = 0;
+
+	while (n_selected < PBM_EVICT_NUM_SAMPLES)
+	{
+		BufferDesc *buf;
+		PbmBufferMeta *meta;
+		uint64		state;
+		BufferTag	tag;
+		PbmBlockGroup *bgdata;
+		PbmIdxRel  *iscan;
+		uint64		trailing;
+		uint64		now;
+		bool		requested;
+		bool		requested_idx = false;
+		bool		requested_seq = false;
+		bool		has_trailing;
+		int			naccesses;
+		uint64		bg_next_consumption;
+		uint64		idx_next_consumption;
+		uint64		buffer_est_inter_access;
+		uint64		last_access;
+		uint64		next_access;
+
+		/* pick a random buffer; pinned buffers do not count as samples */
+		buf = GetBufferDescriptor(pbm_random_buffer());
+		meta = pbm_buffer_meta(buf);
+
+		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) != 0)
+		{
+			if (++pinned_streak >= 2 * (int64) NBuffers)
+				elog(ERROR, "no unpinned buffers available");
+			continue;
+		}
+
+		state = LockBufHdr(buf);
+		if (BUF_STATE_GET_REFCOUNT(state) != 0)
+		{
+			UnlockBufHdr(buf);
+			if (++pinned_streak >= 2 * (int64) NBuffers)
+				elog(ERROR, "no unpinned buffers available");
+			continue;
+		}
+		pinned_streak = 0;
+
+		/* no valid page (so no block group): just use the buffer */
+		if (!(state & BM_TAG_VALID))
+		{
+			uint64		old_state;
+
+			Assert(meta->bg == NULL);
+			old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+			*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+			return buf;
+		}
+
+		/* copy the tag and the PBM links before unlocking */
+		Assert(meta->bg != NULL);
+		tag = buf->tag;
+		bgdata = meta->bg;
+		iscan = meta->iscan;
+		trailing = pg_atomic_read_u64(&meta->trailing_idx_next_access);
+		UnlockBufHdr(buf);
+
+		/* times to next access; "next access" here is a time, not an instant */
+		now = pbm_now_ns();
+		bg_next_consumption = pbm_bg_time_to_next(bgdata, &requested_seq, now);
+		idx_next_consumption = pbm_idx_time_to_next(iscan, tag.blockNum, &requested_idx);
+		buffer_est_inter_access = pbm_buffer_est_inter_access(meta, now, &naccesses,
+															  &last_access);
+		has_trailing = (trailing > now) && (trailing != PBM_NOT_REQUESTED);
+		requested = (requested_idx || requested_seq);
+
+		/* combine the estimates as the original does */
+		next_access = INT64_MAX;
+		if (requested_seq)
+			next_access = bg_next_consumption;
+		if (requested_idx)
+			next_access = Min(next_access, idx_next_consumption);
+		if (naccesses > 1)
+		{
+			next_access = Min(next_access, buffer_est_inter_access);
+			/* requested: ordered by its estimate, not by LRU */
+			requested = true;
+		}
+		if (has_trailing)
+		{
+			/*
+			 * The original compares the absolute instant "trailing" with
+			 * relative times (a unit error of the original, kept: plan 5.6).
+			 */
+			next_access = Min(next_access, trailing);
+			requested = true;
+		}
+
+		if (!requested)
+			next_access = PBM_NOT_REQUESTED;
+
+		/* keep it as a sample */
+		samples[n_selected].buf = buf;
+		samples[n_selected].tag = tag;
+		samples[n_selected].next_access_time = next_access;
+		samples[n_selected].last_access = last_access;
+		n_selected++;
+	}
+
+	/* sort the samples: best victim first */
+	bh_heapify(samples, n_selected);
+
+	/*
+	 * Walk the samples best first (the original evicts one victim per round):
+	 * the first one that is still unpinned and unchanged is the victim.  Not
+	 * requested samples are ordered among themselves by last access (LRU).
+	 */
+	while (n_selected > 0)
+	{
+		BufferDesc *buf = samples[0].buf;
+		uint64		state = LockBufHdr(buf);
+
+		if (BUF_STATE_GET_REFCOUNT(state) == 0 &&
+			BufferTagsEqual(&buf->tag, &samples[0].tag))
+		{
+			uint64		old_state;
+
+			/* pin it: it is the victim */
+			old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+			*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+			return buf;
+		}
+
+		UnlockBufHdr(buf);
+
+		/* pinned or reused by someone else: next best */
+		bh_pop(samples, n_selected);
+		--n_selected;
+	}
+
+	return NULL;
+}
+
+/*
+ * Victim for StrategyGetBuffer() (5.2 of the plan): sampling,
+ * else a random unpinned buffer.  The buffer is returned pinned, but not yet
+ * tracked: the caller calls TrackNewBufferPin().
+ */
+BufferDesc *
+pbm_get_victim(uint64 *buf_state)
+{
+	BufferDesc *buf;
+	int64		pinned_streak = 0;
+
+	/* empty buffers first, as the free list of the original */
+	buf = pbm_empty_pop(buf_state);
+	if (buf != NULL)
+		return buf;
+
+	buf = pbm_evict_sample(buf_state);
+	if (buf != NULL)
+		return buf;
+
+	/*
+	 * Every sample got pinned or reused by someone else: pick any unpinned buffer at random.
+	 */
+	for (;;)
+	{
+		buf = GetBufferDescriptor(pbm_random_buffer());
+
+		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
+			pbm_try_pin(buf, NULL, buf_state))
+		{
+			return buf;
+		}
+
+		if (++pinned_streak >= 2 * (int64) NBuffers)
+			elog(ERROR, "no unpinned buffers available");
+	}
+}
