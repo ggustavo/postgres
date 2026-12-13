@@ -4028,7 +4028,6 @@ BgBufferSync(WritebackContext *wb_context)
 			next_to_clean = strategy_buf_id;
 			next_passes = strategy_passes;
 			bufs_to_lap = NBuffers;
-			pbm_janus_bgw_reset();
 		}
 	}
 	else
@@ -4045,7 +4044,6 @@ BgBufferSync(WritebackContext *wb_context)
 		next_to_clean = strategy_buf_id;
 		next_passes = strategy_passes;
 		bufs_to_lap = NBuffers;
-		pbm_janus_bgw_reset();
 	}
 
 	/* Update saved info for next time */
@@ -4134,16 +4132,8 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Execute the LRU scan */
 	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
 	{
-		/*
-		 * JANUS: the scan follows the rule of the point region; of each
-		 * window of candidates only the next victim is written, and the
-		 * window counts as one reusable buffer.
-		 */
-		int			sync_state = 0;
-		int			pick = pbm_janus_bgw_feed(next_to_clean);
-
-		if (pick >= 0)
-			sync_state = SyncOneBuffer(pick, true, wb_context) | BUF_REUSABLE;
+		int			sync_state = SyncOneBuffer(next_to_clean, true,
+											   wb_context);
 
 		if (++next_to_clean >= NBuffers)
 		{

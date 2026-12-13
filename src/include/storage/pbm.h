@@ -71,8 +71,6 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
  * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
  * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held).
  * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
- * pbm_janus_bgw_feed/reset: the background writer, aligned with the point
- *		rule (BgBufferSync).
  */
 extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
 
@@ -92,8 +90,6 @@ pbm_janus_set_s(int buf_id, bool is_s)
 extern void pbm_janus_on_hit(struct BufferDesc *buf);
 extern void pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
 extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
-extern int	pbm_janus_bgw_feed(int buf_id);
-extern void pbm_janus_bgw_reset(void);
 
 /*
  * Scans.  The shared state lives in the PBM scan map; the scan descriptor of
