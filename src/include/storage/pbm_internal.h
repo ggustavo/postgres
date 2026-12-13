@@ -137,7 +137,8 @@ typedef struct PbmScanStats
 /* Entry of the scan map (original ScanData) */
 typedef struct PbmScan
 {
-	uint64		id;				/* 0 = free slot */
+	pg_atomic_uint64 id;		/* 0 = free slot; written under the pool's
+								 * lock, read without it (identity checks) */
 	RelFileLocator rlocator;
 	ForkNumber	fork;
 	BlockNumber start_block;	/* where the scan started */
@@ -191,10 +192,27 @@ typedef struct PbmBgKey
 typedef struct PbmBgSegment
 {
 	PbmBgKey	key;
-	struct PbmBgSegment *seg_next;
+	struct PbmBgSegment *seg_next;	/* written under PbmBlocksLock (exclusive),
+									 * read without it: pbm_bg_seg_next() */
 	struct PbmBgSegment *seg_prev;
 	PbmBlockGroup groups[PBM_BG_SEG_SIZE];
 } PbmBgSegment;
+
+/*
+ * Next segment of the chain of a relation.  The link is followed without
+ * PbmBlocksLock: the writer initializes the segment, issues a write barrier and
+ * only then stores the link (pbm_init_bg_segments), and the reader issues a
+ * read barrier between loading the link and using the segment.  Segments are
+ * never removed from the map, so a segment that was reachable stays valid.
+ */
+static inline PbmBgSegment *
+pbm_bg_seg_next(PbmBgSegment *seg)
+{
+	PbmBgSegment *next = *((PbmBgSegment *volatile *) &seg->seg_next);
+
+	pg_read_barrier();
+	return next;
+}
 
 /*-------------------------------------------------------------------------
  * Index scans
@@ -204,7 +222,8 @@ typedef struct PbmBgSegment
 /* Statistics of one registered index scan (original IndexScanStatsEntry) */
 typedef struct PbmIdxScan
 {
-	uint64		id;				/* 0 = free slot */
+	pg_atomic_uint64 id;		/* 0 = free slot; written under the pool's
+								 * lock, read without it (identity checks) */
 
 	/* planner statistics */
 	double		plan_rows;
@@ -272,7 +291,13 @@ typedef struct PbmIdxMarker
 
 typedef struct PbmBufferMeta
 {
-	/* protected by the buffer header lock; NULL iff the buffer has no valid page */
+	/*
+	 * NULL iff the buffer has no valid page.  Set by pbm_on_new_buffer, last,
+	 * while the loading backend holds a pin (not the buffer header lock), and
+	 * cleared by pbm_on_evict under the buffer header lock with no pin.  It is
+	 * read by a backend holding a pin, or under the buffer header lock with
+	 * refcount 0: the pin and its release order the store before such reads.
+	 */
 	PbmBlockGroup *bg;
 	PbmIdxRel  *iscan;			/* index scans of the buffer's relation */
 
@@ -483,16 +508,16 @@ extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now
 extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);
 extern uint64 pbm_idx_time_to_next(PbmIdxRel *rel, BlockNumber blk, bool *requested);
 
-/* pbm_scan.c, pbm_index.c: cleanup of an entry left over by an aborted transaction */
-extern void pbm_scan_abort_cleanup(PbmScan *scan, uint64 id);
-extern void pbm_idx_abort_cleanup(PbmIdxScan *stats, uint64 id);
+/* pbm_scan.c, pbm_index.c: cleanup of an entry its resource owner left over */
+extern void pbm_scan_abort_cleanup(PbmScan *scan);
+extern void pbm_idx_abort_cleanup(PbmIdxScan *stats);
 
 /* pbm.c: registry of the scans this backend has registered */
 #define PBM_REG_SCAN	0
 #define PBM_REG_IDX		1
 extern void pbm_registry_reserve(void);
-extern void pbm_registry_add(int kind, void *ptr, uint64 id);
-extern void pbm_registry_remove(void *ptr, uint64 id);
+extern void pbm_registry_add(int kind, void *ptr);
+extern void pbm_registry_remove(int kind, void *ptr);
 
 /* pbm_shmem.c */
 extern PbmScanListElem *pbm_alloc_scan_elem(void);

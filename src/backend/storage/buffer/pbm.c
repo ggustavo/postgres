@@ -15,10 +15,9 @@
 
 #include <time.h>
 
-#include "access/xact.h"
 #include "storage/pbm_internal.h"
 #include "utils/hsearch.h"
-#include "utils/memutils.h"
+#include "utils/resowner.h"
 
 /*
  * GUC variables: only the sizes of the shared structures are parameters; the
@@ -177,7 +176,10 @@ pbm_on_new_buffer(BufferDesc *buf)
 	rlocator = BufTagGetRelFileLocator(&buf->tag);
 	meta->iscan = pbm_idxrel_get_or_create(&rlocator);
 
-	/* published last: samplers read it under the buffer header lock */
+	/*
+	 * Published last, under our pin: samplers read it under the buffer header
+	 * lock once the refcount is back to 0 (see PbmBufferMeta.bg).
+	 */
 	meta->bg = group;
 }
 
@@ -255,125 +257,63 @@ pbm_on_access(BufferDesc *buf)
  *
  * Scans are unregistered when the executor ends them.  A scan whose
  * transaction (or subtransaction) aborts is never ended, so its entries in
- * the shared maps would stay forever.  The backend therefore remembers each
- * registration (only the shared entry and its id: the local scan state may
- * already be gone) and drops what is left when the transaction aborts.
+ * the shared maps would stay forever.  Each registration is therefore
+ * remembered by the current resource owner, like the relcache reference the
+ * scan descriptor holds: the owner drops what is left when it is released.
+ * Tying the entry to the owner (and not to the subtransaction) keeps a
+ * cursor's scan registered while the cursor is alive, even if a
+ * subtransaction in which it was fetched from aborts.
  *-------------------------------------------------------------------------
  */
-typedef struct PbmRegEntry
-{
-	int			kind;
-	void	   *ptr;
-	uint64		id;
-	SubTransactionId subid;
-} PbmRegEntry;
-
-static PbmRegEntry *pbm_reg = NULL;
-static int	pbm_reg_len = 0;
-static int	pbm_reg_cap = 0;
-static bool pbm_reg_callbacks = false;
-
 static void
-pbm_reg_cleanup_entry(const PbmRegEntry *e)
+pbm_res_release_scan(Datum res)
 {
-	if (e->kind == PBM_REG_SCAN)
-		pbm_scan_abort_cleanup((PbmScan *) e->ptr, e->id);
-	else
-		pbm_idx_abort_cleanup((PbmIdxScan *) e->ptr, e->id);
+	pbm_scan_abort_cleanup((PbmScan *) DatumGetPointer(res));
 }
 
 static void
-pbm_xact_callback(XactEvent event, void *arg)
+pbm_res_release_idx(Datum res)
 {
-	switch (event)
-	{
-		case XACT_EVENT_ABORT:
-		case XACT_EVENT_PARALLEL_ABORT:
-		case XACT_EVENT_COMMIT:
-		case XACT_EVENT_PARALLEL_COMMIT:
-		case XACT_EVENT_PREPARE:
-			break;
-		default:
-			return;
-	}
-
-#ifdef USE_ASSERT_CHECKING
-	if (event != XACT_EVENT_ABORT && event != XACT_EVENT_PARALLEL_ABORT && pbm_reg_len > 0)
-		elog(WARNING, "PBM: %d scans still registered at the end of the transaction", pbm_reg_len);
-#endif
-
-	/* nothing outlives the transaction */
-	for (int i = pbm_reg_len - 1; i >= 0; i--)
-		pbm_reg_cleanup_entry(&pbm_reg[i]);
-	pbm_reg_len = 0;
+	pbm_idx_abort_cleanup((PbmIdxScan *) DatumGetPointer(res));
 }
 
-static void
-pbm_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
-					 SubTransactionId parentSubid, void *arg)
+static const ResourceOwnerDesc pbm_scan_resowner_desc =
 {
-	if (event != SUBXACT_EVENT_ABORT_SUB)
-		return;
+	.name = "PBM sequential scan",
+	.release_phase = RESOURCE_RELEASE_BEFORE_LOCKS,
+	.release_priority = RELEASE_PRIO_FIRST,
+	.ReleaseResource = pbm_res_release_scan,
+	.DebugPrint = NULL
+};
 
-	/* the aborted subtransaction and its children have ids >= mySubid */
-	while (pbm_reg_len > 0 && pbm_reg[pbm_reg_len - 1].subid >= mySubid)
-	{
-		pbm_reg_cleanup_entry(&pbm_reg[pbm_reg_len - 1]);
-		pbm_reg_len--;
-	}
-}
+static const ResourceOwnerDesc pbm_idx_resowner_desc =
+{
+	.name = "PBM index scan",
+	.release_phase = RESOURCE_RELEASE_BEFORE_LOCKS,
+	.release_priority = RELEASE_PRIO_FIRST,
+	.ReleaseResource = pbm_res_release_idx,
+	.DebugPrint = NULL
+};
 
 /* Make room for one more entry; may fail with out of memory, so call it first */
 void
 pbm_registry_reserve(void)
 {
-	if (!pbm_reg_callbacks)
-	{
-		RegisterXactCallback(pbm_xact_callback, NULL);
-		RegisterSubXactCallback(pbm_subxact_callback, NULL);
-		pbm_reg_callbacks = true;
-	}
-
-	if (pbm_reg_len < pbm_reg_cap)
-		return;
-
-	if (pbm_reg == NULL)
-	{
-		pbm_reg_cap = 16;
-		pbm_reg = MemoryContextAlloc(TopMemoryContext, sizeof(PbmRegEntry) * pbm_reg_cap);
-	}
-	else
-	{
-		pbm_reg = repalloc(pbm_reg, sizeof(PbmRegEntry) * pbm_reg_cap * 2);
-		pbm_reg_cap *= 2;
-	}
+	ResourceOwnerEnlarge(CurrentResourceOwner);
 }
 
 /* Remember a registration; pbm_registry_reserve() was called before, so it cannot fail */
 void
-pbm_registry_add(int kind, void *ptr, uint64 id)
+pbm_registry_add(int kind, void *ptr)
 {
-	PbmRegEntry *e;
-
-	Assert(pbm_reg_len < pbm_reg_cap);
-	e = &pbm_reg[pbm_reg_len++];
-	e->kind = kind;
-	e->ptr = ptr;
-	e->id = id;
-	e->subid = GetCurrentSubTransactionId();
+	ResourceOwnerRemember(CurrentResourceOwner, PointerGetDatum(ptr),
+						  kind == PBM_REG_SCAN ? &pbm_scan_resowner_desc : &pbm_idx_resowner_desc);
 }
 
+/* Forget a registration (the scan was ended; same owner as when it began) */
 void
-pbm_registry_remove(void *ptr, uint64 id)
+pbm_registry_remove(int kind, void *ptr)
 {
-	for (int i = pbm_reg_len - 1; i >= 0; i--)
-	{
-		if (pbm_reg[i].ptr == ptr && pbm_reg[i].id == id)
-		{
-			memmove(&pbm_reg[i], &pbm_reg[i + 1],
-					sizeof(PbmRegEntry) * (pbm_reg_len - i - 1));
-			pbm_reg_len--;
-			return;
-		}
-	}
+	ResourceOwnerForget(CurrentResourceOwner, PointerGetDatum(ptr),
+						kind == PBM_REG_SCAN ? &pbm_scan_resowner_desc : &pbm_idx_resowner_desc);
 }

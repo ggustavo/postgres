@@ -71,7 +71,7 @@ static PbmBgSegment *
 pbm_bgit_advance_one(PbmBgIterator *it)
 {
 	Assert(it->entry != NULL);
-	it->entry = it->entry->seg_next;
+	it->entry = pbm_bg_seg_next(it->entry);
 	return it->entry;
 }
 
@@ -155,6 +155,7 @@ pbm_init_bg_segments(const RelFileLocator *rlocator, ForkNumber fork,
 			if (prev != NULL)
 			{
 				Assert(prev->seg_next == NULL);
+				pg_write_barrier();
 				prev->seg_next = cur;
 				cur->seg_prev = prev;
 			}
@@ -390,7 +391,7 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	}
 
 	/* add the scan to every block group it will read */
-	for (PbmBgSegment *seg = first_seg; bgnum < ngroups; seg = seg->seg_next)
+	for (PbmBgSegment *seg = first_seg; bgnum < ngroups; seg = pbm_bg_seg_next(seg))
 	{
 		Assert(seg != NULL);
 
@@ -412,7 +413,7 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	}
 
 	/* the scan remembers its entry and its position */
-	pbm_registry_add(PBM_REG_SCAN, scan, scan->id);
+	pbm_registry_add(PBM_REG_SCAN, scan);
 	local->scan = scan;
 	local->last_report_time = pbm_now_ns();
 	local->last_pos = startblock;
@@ -463,7 +464,7 @@ pbm_register_parallel_seq_scan(Relation rel, struct ParallelBlockTableScanDescDa
 	/* a new scan: the progress and the speed start from zero */
 	pg_atomic_write_u32(&pbscan->pbm_nscanned, 0);
 	pbscan->pbm_est_scan_speed = 0.0f;
-	pbscan->pbm_scan_id = scan->id;
+	pbscan->pbm_scan_id = pg_atomic_read_u64(&scan->id);
 	pbscan->pbm_scan = scan;
 }
 
@@ -542,24 +543,20 @@ pbm_unregister_scan(PbmLocalScan *local)
 	}
 	LWLockRelease(PbmScansLock);
 
-	pbm_registry_remove(scan, scan->id);
+	pbm_registry_remove(PBM_REG_SCAN, scan);
 	pbm_free_scan(scan);
 	local->scan = NULL;
 }
 
 /*
- * The transaction (or subtransaction) that registered the scan aborted
- * without ending it.  The local state of the scan may be gone, so remove the
- * scan from every block group of its relation and free its entry.  'id'
- * tells if the entry is still the same one.
+ * The resource owner that registered the scan was released without the scan
+ * being ended (abort).  The local state of the scan may be gone, so remove
+ * the scan from every block group of its relation and free its entry.
  */
 void
-pbm_scan_abort_cleanup(PbmScan *scan, uint64 id)
+pbm_scan_abort_cleanup(PbmScan *scan)
 {
 	BlockNumber upper;
-
-	if (scan->id != id)
-		return;
 
 	upper = (scan->nblocks > 0 ? PBM_BLOCK_GROUP(scan->nblocks - 1) + 1 : 0);
 	if (upper > 0)
@@ -624,7 +621,7 @@ pbm_parallel_participant_init(PbmLocalScan *local,
 	PbmScan    *scan = pbscan->pbm_scan;
 
 	/* the registration is gone (scan finished or restarted) */
-	if (scan == NULL || scan->id != pbscan->pbm_scan_id)
+	if (scan == NULL || pg_atomic_read_u64(&scan->id) != pbscan->pbm_scan_id)
 		return;
 
 	pw->pbm_last_reported_pos = pos;
@@ -662,7 +659,7 @@ pbm_parallel_report_internal(PbmLocalScan *local,
 	float		delta_speed;
 	bool		speed_changed;
 
-	if (scan == NULL || scan->id != pbscan->pbm_scan_id)
+	if (scan == NULL || pg_atomic_read_u64(&scan->id) != pbscan->pbm_scan_id)
 		return;
 
 	nblocks = scan->nblocks;
@@ -732,6 +729,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	const BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
 	TBMIterator it;
 	TBMIterateResult res;
+	dsa_pointer it_dp = InvalidDsaPointer;
 	PbmBmGroup *vec;
 	int			len = 0;
 	int			cap = 4;
@@ -746,10 +744,15 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP || nblocks == 0)
 		return;
 
-	pbm_registry_reserve();
-
+	/*
+	 * A parallel bitmap is read with a shared iterator state of our own (the
+	 * one of the scan is not touched); it is freed once the groups are known.
+	 */
 	if (parallel)
-		it = tbm_begin_iterate(tbm, dsa, tbm_prepare_shared_iterate(tbm));
+	{
+		it_dp = tbm_prepare_shared_iterate(tbm);
+		it = tbm_begin_iterate(tbm, dsa, it_dp);
+	}
 	else
 		it = tbm_begin_iterate(tbm, NULL, InvalidDsaPointer);
 
@@ -774,6 +777,8 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 			vec[len - 1].nblocks++;
 	}
 	tbm_end_iterate(&it);
+	if (DsaPointerIsValid(it_dp))
+		tbm_free_shared_area(dsa, it_dp);
 
 	/* nothing will be scanned, or a block beyond the relation (it grew): do not register */
 	if (len == 0 || vec[len - 1].group >= pbm_num_block_groups(nblocks))
@@ -781,6 +786,12 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 		pfree(vec);
 		return;
 	}
+
+	/*
+	 * Room to remember the registration, after the iteration (reading a
+	 * shared bitmap may attach DSM segments, remembered by the same owner).
+	 */
+	pbm_registry_reserve();
 
 	if (!pbm_reserve_scan_elems(len))
 	{
@@ -829,7 +840,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 		PbmScanListElem *elem;
 
 		while (seg->key.seg < group_seg)
-			seg = seg->seg_next;
+			seg = pbm_bg_seg_next(seg);
 
 		bg = &seg->groups[vec[i].group % PBM_BG_SEG_SIZE];
 		elem = pbm_alloc_scan_elem();
@@ -844,7 +855,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 		cnt += vec[i].nblocks;
 	}
 
-	pbm_registry_add(PBM_REG_SCAN, scan, scan->id);
+	pbm_registry_add(PBM_REG_SCAN, scan);
 	local->scan = scan;
 	local->last_pos = 0;
 	local->last_report_time = pbm_now_ns();
@@ -902,6 +913,20 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
  * ScanTimeToNextConsumption).  Note that the original shifts the distance,
  * stored in blocks, by the block group shift once more here; we keep it.
  */
+/*
+ * A time computed as a float, in ns.  The original converts it with (long),
+ * which is undefined for NaN, infinity and values from 2^63 on (a speed
+ * estimate close to 0); x86-64 gives 2^63 for all of them.  Keep that value,
+ * without the undefined conversion.
+ */
+static inline uint64
+pbm_float_to_time(float t)
+{
+	if (!(t < 9223372036854775808.0f))	/* also true for NaN */
+		return UINT64CONST(0x8000000000000000);
+	return (uint64) (long) t;
+}
+
 static uint64
 pbm_scan_time_to_next(const PbmScanListElem *elem)
 {
@@ -909,7 +934,7 @@ pbm_scan_time_to_next(const PbmScanListElem *elem)
 	const BlockNumber blocks_behind = PBM_GROUP_TO_FIRST_BLOCK(elem->blocks_behind);
 	BlockNumber blocks_remaining;
 	PbmScanStats stats;
-	long		res;
+	uint64		res;
 	uint64		nalloced = pg_atomic_read_u64(&s->nalloced);
 
 	stats = pbm_scan_stats_read(s);
@@ -925,7 +950,7 @@ pbm_scan_time_to_next(const PbmScanListElem *elem)
 		else
 			blocks_remaining = blocks_behind - stats.blocks_scanned;
 
-		res = (long) ((float) blocks_remaining / stats.est_speed);
+		res = pbm_float_to_time((float) blocks_remaining / stats.est_speed);
 	}
 	else
 	{
@@ -944,10 +969,10 @@ pbm_scan_time_to_next(const PbmScanListElem *elem)
 
 		blocks_remaining = blks_since_chunk_start / 2;
 		worker_speed = stats.est_speed / (float) nworkers;
-		res = (long) ((float) blocks_remaining / worker_speed);
+		res = pbm_float_to_time((float) blocks_remaining / worker_speed);
 	}
 
-	return (uint64) res;
+	return res;
 }
 
 /*
