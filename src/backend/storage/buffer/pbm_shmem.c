@@ -146,6 +146,11 @@ PbmShmemInit(void *arg)
 	SpinLockInit(&pbm->empty_lock);
 	pg_atomic_init_u32(&pbm->nempty, 0);
 
+	/* Victim stack */
+	SpinLockInit(&pbm->victim_lock);
+	pbm->nvictims = 0;
+	pbm->victim_start = 0;
+
 	/* Side vector of buffer metadata: all buffers start without a page */
 	for (int i = 0; i < NBuffers; i++)
 	{
@@ -159,8 +164,7 @@ PbmShmemInit(void *arg)
 		pg_atomic_init_u64(&m->trailing_idx_next_access, PBM_NOT_REQUESTED);
 		SpinLockInit(&m->slock);
 		SpinLockInit(&m->idx_slock);
-		m->nrecent_accesses = 0;
-		m->avg_recent_inter_access = 0.0;
+		m->on_stack = false;
 		m->last_access = PBM_NOT_REQUESTED;
 	}
 

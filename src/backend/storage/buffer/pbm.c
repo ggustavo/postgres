@@ -121,8 +121,6 @@ static void
 pbm_clear_buffer_stats(PbmBufferMeta *meta)
 {
 	SpinLockAcquire(&meta->slock);
-	meta->nrecent_accesses = 0;
-	meta->avg_recent_inter_access = 0.0;
 	meta->last_access = PBM_NOT_REQUESTED;
 	SpinLockRelease(&meta->slock);
 
@@ -221,46 +219,23 @@ pbm_on_evict(BufferDesc *buf)
 	pbm_clear_buffer_stats(meta);
 }
 
-/*
- * Estimated time between accesses of a buffer from its frequency statistics
- * (original est_inter_access_time, geometric mode).  Returns
- * PBM_NOT_REQUESTED when there are not enough accesses.  *last_access is
- * always set.
- */
+/* Time of the last access of a buffer (PBM_NOT_REQUESTED if none) */
 uint64
-pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now, int *n_accesses,
-							uint64 *last_access)
+pbm_buffer_last_access(PbmBufferMeta *meta)
 {
-	uint64		est_inter_access,
-				t_since_last;
-	int			num_accesses;
+	uint64		last_access;
 
 	SpinLockAcquire(&meta->slock);
-	num_accesses = meta->nrecent_accesses;
-	*last_access = meta->last_access;
-	est_inter_access = (uint64) meta->avg_recent_inter_access;
+	last_access = meta->last_access;
 	SpinLockRelease(&meta->slock);
 
-	*n_accesses = num_accesses;
-
-	/* not enough accesses for an average (and no division by zero) */
-	if (num_accesses <= 1)
-		return PBM_NOT_REQUESTED;
-
-	t_since_last = (now - *last_access);
-
-	/* not accessed for a while: our estimate may be out of date, penalize it */
-	if (t_since_last > est_inter_access)
-		return (est_inter_access + t_since_last) / 2;
-	else
-		return est_inter_access;
+	return last_access;
 }
 
 /*
- * A backend pinned the buffer for a block (hit or miss): update its access
- * frequency statistics (original update_buffer_recent_access, geometric mode:
- * exact average of the first PBM_BUFFER_NUM_EXACT inter-access times, then an
- * exponentially weighted one).
+ * A backend pinned the buffer for a block (hit or miss): remember the time.
+ * PBM-G does not use the access frequency, so the average time between
+ * accesses of the original (update_buffer_recent_access) is not kept.
  */
 void
 pbm_on_access(BufferDesc *buf)
@@ -271,8 +246,7 @@ pbm_on_access(BufferDesc *buf)
 	now = pbm_now_ns();
 
 	SpinLockAcquire(&meta->slock);
-	pbm_buffer_access_update(&meta->nrecent_accesses, &meta->avg_recent_inter_access,
-							 &meta->last_access, now);
+	meta->last_access = now;
 	SpinLockRelease(&meta->slock);
 }
 

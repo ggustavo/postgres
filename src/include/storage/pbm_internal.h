@@ -47,7 +47,7 @@
  *	     (nothing is taken under these three but plain stores)
  *	PbmBlockGroup.scan_lock (only arithmetic under it;
  *	the list element is freed after the lock is released),
- *	pbm->elem_lock, pbm->idxscan_pool_lock, pbm->empty_lock,
+ *	pbm->elem_lock, pbm->idxscan_pool_lock, pbm->empty_lock, pbm->victim_lock,
  *	PbmIdxScan.stats_lock, PbmIdxScan.leading_scan_lock, the speed lock of a
  *	parallel scan: leaf spinlocks.
  *
@@ -55,7 +55,7 @@
  * called, while a spinlock or the buffer header lock is held (an Assert that
  * fails does not count).  Code that has to look at a buffer's block group chain
  * reads the chain under buf_lock, releases it, and only then takes the header
- * lock of each buffer, so the two are never nested
+ * lock of each buffer (pbm_evict_rest_of_group), so the two are never nested
  * in the wrong order.  Nothing here runs from the completion callbacks of
  * asynchronous I/O or from a signal handler.
  *-------------------------------------------------------------------------
@@ -74,12 +74,15 @@
 #define PBM_NS_PER_SEC				(UINT64CONST(1000) * PBM_NS_PER_MS)
 
 /*
- * Fixed configuration of the policy (the defaults of the original): number of
- * buffers sampled per eviction, and the age after which the cached next access
- * estimate of a block group is recomputed.  The other choices of the original
- * are fixed in the code: access frequency and index scans are used, not
- * requested samples are ordered by last access (LRU), one victim per round,
- * empty buffers first.
+ * Fixed configuration of the policy: number of buffers sampled per eviction,
+ * and the age after which the cached next access estimate of a block group is
+ * recomputed (the defaults of the original).  PBM-G differs from PBM in two
+ * choices, fixed in the code: the access frequency of a buffer is not used
+ * (so it is not computed), and when a victim is chosen the other unpinned
+ * buffers of its 1 MiB block group are stacked as the next victims (the
+ * whole block group of the original, evict_rest_of_block_group).  The rest is
+ * as in PBM: index scans are used, not requested samples are ordered by last
+ * access (LRU), empty buffers first.
  */
 #define PBM_EVICT_NUM_SAMPLES		10
 #define PBM_BG_NAEST_MAX_AGE_NS		(10 * PBM_NS_PER_SEC)
@@ -282,10 +285,11 @@ typedef struct PbmBufferMeta
 
 	pg_atomic_uint64 trailing_idx_next_access;
 
-	/* access frequency statistics, protected by slock */
+	/* true while the buffer has an entry in the victim stack; pbm->victim_lock */
+	bool		on_stack;
+
+	/* time of the last access (for LRU among not requested buffers), slock */
 	slock_t		slock;
-	int32		nrecent_accesses;
-	double		avg_recent_inter_access;
 	uint64		last_access;
 
 	/* index scan markers, protected by idx_slock */
@@ -295,6 +299,22 @@ typedef struct PbmBufferMeta
 
 #define PBM_BG_NOT_IN_LIST		(-2)
 #define PBM_BG_END_OF_LIST		(-1)
+
+/*-------------------------------------------------------------------------
+ * Victim stack: the other buffers of the block group of each victim wait here
+ * to be the next victims (the free list of the original, where
+ * evict_rest_of_block_group puts them).  A group has PBM_GROUP_NBLOCKS
+ * buffers, so the stack holds two groups; when full the oldest entry is
+ * dropped.
+ *-------------------------------------------------------------------------
+ */
+#define PBM_VICTIMS_MAX			(2 * PBM_GROUP_NBLOCKS)
+
+typedef struct PbmVictim
+{
+	int32		buf_id;
+	BufferTag	tag;
+} PbmVictim;
 
 /*-------------------------------------------------------------------------
  * Main shared structure
@@ -344,6 +364,12 @@ typedef struct PbmShared
 	 */
 	slock_t		empty_lock;
 	pg_atomic_uint32 nempty;
+
+	/* victim stack, protected by victim_lock (nvictims can be peeked) */
+	slock_t		victim_lock;
+	int32		nvictims;
+	int32		victim_start;
+	PbmVictim	victims[PBM_VICTIMS_MAX];
 } PbmShared;
 
 /* Shared areas (pointers set by the shmem machinery in every process) */
@@ -428,8 +454,7 @@ extern uint64 pbm_now_ns(void);
 extern void pbm_init_block_group(PbmBlockGroup *bg);
 extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
 
-extern uint64 pbm_buffer_est_inter_access(PbmBufferMeta *meta, uint64 now,
-										  int *n_accesses, uint64 *last_access);
+extern uint64 pbm_buffer_last_access(PbmBufferMeta *meta);
 
 /* Snapshot of the fields of an index scan entry that the estimators read */
 typedef struct PbmIdxSnap
