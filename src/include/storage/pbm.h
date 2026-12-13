@@ -19,6 +19,7 @@
 #include "c.h"
 
 #include "common/relpath.h"
+#include "port/atomics.h"
 #include "storage/block.h"
 #include "storage/pbm_update.h"
 #include "storage/relfilelocator.h"
@@ -65,7 +66,7 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
 /*
  * JANUS (pbm_janus.c): the buffer pool is split in a scan region (S), handled
  * by the PBM-G rule, and a point region (P), handled by a windowed CLOCK.
- * janus_is_s[buf_id] = 1 marks the pages of S.
+ * janus_is_s[buf_id] != 0 marks the pages of S (pbm_janus_is_s()).
  *
  * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
  * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held).
@@ -73,7 +74,20 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
  * pbm_janus_bgw_feed/reset: the background writer, aligned with the point
  *		rule (BgBufferSync).
  */
-extern PGDLLIMPORT uint8 *janus_is_s;
+extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
+
+/* Region of a buffer: read without a lock, hence atomic (see pbm_janus.c) */
+static inline bool
+pbm_janus_is_s(int buf_id)
+{
+	return pg_atomic_read_u32(&janus_is_s[buf_id]) != 0;
+}
+
+static inline void
+pbm_janus_set_s(int buf_id, bool is_s)
+{
+	pg_atomic_write_u32(&janus_is_s[buf_id], is_s ? 1 : 0);
+}
 
 extern void pbm_janus_on_hit(struct BufferDesc *buf);
 extern void pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);

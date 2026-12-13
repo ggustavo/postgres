@@ -12,8 +12,8 @@
  * janus_is_s[NBuffers] holds the region.  It is written when a page is loaded
  * (pin and mapping partition lock held), when a page is demoted from S to P
  * (pin held, under meta->slock) and when a page leaves the pool (buffer header
- * lock held, no other pin).  It is read without any lock: a stale value only
- * means one choice in the wrong region.
+ * lock held, no other pin).  It is read without any lock (atomic entries,
+ * pbm_janus_is_s()): a stale value only means one choice in the wrong region.
  *
  * Rule of the scan region: the one of PBM-G (pbm_evict.c).
  *
@@ -45,7 +45,7 @@
 
 #include <math.h>
 
-uint8	   *janus_is_s = NULL;
+pg_atomic_uint32 *janus_is_s = NULL;
 
 /* Ghosts: NBuffers entries for each region, (fingerprint << 32) | stamp */
 static pg_atomic_uint64 *janus_ghost = NULL;
@@ -68,7 +68,7 @@ void
 pbm_janus_shmem_request(void)
 {
 	ShmemRequestStruct(.name = "PBM JANUS Regions",
-					   .size = (Size) NBuffers,
+					   .size = mul_size(sizeof(pg_atomic_uint32), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_is_s);
 	ShmemRequestStruct(.name = "PBM JANUS Ghosts",
@@ -80,7 +80,8 @@ pbm_janus_shmem_request(void)
 void
 pbm_janus_shmem_init(void)
 {
-	memset(janus_is_s, 0, NBuffers);
+	for (int i = 0; i < NBuffers; i++)
+		pg_atomic_init_u32(&janus_is_s[i], 0);
 	for (int64 i = 0; i < 2 * (int64) NBuffers; i++)
 		pg_atomic_init_u64(&janus_ghost[i], 0);
 	pg_atomic_write_u64(&pbm->janus_target_x16,
@@ -95,12 +96,12 @@ pbm_janus_shmem_init(void)
 void
 pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend)
 {
-	Assert(janus_is_s[buf->buf_id] == 0);
+	Assert(!pbm_janus_is_s(buf->buf_id));
 
 	if (!is_extend && group != &pbm->overflow_group &&
 		pg_atomic_read_u32(&group->nscans) > 0)
 	{
-		janus_is_s[buf->buf_id] = 1;
+		pbm_janus_set_s(buf->buf_id, true);
 		pg_atomic_fetch_add_u32(&pbm->janus_s_count, 1);
 	}
 }
@@ -116,7 +117,7 @@ pbm_janus_on_hit(BufferDesc *buf)
 	PbmBlockGroup *group;
 	bool		demoted = false;
 
-	if (!janus_is_s[buf->buf_id])
+	if (!pbm_janus_is_s(buf->buf_id))
 		return;
 
 	meta = pbm_buffer_meta(buf);
@@ -126,9 +127,9 @@ pbm_janus_on_hit(BufferDesc *buf)
 		return;
 
 	SpinLockAcquire(&meta->slock);
-	if (janus_is_s[buf->buf_id])
+	if (pbm_janus_is_s(buf->buf_id))
 	{
-		janus_is_s[buf->buf_id] = 0;
+		pbm_janus_set_s(buf->buf_id, false);
 		demoted = true;
 	}
 	SpinLockRelease(&meta->slock);
@@ -141,9 +142,9 @@ pbm_janus_on_hit(BufferDesc *buf)
 void
 pbm_janus_on_remove(BufferDesc *buf)
 {
-	if (janus_is_s[buf->buf_id])
+	if (pbm_janus_is_s(buf->buf_id))
 	{
-		janus_is_s[buf->buf_id] = 0;
+		pbm_janus_set_s(buf->buf_id, false);
 		pg_atomic_fetch_sub_u32(&pbm->janus_s_count, 1);
 	}
 }
@@ -162,7 +163,7 @@ janus_ghost_fingerprint(const BufferTag *tag)
 void
 pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode)
 {
-	int			region = janus_is_s[buf->buf_id];
+	int			region = pbm_janus_is_s(buf->buf_id) ? 1 : 0;
 	uint32		stamp;
 
 	stamp = (uint32) pg_atomic_fetch_add_u64(&pbm->janus_evict_count[region], 1);
@@ -286,7 +287,7 @@ pbm_janus_bgw_feed(int buf_id)
 	uint64		state;
 	int			best;
 
-	if (janus_is_s[buf_id])
+	if (pbm_janus_is_s(buf_id))
 		return -1;
 	state = pg_atomic_read_u64(&buf->state);
 	if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
@@ -388,7 +389,7 @@ pbm_janus_get_point(uint64 *buf_state)
 
 		npos++;
 
-		if (janus_is_s[id])
+		if (pbm_janus_is_s(id))
 			stop = (--trycounter <= 0);
 		else
 		{

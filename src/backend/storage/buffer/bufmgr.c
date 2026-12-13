@@ -3381,7 +3381,7 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			if (janus_is_s[buf->buf_id])
+			if (pbm_janus_is_s(buf->buf_id))
 			{
 				/*
 				 * JANUS scan region, PBM rules: a pin does not raise

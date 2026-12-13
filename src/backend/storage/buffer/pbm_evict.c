@@ -237,7 +237,7 @@ pbm_evict_rest_of_group(PbmBlockGroup *bg, const BufferDesc *victim)
 
 		st = LockBufHdr(b);
 		if (BUF_STATE_GET_REFCOUNT(st) == 0 && (st & BM_TAG_VALID) &&
-			janus_is_s[ids[i]])
+			pbm_janus_is_s(ids[i]))
 		{
 			vics[nvics].buf_id = ids[i];
 			vics[nvics].tag = b->tag;
@@ -265,7 +265,7 @@ pbm_stack_get(uint64 *buf_state)
 		BufferDesc *buf = GetBufferDescriptor(v.buf_id);
 
 		/* a page moved to the point region since it was stacked is skipped */
-		if (janus_is_s[v.buf_id] &&
+		if (pbm_janus_is_s(v.buf_id) &&
 			BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
 			pbm_try_pin(buf, &v.tag, buf_state))
 			return buf;
@@ -370,7 +370,7 @@ pbm_janus_draw_scan(void)
 
 	for (int i = 0; i < PBM_JANUS_DRAW_WALK; i++)
 	{
-		if (janus_is_s[id])
+		if (pbm_janus_is_s(id))
 			return id;
 		if (++id == NBuffers)
 			id = 0;
