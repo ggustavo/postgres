@@ -2,9 +2,9 @@
  *
  * pbm_update.h
  *	  The arithmetic of two state updates of the PBM, as pure inline
- *	  functions without locks, clock or shared memory, so that the replay
- *	  test (src/test/modules/test_pbm) can run the very same code against the
- *	  copy of the original and compare the results bit for bit.
+ *	  functions without locks, clock or shared memory, so that a replay test
+ *	  can run the very same code against the copy of the original and
+ *	  compare the results bit for bit.
  *
  *	  pbm_buffer_access_update(): original update_buffer_recent_access(),
  *	  geometric mode (pbm.c, original).  The caller holds the spinlock of the
