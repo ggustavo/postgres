@@ -1259,7 +1259,17 @@ PinBufferForBlock(Relation rel,
 	/* PBM: an access to a shared buffer, hit or miss */
 	if (persistence != RELPERSISTENCE_TEMP)
 	{
-		pbm_on_access(bufHdr);
+		/*
+		 * JANUS: a plain hit on a page of the point region whose usage count
+		 * is saturated after the pin skips the statistics update.  The point
+		 * rule only needs a hot page to look hot, and repeated updates of the
+		 * same hot page would just serialize its readers on the spinlock.
+		 */
+		if (!(*foundPtr && strategy == NULL &&
+			  !pbm_janus_is_s(bufHdr->buf_id) &&
+			  BUF_STATE_GET_USAGECOUNT(pg_atomic_read_u64(&bufHdr->state)) ==
+			  BM_MAX_USAGE_COUNT))
+			pbm_on_access(bufHdr);
 		/* JANUS: a hit may move a scan page to the point region */
 		if (*foundPtr)
 			pbm_janus_on_hit(bufHdr);
