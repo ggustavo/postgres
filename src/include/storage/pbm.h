@@ -70,7 +70,6 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
  *
  * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
  * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held).
- * It returns true when the page comes back from the history of P (recent).
  * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
  */
 extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
@@ -89,7 +88,7 @@ pbm_janus_set_s(int buf_id, bool is_s)
 }
 
 extern void pbm_janus_on_hit(struct BufferDesc *buf);
-extern bool pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
+extern void pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
 extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
 
 /*

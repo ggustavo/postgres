@@ -186,18 +186,11 @@ janus_adjust_target(int64 delta)
 			 !pg_atomic_compare_exchange_u64(&pbm->janus_target_x16, &old, new));
 }
 
-/*
- * A page is about to be read: was it evicted from a region not long ago?
- *
- * Returns true only when this call consumed a recent entry of P (region 0):
- * the caller may then give the page one extra pass (see BufferAlloc).  Both
- * histories are still looked up and both adjust the target, as before.
- */
-bool
+/* A page is about to be read: was it evicted from a region not long ago? */
+void
 pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
 {
 	uint64		fp = janus_ghost_fingerprint(tag);
-	bool		p_return = false;
 
 	for (int region = 0; region < 2; region++)
 	{
@@ -215,13 +208,9 @@ pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
 			!pg_atomic_compare_exchange_u64(slot, &entry, 0))
 			continue;
 
-		if (region == 0)
-			p_return = true;
 		janus_adjust_target(region == 1 ?
 							(int64) rint(16 * PBM_JANUS_SCAN_WEIGHT) : -16);
 	}
-
-	return p_return;
 }
 
 /* Fill a candidate from a buffer whose header state was just read */
