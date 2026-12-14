@@ -21,7 +21,9 @@
  * usage_count of CLOCK collects a window of up to PBM_JANUS_WINDOW candidates
  * with usage_count 0, and the one whose predicted time to the next access is
  * the largest (the lowest predicted access frequency) is the victim.  A dirty
- * candidate is passed over once when a clean one exists.
+ * candidate is passed over once when a clean one exists.  The window closes
+ * early once it holds two or more candidates with a single access (no
+ * prediction: the first ones to go) and at least one of them is clean.
  *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
  * hash slot and region: a fingerprint of the tag and the eviction count of the
@@ -330,6 +332,8 @@ pbm_janus_get_point(uint64 *buf_state)
 	JanusCand	cands[PBM_JANUS_WINDOW];
 	int			n = 0;
 	int64		npos = 0;		/* positions since the window was empty */
+	int			nonce = 0;		/* candidates of the window with one access */
+	bool		nonce_clean = false;	/* one of them is clean */
 	int			trycounter = NBuffers;
 	uint64		now = pbm_now_ns();
 
@@ -379,14 +383,25 @@ pbm_janus_get_point(uint64 *buf_state)
 					for (int i = 0; i < n && !seen; i++)
 						seen = (cands[i].buf == buf);
 					if (!seen)
-						janus_cand_init(&cands[n++], buf, state, now);
+					{
+						JanusCand  *c = &cands[n++];
+
+						janus_cand_init(c, buf, state, now);
+						if (c->valid && c->pred == PBM_NOT_REQUESTED &&
+							c->last != 0)
+						{
+							nonce++;
+							nonce_clean |= !c->dirty;
+						}
+					}
 					stop = (--trycounter <= 0);
 					break;
 				}
 			}
 		}
 
-		if (n == PBM_JANUS_WINDOW || (n > 0 && (stop || npos >= (int64) 64 * PBM_JANUS_WINDOW)))
+		if (n == PBM_JANUS_WINDOW || (nonce >= 2 && nonce_clean) ||
+			(n > 0 && (stop || npos >= (int64) 64 * PBM_JANUS_WINDOW)))
 		{
 			buf = janus_pick(cands, n, buf_state);
 			if (buf != NULL)
@@ -394,6 +409,8 @@ pbm_janus_get_point(uint64 *buf_state)
 			/* every candidate was taken by someone else: keep going */
 			n = 0;
 			npos = 0;
+			nonce = 0;
+			nonce_clean = false;
 		}
 		if (stop)
 			return NULL;
