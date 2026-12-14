@@ -248,25 +248,15 @@ janus_cand_before(const JanusCand *a, const JanusCand *b)
 	return a->last < b->last;
 }
 
-/* Which candidates janus_best() considers */
-typedef enum JanusFilter
-{
-	JANUS_ANY,					/* all of them */
-	JANUS_CLEAN,				/* the clean ones */
-	JANUS_CLEAN_UNPRED,			/* the clean ones with no predicted reuse */
-} JanusFilter;
-
-/* Index of the best candidate passing the filter, or -1 */
+/* Index of the best candidate (of the clean ones only, if asked), or -1 */
 static int
-janus_best(const JanusCand *cands, int n, JanusFilter filter)
+janus_best(const JanusCand *cands, int n, bool clean_only)
 {
 	int			best = -1;
 
 	for (int i = 0; i < n; i++)
 	{
-		if (filter != JANUS_ANY && cands[i].dirty)
-			continue;
-		if (filter == JANUS_CLEAN_UNPRED && cands[i].pred != PBM_NOT_REQUESTED)
+		if (clean_only && cands[i].dirty)
 			continue;
 		if (best < 0 || janus_cand_before(&cands[i], &cands[best]))
 			best = i;
@@ -276,37 +266,32 @@ janus_best(const JanusCand *cands, int n, JanusFilter filter)
 
 /*
  * Pin the victim of the window: the candidate with the largest predicted time.
- * A dirty one is passed over once, when a clean candidate exists.  A dirty one
- * with no predicted reuse is passed over only for a clean one with no
- * predicted reuse (or an empty buffer), never for a clean one that showed
- * reuse; the passed-over one is then replaced by those alone, and when none of
- * them can be pinned the normal order goes on.  Candidates that can no longer
- * be pinned are dropped and the next best is tried.
+ * A dirty one is passed over once, when a clean candidate exists.  Candidates
+ * that can no longer be pinned are dropped and the next best is tried.
  */
 static BufferDesc *
 janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 {
 	bool		passed = false; /* a dirty one was passed over */
-	JanusFilter filter = JANUS_ANY;
+	bool		clean_only = false;
 
 	while (n > 0)
 	{
-		int			i = janus_best(cands, n, filter);
+		int			i = janus_best(cands, n, clean_only);
 		JanusCand  *c;
 
-		if (i < 0)				/* no eligible clean candidate left */
+		if (i < 0)				/* no clean candidate left */
 		{
-			filter = JANUS_ANY;
+			clean_only = false;
 			continue;
 		}
 		c = &cands[i];
 
 		if (!passed && c->valid && c->dirty && !c->deferred)
 		{
-			JanusFilter alt = c->pred == PBM_NOT_REQUESTED ?
-				JANUS_CLEAN_UNPRED : JANUS_CLEAN;
+			int			clean = janus_best(cands, n, true);
 
-			if (janus_best(cands, n, alt) >= 0)
+			if (clean >= 0)
 			{
 				PbmBufferMeta *meta = pbm_buffer_meta(c->buf);
 				bool		mine = false;
@@ -323,7 +308,7 @@ janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 				{
 					passed = true;
 					cands[i] = cands[--n];	/* not evicted this time */
-					filter = alt;
+					clean_only = true;
 					continue;
 				}
 				/* someone else passed it over already: it goes now */
