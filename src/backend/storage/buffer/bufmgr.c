@@ -2221,6 +2221,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	BufferDesc *victim_buf_hdr;
 	uint64		victim_buf_state;
 	uint64		set_bits = 0;
+	bool		janus_p_return;
 
 	/* Make sure we will have room to remember the buffer pin */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -2275,7 +2276,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	LWLockRelease(newPartitionLock);
 
 	/* JANUS: a miss on a page evicted not long ago (a ghost) */
-	pbm_janus_on_miss(&newTag, newHash);
+	janus_p_return = pbm_janus_on_miss(&newTag, newHash);
 
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
@@ -2365,6 +2366,31 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
 	pbm_on_new_buffer(victim_buf_hdr, false);
+
+	/*
+	 * JANUS: a recent return to P (and not through a ring) starts with one
+	 * extra pass of the clock hand: a single attempt to move usage_count from
+	 * 1 to 2, lost if the state changed in the meantime.
+	 */
+	if (janus_p_return && strategy == NULL &&
+		!pbm_janus_is_s(victim_buf_hdr->buf_id))
+	{
+		uint64		old_state = pg_atomic_read_u64(&victim_buf_hdr->state);
+
+		if ((old_state & BM_TAG_VALID) && !(old_state & BM_LOCKED) &&
+			BUF_STATE_GET_USAGECOUNT(old_state) == 1)
+		{
+			uint64		new_state = old_state + BUF_USAGECOUNT_ONE;
+
+			if (pg_atomic_compare_exchange_u64(&victim_buf_hdr->state,
+											   &old_state, new_state))
+			{
+				Assert(BUF_STATE_GET_USAGECOUNT(old_state) == 1);
+				Assert(BUF_STATE_GET_USAGECOUNT(new_state) == 2);
+				Assert(((new_state ^ old_state) & ~BUF_USAGECOUNT_MASK) == 0);
+			}
+		}
+	}
 
 	LWLockRelease(newPartitionLock);
 
