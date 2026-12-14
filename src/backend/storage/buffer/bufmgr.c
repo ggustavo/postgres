@@ -34,7 +34,9 @@
  */
 #include "postgres.h"
 
+#include <fcntl.h>
 #include <sys/file.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "access/tableam.h"
@@ -191,6 +193,7 @@ bool		zero_damaged_pages = false;
 int			bgwriter_lru_maxpages = 100;
 double		bgwriter_lru_multiplier = 2.0;
 bool		track_io_timing = false;
+char	   *clock_trace_dir = NULL;
 
 /*
  * How many buffers PrefetchBuffer callers should try to stay ahead of their
@@ -1219,6 +1222,229 @@ ZeroAndLockBuffer(Buffer buffer, ReadBufferMode mode, bool already_valid)
 }
 
 /*
+ * EXP-25 access trace collector, for offline simulation only.
+ *
+ * When clock_trace_dir is set, each PinBufferForBlock() call on a shared
+ * buffer appends one 24-byte record to a private 1 MiB area of the process.
+ * The area is written to <clock_trace_dir>/<pid>.trc.part before it would
+ * overflow and at process exit; the file becomes <pid>.trc (never replacing
+ * an existing file) only after the last write and the close succeeded.  Any
+ * failure is reported with a WARNING naming the process and the error, and
+ * stops the collection in that process, leaving the .part file behind.  The
+ * collector never changes a buffer decision.
+ */
+typedef struct ClockTraceRec
+{
+	uint64		ts_ns;			/* CLOCK_MONOTONIC, nanoseconds */
+	uint32		dbOid;
+	uint32		relNumber;
+	uint32		blockNum;
+	uint8		forkNum;
+	uint8		found;			/* *foundPtr after BufferAlloc */
+	uint8		has_strategy;	/* strategy != NULL */
+	uint8		pad;			/* reserved, always zero */
+} ClockTraceRec;
+
+StaticAssertDecl(sizeof(ClockTraceRec) == 24, "ClockTraceRec must be 24 bytes");
+
+#define CLOCK_TRACE_BUF_RECS ((1024 * 1024) / sizeof(ClockTraceRec))
+
+typedef enum ClockTraceState
+{
+	CLOCK_TRACE_ACTIVE,			/* file open, recording */
+	CLOCK_TRACE_DONE,			/* published at exit */
+	CLOCK_TRACE_FAILED,			/* incomplete, collection stopped */
+} ClockTraceState;
+
+static int	clock_trace_pid = 0;	/* process that owns the state below */
+static ClockTraceState clock_trace_state = CLOCK_TRACE_FAILED;
+static int	clock_trace_fd = -1;
+static ClockTraceRec *clock_trace_buf = NULL;
+static Size clock_trace_nrec = 0;
+static uint64 clock_trace_total = 0;
+static bool clock_trace_late_warned = false;
+static char clock_trace_part[MAXPGPATH];
+static char clock_trace_final[MAXPGPATH];
+
+static void
+clock_trace_fail(const char *what, int err)
+{
+	clock_trace_state = CLOCK_TRACE_FAILED;
+	clock_trace_nrec = 0;
+	if (clock_trace_fd >= 0)
+	{
+		close(clock_trace_fd);
+		ReleaseExternalFD();
+		clock_trace_fd = -1;
+	}
+	if (err != 0)
+		ereport(WARNING,
+				(errmsg("clock_trace: incomplete trace in process %d: %s \"%s\": %s",
+						MyProcPid, what, clock_trace_part, strerror(err))));
+	else
+		ereport(WARNING,
+				(errmsg("clock_trace: incomplete trace in process %d: %s \"%s\"",
+						MyProcPid, what, clock_trace_part)));
+}
+
+static bool
+clock_trace_flush(void)
+{
+	const char *p = (const char *) clock_trace_buf;
+	Size		left = clock_trace_nrec * sizeof(ClockTraceRec);
+
+	while (left > 0)
+	{
+		ssize_t		n = write(clock_trace_fd, p, left);
+
+		if (n < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			clock_trace_fail("could not write", errno);
+			return false;
+		}
+		if (n == 0)
+		{
+			clock_trace_fail("write returned zero bytes for", 0);
+			return false;
+		}
+		p += n;
+		left -= n;
+	}
+	clock_trace_nrec = 0;
+	return true;
+}
+
+static void
+clock_trace_at_exit(int code, Datum arg)
+{
+	int			rc;
+
+	if (clock_trace_pid != MyProcPid || clock_trace_state != CLOCK_TRACE_ACTIVE)
+		return;
+	if (!clock_trace_flush())
+		return;
+
+	rc = close(clock_trace_fd);
+	clock_trace_fd = -1;
+	ReleaseExternalFD();
+	if (rc != 0)
+	{
+		clock_trace_fail("could not close", errno);
+		return;
+	}
+	/* link() fails with EEXIST instead of replacing an existing trace */
+	if (link(clock_trace_part, clock_trace_final) != 0)
+	{
+		clock_trace_fail("could not publish as .trc", errno);
+		return;
+	}
+	if (unlink(clock_trace_part) != 0)
+	{
+		clock_trace_fail("could not remove after publishing", errno);
+		return;
+	}
+	clock_trace_state = CLOCK_TRACE_DONE;
+	elog(DEBUG1, "clock_trace: process %d wrote " UINT64_FORMAT " records to \"%s\"",
+		 MyProcPid, clock_trace_total, clock_trace_final);
+}
+
+/* First access of this process: reset the (maybe inherited) state, open */
+static void
+clock_trace_start(void)
+{
+	clock_trace_pid = MyProcPid;
+	clock_trace_state = CLOCK_TRACE_FAILED;
+	clock_trace_fd = -1;
+	clock_trace_nrec = 0;
+	clock_trace_total = 0;
+	clock_trace_late_warned = false;
+	snprintf(clock_trace_part, sizeof(clock_trace_part), "%s/%d.trc.part",
+			 clock_trace_dir, MyProcPid);
+	snprintf(clock_trace_final, sizeof(clock_trace_final), "%s/%d.trc",
+			 clock_trace_dir, MyProcPid);
+
+	if (!is_absolute_path(clock_trace_dir))
+	{
+		clock_trace_fail("clock_trace_dir is not an absolute path, not writing", 0);
+		return;
+	}
+	if (clock_trace_buf == NULL)
+		clock_trace_buf = malloc(CLOCK_TRACE_BUF_RECS * sizeof(ClockTraceRec));
+	if (clock_trace_buf == NULL)
+	{
+		clock_trace_fail("could not allocate the 1 MiB area for", ENOMEM);
+		return;
+	}
+	if (access(clock_trace_final, F_OK) == 0)
+	{
+		clock_trace_fail("a trace of this PID already exists, not writing", EEXIST);
+		return;
+	}
+	if (!AcquireExternalFD())
+	{
+		clock_trace_fail("no file descriptor available for", EMFILE);
+		return;
+	}
+	do
+	{
+		clock_trace_fd = open(clock_trace_part,
+							  O_WRONLY | O_CREAT | O_EXCL | PG_BINARY, 0600);
+	} while (clock_trace_fd < 0 && errno == EINTR);
+	if (clock_trace_fd < 0)
+	{
+		int			save_errno = errno;
+
+		ReleaseExternalFD();
+		clock_trace_fail("could not create", save_errno);
+		return;
+	}
+	clock_trace_state = CLOCK_TRACE_ACTIVE;
+	before_shmem_exit(clock_trace_at_exit, 0);
+}
+
+static pg_noinline void
+clock_trace_access(SMgrRelation smgr, ForkNumber forkNum, BlockNumber blockNum,
+				   bool found, bool has_strategy)
+{
+	ClockTraceRec *rec;
+	struct timespec ts;
+
+	if (clock_trace_pid != MyProcPid)
+		clock_trace_start();
+	if (clock_trace_state != CLOCK_TRACE_ACTIVE)
+	{
+		if (clock_trace_state == CLOCK_TRACE_DONE && !clock_trace_late_warned)
+		{
+			clock_trace_late_warned = true;
+			ereport(WARNING,
+					(errmsg("clock_trace: incomplete trace in process %d: buffer access after \"%s\" was closed at exit is not recorded",
+							MyProcPid, clock_trace_final)));
+		}
+		return;
+	}
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+	{
+		clock_trace_fail("could not read CLOCK_MONOTONIC for", errno);
+		return;
+	}
+	rec = &clock_trace_buf[clock_trace_nrec++];
+	rec->ts_ns = (uint64) ts.tv_sec * UINT64CONST(1000000000) + (uint64) ts.tv_nsec;
+	rec->dbOid = smgr->smgr_rlocator.locator.dbOid;
+	rec->relNumber = smgr->smgr_rlocator.locator.relNumber;
+	rec->blockNum = blockNum;
+	rec->forkNum = (uint8) forkNum;
+	rec->found = found ? 1 : 0;
+	rec->has_strategy = has_strategy ? 1 : 0;
+	rec->pad = 0;
+	clock_trace_total++;
+	if (clock_trace_nrec >= CLOCK_TRACE_BUF_RECS)
+		(void) clock_trace_flush();
+}
+
+/*
  * Pin a buffer for a given block.  *foundPtr is set to true if the block was
  * already present, or false if more work is required to either read it in or
  * zero it.
@@ -1254,6 +1480,11 @@ PinBufferForBlock(Relation rel,
 	else
 		bufHdr = BufferAlloc(smgr, persistence, forkNum, blockNum,
 							 strategy, foundPtr, io_context);
+
+	/* EXP-25 collector: one record per lookup of a shared buffer */
+	if (unlikely(clock_trace_dir != NULL && clock_trace_dir[0] != '\0') &&
+		persistence != RELPERSISTENCE_TEMP)
+		clock_trace_access(smgr, forkNum, blockNum, *foundPtr, strategy != NULL);
 
 	if (*foundPtr)
 		TrackBufferHit(io_object, io_context, rel, persistence, smgr, forkNum, blockNum);
