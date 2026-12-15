@@ -2222,6 +2222,9 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	uint64		victim_buf_state;
 	uint64		set_bits = 0;
 	bool		janus_p_return;	/* a recent ghost of P consumed here */
+	bool		private_ring = (strategy != NULL &&
+								(io_context == IOCONTEXT_VACUUM ||
+								 io_context == IOCONTEXT_BULKWRITE));
 
 	/* Make sure we will have room to remember the buffer pin */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -2275,8 +2278,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	 */
 	LWLockRelease(newPartitionLock);
 
-	/* JANUS: a miss on a page evicted not long ago (a ghost) */
-	janus_p_return = pbm_janus_on_miss(&newTag, newHash);
+	/* JANUS: a miss on a page evicted not long ago (a ghost); private rings stay isolated */
+	janus_p_return = private_ring ? false : pbm_janus_on_miss(&newTag, newHash);
 
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
@@ -2365,7 +2368,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 					set_bits, 0, 0);
 
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
-	pbm_on_new_buffer(victim_buf_hdr, false);
+	pbm_on_new_buffer(victim_buf_hdr, false, private_ring);
 
 	/* JANUS: a recent return to P is no first visit to take directly */
 	if (janus_p_return && strategy == NULL &&
@@ -2508,7 +2511,7 @@ retry:
  * pinned by this backend and marked as invalid, false otherwise.
  */
 static bool
-InvalidateVictimBuffer(BufferDesc *buf_hdr)
+InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost)
 {
 	uint64		buf_state;
 	uint32		hash;
@@ -2566,9 +2569,10 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 
 	/*
 	 * PBM: forget the page (buffer header lock held); JANUS leaves a ghost of
-	 * it first, while its region is known
+	 * it first, while its region is known, unless recycled from a private ring
 	 */
-	pbm_janus_on_victim(buf_hdr, hash);
+	if (record_ghost)
+		pbm_janus_on_victim(buf_hdr, hash);
 	pbm_on_evict(buf_hdr);
 
 	ClearBufferTag(&buf_hdr->tag);
@@ -2714,7 +2718,7 @@ again:
 	 * can fail because another backend could have pinned or dirtied the
 	 * buffer.
 	 */
-	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
+	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr, !from_ring))
 	{
 		UnpinBuffer(buf_hdr);
 		goto again;
@@ -3062,7 +3066,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 							0);
 
 			/* PBM: new buffer, accessed once */
-			pbm_on_new_buffer(victim_buf_hdr, true);
+			pbm_on_new_buffer(victim_buf_hdr, true, false);
 			pbm_on_access(victim_buf_hdr);
 
 			LWLockRelease(partition_lock);
@@ -8073,7 +8077,7 @@ EvictUnpinnedBufferInternal(BufferDesc *desc, bool *buffer_flushed)
 	}
 
 	/* This will return false if it becomes dirty or someone else pins it. */
-	result = InvalidateVictimBuffer(desc);
+	result = InvalidateVictimBuffer(desc, true);
 
 	UnpinBuffer(desc);
 

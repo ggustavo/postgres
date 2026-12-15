@@ -41,14 +41,16 @@ struct buftag;
  * (never RELPERSISTENCE_TEMP).
  *
  * pbm_on_new_buffer: a shared buffer got a new tag (BufferAlloc,
- *		ExtendBufferedRelShared, which passes is_extend); the caller holds a
- *		pin and the buffer mapping partition lock, and the buffer header lock
- *		is NOT held.
+ *		ExtendBufferedRelShared, which passes is_extend; BufferAlloc passes
+ *		private_ring for strategies with a private buffer ring); the caller
+ *		holds a pin and the buffer mapping partition lock, and the buffer
+ *		header lock is NOT held.
  * pbm_on_evict: the tag of a buffer is about to be cleared; the caller holds
  *		the buffer header lock.
  * pbm_on_access: a backend pinned the buffer for a block (hit or miss).
  */
-extern void pbm_on_new_buffer(struct BufferDesc *buf, bool is_extend);
+extern void pbm_on_new_buffer(struct BufferDesc *buf, bool is_extend,
+							  bool private_ring);
 extern void pbm_on_evict(struct BufferDesc *buf);
 extern void pbm_on_access(struct BufferDesc *buf);
 

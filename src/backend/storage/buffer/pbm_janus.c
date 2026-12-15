@@ -32,14 +32,14 @@
  * First visits of the point region: before the window, one page is tried
  * directly, the one admitted to P about K = max(1, NBuffers / 64) admissions
  * ago, if it is still clean, unpinned and was never accessed again.  A ring of
- * K buffer ids holds the last admissions to P (not the extensions, the pages
- * of S or the demotions), and every buffer keeps the number of its admission,
- * so that a reused buffer is never taken for the page it held before.  The
- * ring only holds hints: everything is checked under the buffer header lock.
- * A page that comes back to P soon after its eviction from P (a ghost of P,
- * see below) keeps its slot in the ring, but its admission number is zeroed:
- * zero means no suggestion (or a suppressed one), so that page goes through
- * the clock step and the window like any other.
+ * K buffer ids holds the last admissions to P (not the extensions, the private
+ * strategy rings, the pages of S or the demotions), and every buffer keeps the
+ * number of its admission, so that a reused buffer is never taken for the page
+ * it held before.  The ring only holds hints: everything is checked under the
+ * buffer header lock.  A page that comes back to P soon after its eviction
+ * from P (a ghost of P, see below) keeps its slot in the ring, but its
+ * admission number is zeroed: zero means no suggestion (or a suppressed one),
+ * so that page goes through the clock step and the window like any other.
  *
  * Clock step of the point region: every selection starts by moving the hand
  * one position, before the first visits are tried.  It ages the page found
@@ -145,24 +145,30 @@ pbm_janus_shmem_init(void)
 
 /*
  * The region of a page that was just loaded (pinned): S if its block group has
- * a registered scan.  A new block of the relation (extension) is not part of
- * any scan, so it goes to P.  A page read into P gets the next admission
- * number and enters the ring of the first visits.
+ * a registered scan.  A new block of the relation (extension) or a page loaded
+ * through a private strategy ring (VACUUM, BULKWRITE) is isolated from S and
+ * from the first-visit ring (janus_admit stays 0, janus_first->count does not
+ * advance).  Any other page read into P gets the next admission number and
+ * enters the ring of the first visits.
  */
 void
-pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend)
+pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group,
+				  bool is_extend, bool private_ring)
 {
 	Assert(!pbm_janus_is_s(buf->buf_id));
 
 	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
 
-	if (!is_extend && group != &pbm->overflow_group &&
+	if (is_extend || private_ring)
+		return;
+
+	if (group != &pbm->overflow_group &&
 		pg_atomic_read_u32(&group->nscans) > 0)
 	{
 		pbm_janus_set_s(buf->buf_id, true);
 		pg_atomic_fetch_add_u32(&pbm->janus_s_count, 1);
 	}
-	else if (!is_extend)
+	else
 	{
 		uint64		n = pg_atomic_fetch_add_u64(&janus_first->count, 1) + 1;
 

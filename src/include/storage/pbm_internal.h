@@ -519,7 +519,8 @@ extern bool pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state
 /* pbm_janus.c */
 extern void pbm_janus_shmem_request(void);
 extern void pbm_janus_shmem_init(void);
-extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend);
+extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group,
+							  bool is_extend, bool private_ring);
 extern void pbm_janus_on_remove(BufferDesc *buf);
 extern bool pbm_janus_in_first_burst(int buf_id);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);

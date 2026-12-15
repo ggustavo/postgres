@@ -143,7 +143,7 @@ pbm_clear_buffer_stats(PbmBufferMeta *meta)
  * the caller, so no sampler can be looking at it.
  */
 void
-pbm_on_new_buffer(BufferDesc *buf, bool is_extend)
+pbm_on_new_buffer(BufferDesc *buf, bool is_extend, bool private_ring)
 {
 	PbmBufferMeta *meta = pbm_buffer_meta(buf);
 	PbmBlockGroup *group;
@@ -187,7 +187,7 @@ pbm_on_new_buffer(BufferDesc *buf, bool is_extend)
 	meta->bg = group;
 
 	/* JANUS: the region of the new page */
-	pbm_janus_on_load(buf, group, is_extend);
+	pbm_janus_on_load(buf, group, is_extend, private_ring);
 }
 
 /*
