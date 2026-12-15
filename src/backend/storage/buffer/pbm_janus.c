@@ -26,7 +26,7 @@
  * prediction: the first ones to go) and at least one of them is clean.
  *
  * First visits of the point region: before the window, one page is tried
- * directly, the one admitted to P about K = max(1, NBuffers / 10) admissions
+ * directly, the one admitted to P about K = max(1, NBuffers / 64) admissions
  * ago, if it is still clean, unpinned and was never accessed again.  A ring of
  * K buffer ids holds the last admissions to P (not the extensions, the pages
  * of S or the demotions), and every buffer keeps the number of its admission,
@@ -87,7 +87,7 @@ typedef struct JanusFirst
 static JanusFirst *janus_first = NULL;
 static pg_atomic_uint64 *janus_admit = NULL;
 
-#define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 10))
+#define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 64))
 
 /* A candidate of the point region */
 typedef struct JanusCand
