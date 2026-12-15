@@ -25,6 +25,14 @@
  * early once it holds two or more candidates with a single access (no
  * prediction: the first ones to go) and at least one of them is clean.
  *
+ * First visits of the point region: before the window, one page is tried
+ * directly, the one admitted to P about K = max(1, NBuffers / 10) admissions
+ * ago, if it is still clean, unpinned and was never accessed again.  A ring of
+ * K buffer ids holds the last admissions to P (not the extensions, the pages
+ * of S or the demotions), and every buffer keeps the number of its admission,
+ * so that a reused buffer is never taken for the page it held before.  The
+ * ring only holds hints: everything is checked under the buffer header lock.
+ *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
  * hash slot and region: a fingerprint of the tag and the eviction count of the
  * region).  A miss on a ghost no older than NBuffers evictions of its region
@@ -52,6 +60,24 @@ static pg_atomic_uint64 *janus_ghost = NULL;
 
 #define JANUS_GHOST_SEED	UINT64CONST(0x4A414E5553)
 
+/*
+ * First visits: count of the admissions to P (the n-th one is admission number
+ * n) and the ring of the buffer ids (buf_id + 1, 0 = none) of the last K, the
+ * n-th one at (n - 1) % K.  janus_admit[buf_id] is the admission number of the
+ * page in the buffer (0 = none): set when the page is loaded (pinned), cleared
+ * when it leaves the pool (buffer header lock held).
+ */
+typedef struct JanusFirst
+{
+	pg_atomic_uint64 count;
+	pg_atomic_uint32 ids[FLEXIBLE_ARRAY_MEMBER];
+} JanusFirst;
+
+static JanusFirst *janus_first = NULL;
+static pg_atomic_uint64 *janus_admit = NULL;
+
+#define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 10))
+
 /* A candidate of the point region */
 typedef struct JanusCand
 {
@@ -75,6 +101,15 @@ pbm_janus_shmem_request(void)
 					   .size = mul_size(2 * sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_ghost);
+	ShmemRequestStruct(.name = "PBM JANUS First Visits",
+					   .size = add_size(offsetof(JanusFirst, ids),
+										mul_size(sizeof(pg_atomic_uint32), JANUS_FIRST_K)),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_first);
+	ShmemRequestStruct(.name = "PBM JANUS Admissions",
+					   .size = mul_size(sizeof(pg_atomic_uint64), NBuffers),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_admit);
 }
 
 void
@@ -84,25 +119,41 @@ pbm_janus_shmem_init(void)
 		pg_atomic_init_u32(&janus_is_s[i], 0);
 	for (int64 i = 0; i < 2 * (int64) NBuffers; i++)
 		pg_atomic_init_u64(&janus_ghost[i], 0);
+	pg_atomic_init_u64(&janus_first->count, 0);
+	for (uint32 i = 0; i < JANUS_FIRST_K; i++)
+		pg_atomic_init_u32(&janus_first->ids[i], 0);
+	for (int i = 0; i < NBuffers; i++)
+		pg_atomic_init_u64(&janus_admit[i], 0);
 	pg_atomic_write_u64(&pbm->janus_target_x16,
 						(uint64) NBuffers * 16 * PBM_JANUS_TARGET_PCT / 100);
 }
 
 /*
- * The region of a page that was just loaded: S if its block group has a
- * registered scan.  A new block of the relation (extension) is not part of any
- * scan, so it goes to P.
+ * The region of a page that was just loaded (pinned): S if its block group has
+ * a registered scan.  A new block of the relation (extension) is not part of
+ * any scan, so it goes to P.  A page read into P gets the next admission
+ * number and enters the ring of the first visits.
  */
 void
 pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend)
 {
 	Assert(!pbm_janus_is_s(buf->buf_id));
 
+	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
+
 	if (!is_extend && group != &pbm->overflow_group &&
 		pg_atomic_read_u32(&group->nscans) > 0)
 	{
 		pbm_janus_set_s(buf->buf_id, true);
 		pg_atomic_fetch_add_u32(&pbm->janus_s_count, 1);
+	}
+	else if (!is_extend)
+	{
+		uint64		n = pg_atomic_fetch_add_u64(&janus_first->count, 1) + 1;
+
+		pg_atomic_write_u64(&janus_admit[buf->buf_id], n);
+		pg_atomic_write_u32(&janus_first->ids[(n - 1) % JANUS_FIRST_K],
+							(uint32) buf->buf_id + 1);
 	}
 }
 
@@ -142,6 +193,8 @@ pbm_janus_on_hit(BufferDesc *buf)
 void
 pbm_janus_on_remove(BufferDesc *buf)
 {
+	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
+
 	if (pbm_janus_is_s(buf->buf_id))
 	{
 		pbm_janus_set_s(buf->buf_id, false);
@@ -323,8 +376,62 @@ janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 }
 
 /*
+ * The page admitted to P K admissions ago, pinned (not tracked) if it is still
+ * there, valid, clean, not in I/O, unpinned, in P, never accessed again and
+ * with a usage_count of 0 or 1; NULL otherwise.  The ring only gives a hint:
+ * the admission number, checked under the buffer header lock, says whether the
+ * buffer still holds that page.  Nothing is changed when the page is refused.
+ */
+static BufferDesc *
+janus_first_visit(uint64 *buf_state)
+{
+	uint32		k = JANUS_FIRST_K;
+	uint64		total = pg_atomic_read_u64(&janus_first->count);
+	uint32		id;
+	BufferDesc *buf;
+	uint64		state;
+	uint64		old_state;
+	bool		ok;
+
+	if (total < k)
+		return NULL;
+	id = pg_atomic_read_u32(&janus_first->ids[total % k]);
+	if (id == 0 || id > (uint32) NBuffers)
+		return NULL;
+	buf = GetBufferDescriptor(id - 1);
+
+	state = LockBufHdr(buf);
+	ok = BUF_STATE_GET_REFCOUNT(state) == 0 &&
+		(state & (BM_TAG_VALID | BM_VALID)) == (BM_TAG_VALID | BM_VALID) &&
+		(state & (BM_DIRTY | BM_IO_IN_PROGRESS)) == 0 &&
+		BUF_STATE_GET_USAGECOUNT(state) <= 1 &&
+		!pbm_janus_is_s(buf->buf_id) &&
+		pg_atomic_read_u64(&janus_admit[buf->buf_id]) == total - k + 1;
+	if (ok)
+	{
+		PbmBufferMeta *meta = pbm_buffer_meta(buf);
+
+		/* header lock, then slock: the order of pbm_on_evict() */
+		SpinLockAcquire(&meta->slock);
+		ok = (meta->nrecent_accesses == 1);
+		SpinLockRelease(&meta->slock);
+	}
+	if (!ok)
+	{
+		UnlockBufHdr(buf);
+		return NULL;
+	}
+
+	/* pin it, as pbm_try_pin() does */
+	old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+	*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+	return buf;
+}
+
+/*
  * Victim of the point region, pinned but not tracked, or NULL when a whole
- * turn of the hand finds no candidate.
+ * turn of the hand finds no candidate.  The page of the first visits is tried
+ * once, before the window.
  */
 BufferDesc *
 pbm_janus_get_point(uint64 *buf_state)
@@ -335,7 +442,14 @@ pbm_janus_get_point(uint64 *buf_state)
 	int			nonce = 0;		/* candidates of the window with one access */
 	bool		nonce_clean = false;	/* one of them is clean */
 	int			trycounter = NBuffers;
-	uint64		now = pbm_now_ns();
+	uint64		now;
+	BufferDesc *first;
+
+	first = janus_first_visit(buf_state);
+	if (first != NULL)
+		return first;
+
+	now = pbm_now_ns();
 
 	for (;;)
 	{
