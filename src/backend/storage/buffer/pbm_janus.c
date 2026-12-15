@@ -35,7 +35,14 @@
  * A page that comes back to P soon after its eviction from P (a ghost of P,
  * see below) keeps its slot in the ring, but its admission number is zeroed:
  * zero means no suggestion (or a suppressed one), so that page goes through
- * the window like any other.
+ * the clock step and the window like any other.
+ *
+ * Clock step of the point region: every selection starts by moving the hand
+ * one position, before the first visits are tried.  It ages the page found
+ * there as CLOCK does, and takes it only if it was already at usage_count 0,
+ * is clean and was accessed only once.  Without it the hand stands still while
+ * the direct choices succeed, and a page protected from them would stay in the
+ * pool with no new access.
  *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
  * hash slot and region: a fingerprint of the tag and the eviction count of the
@@ -453,9 +460,71 @@ janus_first_visit(uint64 *buf_state)
 }
 
 /*
+ * One position of the clock hand.  A free page of P with a usage_count above 0
+ * loses one unit, dirty or not, and is not taken now.  One that was already at
+ * 0 is pinned (not tracked) and returned if it is clean and was accessed only
+ * once, whatever its admission number.  NULL otherwise: no retry, and no wait
+ * for a buffer in use.
+ */
+static BufferDesc *
+janus_clock_step(uint64 *buf_state)
+{
+	BufferDesc *buf = GetBufferDescriptor(StrategyClockTick());
+	uint64		state;
+	uint64		old_state;
+	bool		ok;
+
+	if (pbm_janus_is_s(buf->buf_id))
+		return NULL;
+
+	state = pg_atomic_read_u64(&buf->state);
+	if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
+		(state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID) ||
+		(state & (BM_LOCKED | BM_IO_IN_PROGRESS)) != 0)
+		return NULL;
+
+	if (BUF_STATE_GET_USAGECOUNT(state) != 0)
+	{
+		/* one try: if someone else changed the buffer, leave it alone */
+		pg_atomic_compare_exchange_u64(&buf->state, &state,
+									   state - BUF_USAGECOUNT_ONE);
+		return NULL;
+	}
+	if (state & BM_DIRTY)
+		return NULL;
+
+	/* that read only filtered: check whatever page is there now, locked */
+	state = LockBufHdr(buf);
+	ok = BUF_STATE_GET_REFCOUNT(state) == 0 &&
+		(state & (BM_TAG_VALID | BM_VALID)) == (BM_TAG_VALID | BM_VALID) &&
+		(state & (BM_DIRTY | BM_IO_IN_PROGRESS)) == 0 &&
+		BUF_STATE_GET_USAGECOUNT(state) == 0 &&
+		!pbm_janus_is_s(buf->buf_id);
+	if (ok)
+	{
+		PbmBufferMeta *meta = pbm_buffer_meta(buf);
+
+		/* header lock, then slock: the order of pbm_on_evict() */
+		SpinLockAcquire(&meta->slock);
+		ok = (meta->nrecent_accesses == 1);
+		SpinLockRelease(&meta->slock);
+	}
+	if (!ok)
+	{
+		UnlockBufHdr(buf);
+		return NULL;
+	}
+
+	/* pin it, as pbm_try_pin() does */
+	old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
+	*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
+	return buf;
+}
+
+/*
  * Victim of the point region, pinned but not tracked, or NULL when a whole
- * turn of the hand finds no candidate.  The page of the first visits is tried
- * once, before the window.
+ * turn of the hand finds no candidate.  One step of the hand, then the page of
+ * the first visits, are tried once each, before the window.
  */
 BufferDesc *
 pbm_janus_get_point(uint64 *buf_state)
@@ -469,6 +538,9 @@ pbm_janus_get_point(uint64 *buf_state)
 	uint64		now;
 	BufferDesc *first;
 
+	first = janus_clock_step(buf_state);
+	if (first != NULL)
+		return first;
 	first = janus_first_visit(buf_state);
 	if (first != NULL)
 		return first;
