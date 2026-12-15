@@ -22,11 +22,12 @@
  * with usage_count 0, and the one whose predicted time to the next access is
  * the largest (the lowest predicted access frequency) is the victim.  A dirty
  * candidate is passed over once when an eligible clean one exists (an empty
- * buffer, a clean one with no predicted reuse, or, when the dirty one has a
- * finite prediction, a clean one predicted at least half as far away).  The
- * window closes early once it holds two or more candidates with a single
- * access (no prediction: the first ones to go) and at least one of them is
- * clean.
+ * buffer, a clean one with no predicted reuse, or a clean one with a finite
+ * prediction at least half as far away as the dirty one's finite prediction,
+ * or at least twice as far away as the observed age of an unpredicted dirty
+ * one).  The window closes early once it holds two or more candidates with a
+ * single access (no prediction: the first ones to go) and at least one of them
+ * is clean.
  *
  * First visits of the point region: before the window, one page is tried
  * directly, the one admitted to P about K = max(1, NBuffers / 64) admissions
@@ -389,11 +390,12 @@ janus_best(const JanusCand *cands, int n, bool clean_only, uint64 min_pred)
  * Pin the victim of the window: the candidate with the largest predicted time.
  * A dirty one is passed over once, when an eligible clean candidate exists
  * (empty, unpredicted, or with predicted time at least half of the dirty one's
- * finite prediction).  Candidates that can no longer be pinned are dropped and
- * the next best is tried.
+ * finite prediction, or at least twice the observed age of an unpredicted
+ * dirty one).  Candidates that can no longer be pinned are dropped and the
+ * next best is tried.
  */
 static BufferDesc *
-janus_pick(JanusCand *cands, int n, uint64 *buf_state)
+janus_pick(JanusCand *cands, int n, uint64 now, uint64 *buf_state)
 {
 	bool		passed = false; /* a dirty one was passed over */
 	bool		clean_only = false;
@@ -413,8 +415,19 @@ janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 
 		if (!passed && c->valid && c->dirty && !c->deferred)
 		{
-			uint64		floor = (c->pred == PBM_NOT_REQUESTED) ?
-				PBM_NOT_REQUESTED : c->pred / 2;
+			uint64		floor;
+
+			if (c->pred != PBM_NOT_REQUESTED)
+				floor = c->pred / 2;
+			else if (c->last != 0 && now > c->last)
+			{
+				uint64		age = now - c->last;
+
+				floor = (age >= PBM_NOT_REQUESTED / 2) ?
+					PBM_NOT_REQUESTED : age * 2;
+			}
+			else
+				floor = PBM_NOT_REQUESTED;
 
 			if (janus_best(cands, n, true, floor) >= 0)
 			{
@@ -655,7 +668,7 @@ pbm_janus_get_point(uint64 *buf_state)
 		if (n == PBM_JANUS_WINDOW || (nonce >= 2 && nonce_clean) ||
 			(n > 0 && (stop || npos >= (int64) 64 * PBM_JANUS_WINDOW)))
 		{
-			buf = janus_pick(cands, n, buf_state);
+			buf = janus_pick(cands, n, now, buf_state);
 			if (buf != NULL)
 				return buf;
 			/* every candidate was taken by someone else: keep going */
