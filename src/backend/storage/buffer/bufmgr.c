@@ -2221,6 +2221,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	BufferDesc *victim_buf_hdr;
 	uint64		victim_buf_state;
 	uint64		set_bits = 0;
+	bool		janus_p_return;	/* a recent ghost of P consumed here */
 
 	/* Make sure we will have room to remember the buffer pin */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -2275,7 +2276,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	LWLockRelease(newPartitionLock);
 
 	/* JANUS: a miss on a page evicted not long ago (a ghost) */
-	pbm_janus_on_miss(&newTag, newHash);
+	janus_p_return = pbm_janus_on_miss(&newTag, newHash);
 
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
@@ -2365,6 +2366,11 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
 	pbm_on_new_buffer(victim_buf_hdr, false);
+
+	/* JANUS: a recent return to P is no first visit to take directly */
+	if (janus_p_return && strategy == NULL &&
+		!pbm_janus_is_s(victim_buf_hdr->buf_id))
+		pbm_janus_on_return(victim_buf_hdr);
 
 	LWLockRelease(newPartitionLock);
 

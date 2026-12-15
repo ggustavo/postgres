@@ -69,7 +69,9 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
  * janus_is_s[buf_id] != 0 marks the pages of S (pbm_janus_is_s()).
  *
  * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
- * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held).
+ * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held);
+ * true when it consumed a recent ghost of P.
+ * pbm_janus_on_return: that page was admitted to P by this backend (pinned).
  * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
  */
 extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
@@ -88,7 +90,8 @@ pbm_janus_set_s(int buf_id, bool is_s)
 }
 
 extern void pbm_janus_on_hit(struct BufferDesc *buf);
-extern void pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
+extern bool pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
+extern void pbm_janus_on_return(struct BufferDesc *buf);
 extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
 
 /*

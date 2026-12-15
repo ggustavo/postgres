@@ -32,6 +32,10 @@
  * of S or the demotions), and every buffer keeps the number of its admission,
  * so that a reused buffer is never taken for the page it held before.  The
  * ring only holds hints: everything is checked under the buffer header lock.
+ * A page that comes back to P soon after its eviction from P (a ghost of P,
+ * see below) keeps its slot in the ring, but its admission number is zeroed:
+ * zero means no suggestion (or a suppressed one), so that page goes through
+ * the window like any other.
  *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
  * hash slot and region: a fingerprint of the tag and the eviction count of the
@@ -241,11 +245,16 @@ janus_adjust_target(int64 delta)
 			 !pg_atomic_compare_exchange_u64(&pbm->janus_target_x16, &old, new));
 }
 
-/* A page is about to be read: was it evicted from a region not long ago? */
-void
+/*
+ * A page is about to be read: was it evicted from a region not long ago?
+ * Returns true when this backend consumed a recent ghost of P (a ghost of S
+ * neither grants nor cancels it).
+ */
+bool
 pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
 {
 	uint64		fp = janus_ghost_fingerprint(tag);
+	bool		p_return = false;
 
 	for (int region = 0; region < 2; region++)
 	{
@@ -263,9 +272,24 @@ pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
 			!pg_atomic_compare_exchange_u64(slot, &entry, 0))
 			continue;
 
+		if (region == 0)
+			p_return = true;
 		janus_adjust_target(region == 1 ?
 							(int64) rint(16 * PBM_JANUS_SCAN_WEIGHT) : -16);
 	}
+	return p_return;
+}
+
+/*
+ * A page that came back to P soon after its eviction from P was just admitted
+ * to 'buf' (pinned by the caller): it is not a first visit to take directly.
+ * Its slot in the ring stays (it may already hold a later admission); only its
+ * admission number is zeroed, which no suggestion ever matches.
+ */
+void
+pbm_janus_on_return(BufferDesc *buf)
+{
+	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
 }
 
 /* Fill a candidate from a buffer whose header state was just read */
