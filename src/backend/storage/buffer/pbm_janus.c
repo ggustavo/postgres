@@ -21,9 +21,12 @@
  * usage_count of CLOCK collects a window of up to PBM_JANUS_WINDOW candidates
  * with usage_count 0, and the one whose predicted time to the next access is
  * the largest (the lowest predicted access frequency) is the victim.  A dirty
- * candidate is passed over once when a clean one exists.  The window closes
- * early once it holds two or more candidates with a single access (no
- * prediction: the first ones to go) and at least one of them is clean.
+ * candidate is passed over once when an eligible clean one exists (an empty
+ * buffer, a clean one with no predicted reuse, or, when the dirty one has a
+ * finite prediction, a clean one predicted at least half as far away).  The
+ * window closes early once it holds two or more candidates with a single
+ * access (no prediction: the first ones to go) and at least one of them is
+ * clean.
  *
  * First visits of the point region: before the window, one page is tried
  * directly, the one admitted to P about K = max(1, NBuffers / 64) admissions
@@ -348,15 +351,33 @@ janus_cand_before(const JanusCand *a, const JanusCand *b)
 	return a->last < b->last;
 }
 
-/* Index of the best candidate (of the clean ones only, if asked), or -1 */
+/*
+ * Can clean candidate 'b' replace a dirty victim whose minimum acceptable
+ * predicted time to next access is 'min_pred' (PBM_NOT_REQUESTED when the
+ * dirty victim itself has no predicted reuse)?
+ */
+static inline bool
+janus_clean_replaces(const JanusCand *b, uint64 min_pred)
+{
+	if (b->dirty)
+		return false;
+	if (!b->valid || b->pred == PBM_NOT_REQUESTED)
+		return true;
+	return min_pred != PBM_NOT_REQUESTED && b->pred >= min_pred;
+}
+
+/*
+ * Index of the best candidate (of the eligible clean ones only, if asked),
+ * or -1.
+ */
 static int
-janus_best(const JanusCand *cands, int n, bool clean_only)
+janus_best(const JanusCand *cands, int n, bool clean_only, uint64 min_pred)
 {
 	int			best = -1;
 
 	for (int i = 0; i < n; i++)
 	{
-		if (clean_only && cands[i].dirty)
+		if (clean_only && !janus_clean_replaces(&cands[i], min_pred))
 			continue;
 		if (best < 0 || janus_cand_before(&cands[i], &cands[best]))
 			best = i;
@@ -366,21 +387,24 @@ janus_best(const JanusCand *cands, int n, bool clean_only)
 
 /*
  * Pin the victim of the window: the candidate with the largest predicted time.
- * A dirty one is passed over once, when a clean candidate exists.  Candidates
- * that can no longer be pinned are dropped and the next best is tried.
+ * A dirty one is passed over once, when an eligible clean candidate exists
+ * (empty, unpredicted, or with predicted time at least half of the dirty one's
+ * finite prediction).  Candidates that can no longer be pinned are dropped and
+ * the next best is tried.
  */
 static BufferDesc *
 janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 {
 	bool		passed = false; /* a dirty one was passed over */
 	bool		clean_only = false;
+	uint64		min_pred = 0;
 
 	while (n > 0)
 	{
-		int			i = janus_best(cands, n, clean_only);
+		int			i = janus_best(cands, n, clean_only, min_pred);
 		JanusCand  *c;
 
-		if (i < 0)				/* no clean candidate left */
+		if (i < 0)				/* no eligible clean candidate left */
 		{
 			clean_only = false;
 			continue;
@@ -389,9 +413,10 @@ janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 
 		if (!passed && c->valid && c->dirty && !c->deferred)
 		{
-			int			clean = janus_best(cands, n, true);
+			uint64		floor = (c->pred == PBM_NOT_REQUESTED) ?
+				PBM_NOT_REQUESTED : c->pred / 2;
 
-			if (clean >= 0)
+			if (janus_best(cands, n, true, floor) >= 0)
 			{
 				PbmBufferMeta *meta = pbm_buffer_meta(c->buf);
 				bool		mine = false;
@@ -409,6 +434,7 @@ janus_pick(JanusCand *cands, int n, uint64 *buf_state)
 					passed = true;
 					cands[i] = cands[--n];	/* not evicted this time */
 					clean_only = true;
+					min_pred = floor;
 					continue;
 				}
 				/* someone else passed it over already: it goes now */
