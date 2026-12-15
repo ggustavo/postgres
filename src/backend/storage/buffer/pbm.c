@@ -281,6 +281,11 @@ pbm_janus_predict(PbmBufferMeta *meta, uint64 now, uint64 *last_access)
  * exact average of the first PBM_BUFFER_NUM_EXACT inter-access times, then an
  * exponentially weighted one).  The scan region uses only the time of the
  * last access; the point region of JANUS uses the frequency.
+ *
+ * A further access to a page of one access while it is still in its first burst
+ * (one operation reading and then updating a row, for instance) is correlated
+ * with the first one and is not counted: the statistics stay as they were.
+ * PinBuffer still raises the usage count of the CLOCK.
  */
 void
 pbm_on_access(BufferDesc *buf)
@@ -291,8 +296,10 @@ pbm_on_access(BufferDesc *buf)
 	now = pbm_now_ns();
 
 	SpinLockAcquire(&meta->slock);
-	pbm_buffer_access_update(&meta->nrecent_accesses, &meta->avg_recent_inter_access,
-							 &meta->last_access, now);
+	if (meta->nrecent_accesses != 1 || !pbm_janus_in_first_burst(buf->buf_id))
+		pbm_buffer_access_update(&meta->nrecent_accesses,
+								 &meta->avg_recent_inter_access,
+								 &meta->last_access, now);
 	SpinLockRelease(&meta->slock);
 }
 

@@ -97,6 +97,8 @@
 #define PBM_JANUS_TARGET_PCT		10
 #define PBM_JANUS_SCAN_WEIGHT		0.25
 #define PBM_JANUS_DRAW_WALK			256
+/* admissions to P after a page within which an access is not a second visit */
+#define PBM_JANUS_BURST				16
 
 /* Minimum number of average accesses per block to track an index scan */
 #define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f
@@ -519,6 +521,7 @@ extern void pbm_janus_shmem_request(void);
 extern void pbm_janus_shmem_init(void);
 extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend);
 extern void pbm_janus_on_remove(BufferDesc *buf);
+extern bool pbm_janus_in_first_burst(int buf_id);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
 extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
 

@@ -169,6 +169,22 @@ pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group, bool is_extend)
 }
 
 /*
+ * Is the page of the buffer still in its first burst, that is, were fewer than
+ * PBM_JANUS_BURST pages admitted to P after it?  Never for a page without an
+ * admission number (scan region, extension, recent return).  The count is
+ * shared and changes on every admission, so it is read only for a page with a
+ * number; an old value of it just looks like "still in the burst".
+ */
+bool
+pbm_janus_in_first_burst(int buf_id)
+{
+	uint64		n = pg_atomic_read_u64(&janus_admit[buf_id]);
+
+	return n != 0 &&
+		pg_atomic_read_u64(&janus_first->count) < n + PBM_JANUS_BURST;
+}
+
+/*
  * Demotion: a hit on a page of S whose block group no scan wants any more (an
  * index scan reading it, for instance) moves it to P.
  */
