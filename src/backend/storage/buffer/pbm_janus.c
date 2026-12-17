@@ -69,7 +69,12 @@
  * counts only if the page would have fit: the pages of S plus the evictions
  * since it left are at most NBuffers.
  *
- * Background writer: the one of CLOCK, unchanged (BgBufferSync).
+ * Background writer: it cleans the pages that the hand of rule 4 would evict
+ * next, found by rehearsing that rule without changing anything
+ * (pbm_janus_next_victim(), used by BgBufferSync()), and the pages of S with
+ * usage_count 0 that it meets on the way.  Cleaning every page with usage_count
+ * 0, as for CLOCK, would mostly write reused pages that stay in the pool and
+ * are dirtied again: the hand takes one in PBM_JANUS_WINDOW of them.
  *
  * src/backend/storage/buffer/pbm_janus.c
  *
@@ -527,6 +532,90 @@ pbm_janus_get_point(uint64 *buf_state)
 		if (stop)
 			return NULL;
 	}
+}
+
+/* Rehearse the hand of the point region from buffer 'start', for one turn */
+void
+pbm_janus_walk_init(PbmJanusWalk *walk, int start)
+{
+	walk->next = start;
+	walk->left = NBuffers;
+	walk->oldest = -1;
+	walk->oldest_word = 0;
+	walk->nreused = 0;
+	walk->npos = 0;
+}
+
+/*
+ * The next buffer that the hand of pbm_janus_get_point() would choose, or -1
+ * at the end of the turn (a window still open there is left undecided).  The
+ * two must follow the same rule and the same limits.  A dirty page of S with
+ * usage_count 0 found on the way is also returned, with *in_scan set: it is not
+ * a victim of the hand, and the rehearsal goes on as if it was not returned.
+ *
+ * Nothing is locked, pinned or changed: no usage_count goes down and the hand
+ * does not move.  An old value only makes the caller clean the wrong page.
+ */
+int
+pbm_janus_next_victim(PbmJanusWalk *walk, bool *in_scan)
+{
+	int			id;
+
+	*in_scan = false;
+
+	for (;;)
+	{
+		uint64		state;
+		uint64		word;
+
+		if (walk->oldest >= 0 &&
+			(walk->nreused >= PBM_JANUS_WINDOW ||
+			 walk->npos >= 64 * PBM_JANUS_WINDOW))
+		{
+			id = walk->oldest;
+			break;
+		}
+
+		if (walk->left <= 0)
+			return -1;
+		walk->left--;
+		walk->npos++;
+		id = walk->next;
+		if (++walk->next >= NBuffers)
+			walk->next = 0;
+
+		state = pg_atomic_read_u64(&GetBufferDescriptor(id)->state);
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
+			BUF_STATE_GET_USAGECOUNT(state) != 0)
+			continue;
+
+		if (pbm_janus_is_s(id))
+		{
+			if (state & BM_DIRTY)
+			{
+				*in_scan = true;
+				return id;
+			}
+			continue;
+		}
+
+		word = pg_atomic_read_u64(&janus_word[id]);
+		if (!JANUS_IS_REUSED(word))
+			break;				/* seen once, or empty */
+
+		walk->nreused++;
+		if (walk->oldest < 0 || word < walk->oldest_word)
+		{
+			walk->oldest = id;
+			walk->oldest_word = word;
+		}
+	}
+
+	/* a victim: the hand starts over at the next position */
+	walk->oldest = -1;
+	walk->nreused = 0;
+	walk->npos = 0;
+	return id;
 }
 
 /*
