@@ -85,7 +85,7 @@
  * empty buffers first.
  *
  * JANUS (pbm_janus.c) applies that rule to the scan region and has its own
- * fixed parameters: the candidate window of the point region, the initial
+ * fixed parameters: the reused pages compared by the point region, the initial
  * target of the scan region (percent of the buffers), the weight of a ghost
  * hit of the scan region against one of the point region, and how far a draw
  * of the scan rule walks from a random buffer to find a page of the region.
@@ -329,17 +329,8 @@ typedef struct PbmBufferMeta
 	/* true while the buffer has an entry in the victim stack; pbm->victim_lock */
 	bool		on_stack;
 
-	/* JANUS: passed over once by the point rule because it was dirty; slock */
-	bool		janus_deferred;
-
-	/*
-	 * Access statistics, protected by slock: the time of the last access
-	 * (LRU of the scan rule) and the frequency of the original (only the
-	 * point rule of JANUS uses it)
-	 */
+	/* time of the last access of a page of S (LRU of the scan rule) */
 	slock_t		slock;
-	int32		nrecent_accesses;
-	double		avg_recent_inter_access;
 	uint64		last_access;
 
 	/* index scan markers, protected by idx_slock */
@@ -510,8 +501,6 @@ extern void pbm_init_block_group(PbmBlockGroup *bg);
 extern PbmBlockGroup *pbm_bg_get_or_create(const BufferTag *tag);
 
 extern uint64 pbm_buffer_last_access(PbmBufferMeta *meta);
-extern uint64 pbm_janus_predict(PbmBufferMeta *meta, uint64 now,
-								uint64 *last_access);
 
 /* pbm_evict.c */
 extern bool pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state);
@@ -519,10 +508,8 @@ extern bool pbm_try_pin(BufferDesc *buf, const BufferTag *tag, uint64 *new_state
 /* pbm_janus.c */
 extern void pbm_janus_shmem_request(void);
 extern void pbm_janus_shmem_init(void);
-extern void pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group,
-							  bool is_extend, bool private_ring);
+extern void pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load);
 extern void pbm_janus_on_remove(BufferDesc *buf);
-extern bool pbm_janus_in_first_burst(int buf_id);
 extern BufferDesc *pbm_janus_get_point(uint64 *buf_state);
 extern BufferDesc *pbm_janus_get_any(uint64 *buf_state);
 
@@ -551,6 +538,7 @@ typedef struct PbmIdxSnap
 
 /* pbm_scan.c */
 extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now);
+extern bool pbm_bg_shared_soon(PbmBlockGroup *bg);
 
 /* pbm_index.c */
 extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);

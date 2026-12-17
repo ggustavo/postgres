@@ -186,7 +186,6 @@ PbmShmemInit(void *arg)
 		SpinLockInit(&m->slock);
 		SpinLockInit(&m->idx_slock);
 		m->on_stack = false;
-		m->janus_deferred = false;
 		m->last_access = PBM_NOT_REQUESTED;
 	}
 

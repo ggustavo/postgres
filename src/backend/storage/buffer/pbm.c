@@ -121,10 +121,7 @@ static void
 pbm_clear_buffer_stats(PbmBufferMeta *meta)
 {
 	SpinLockAcquire(&meta->slock);
-	meta->nrecent_accesses = 0;
-	meta->avg_recent_inter_access = 0.0;
 	meta->last_access = PBM_NOT_REQUESTED;
-	meta->janus_deferred = false;
 	SpinLockRelease(&meta->slock);
 
 	SpinLockAcquire(&meta->idx_slock);
@@ -140,10 +137,11 @@ pbm_clear_buffer_stats(PbmBufferMeta *meta)
 /*
  * A shared buffer got a new tag: link it to its block group and the index scan
  * entry of its relation, and reset its statistics.  The buffer is pinned by
- * the caller, so no sampler can be looking at it.
+ * the caller, so no sampler can be looking at it.  'load' comes from
+ * pbm_janus_before_load(), NULL for a new block of the relation (extension).
  */
 void
-pbm_on_new_buffer(BufferDesc *buf, bool is_extend, bool private_ring)
+pbm_on_new_buffer(BufferDesc *buf, const PbmLoad *load)
 {
 	PbmBufferMeta *meta = pbm_buffer_meta(buf);
 	PbmBlockGroup *group;
@@ -156,7 +154,8 @@ pbm_on_new_buffer(BufferDesc *buf, bool is_extend, bool private_ring)
 	Assert(meta->bg == NULL);
 	Assert(meta->bg_next == PBM_BG_NOT_IN_LIST && meta->bg_prev == PBM_BG_NOT_IN_LIST);
 
-	group = pbm_bg_get_or_create(&buf->tag);
+	/* block groups are never removed, so the one found before is still good */
+	group = (load != NULL) ? load->group : pbm_bg_get_or_create(&buf->tag);
 	if (group == NULL)
 	{
 		/* block group map full: use the group without scans, do not chain */
@@ -187,7 +186,7 @@ pbm_on_new_buffer(BufferDesc *buf, bool is_extend, bool private_ring)
 	meta->bg = group;
 
 	/* JANUS: the region of the new page */
-	pbm_janus_on_load(buf, group, is_extend, private_ring);
+	pbm_janus_on_load(buf, load);
 }
 
 /*
@@ -244,62 +243,19 @@ pbm_buffer_last_access(PbmBufferMeta *meta)
 }
 
 /*
- * Predicted time to the next access of a point page, for JANUS: the estimated
- * time between accesses from the frequency statistics of the original
- * (est_inter_access_time, geometric mode).  Returns PBM_NOT_REQUESTED when
- * there are not enough accesses.  *last_access is always set.
- */
-uint64
-pbm_janus_predict(PbmBufferMeta *meta, uint64 now, uint64 *last_access)
-{
-	uint64		est_inter_access,
-				t_since_last;
-	int			num_accesses;
-
-	SpinLockAcquire(&meta->slock);
-	num_accesses = meta->nrecent_accesses;
-	*last_access = meta->last_access;
-	est_inter_access = (uint64) meta->avg_recent_inter_access;
-	SpinLockRelease(&meta->slock);
-
-	/* not enough accesses for an average (and no division by zero) */
-	if (num_accesses <= 1)
-		return PBM_NOT_REQUESTED;
-
-	t_since_last = (now - *last_access);
-
-	/* not accessed for a while: our estimate may be out of date, penalize it */
-	if (t_since_last > est_inter_access)
-		return (est_inter_access + t_since_last) / 2;
-	else
-		return est_inter_access;
-}
-
-/*
- * A backend pinned the buffer for a block (hit or miss): update its access
- * frequency statistics (original update_buffer_recent_access, geometric mode:
- * exact average of the first PBM_BUFFER_NUM_EXACT inter-access times, then an
- * exponentially weighted one).  The scan region uses only the time of the
- * last access; the point region of JANUS uses the frequency.
- *
- * A further access to a page of one access while it is still in its first burst
- * (one operation reading and then updating a row, for instance) is correlated
- * with the first one and is not counted: the statistics stay as they were.
- * PinBuffer still raises the usage count of the CLOCK.
+ * A backend pinned the buffer of a page of the scan region for a block (hit or
+ * miss): remember the time of its last access, for the LRU order of the samples
+ * of pbm_evict.c.  The point region has its own state (pbm_janus.c).
  */
 void
 pbm_on_access(BufferDesc *buf)
 {
 	PbmBufferMeta *meta = pbm_buffer_meta(buf);
-	uint64		now;
-
-	now = pbm_now_ns();
+	uint64		now = pbm_now_ns();
 
 	SpinLockAcquire(&meta->slock);
-	if (meta->nrecent_accesses != 1 || !pbm_janus_in_first_burst(buf->buf_id))
-		pbm_buffer_access_update(&meta->nrecent_accesses,
-								 &meta->avg_recent_inter_access,
-								 &meta->last_access, now);
+	if (meta->last_access == PBM_NOT_REQUESTED || now > meta->last_access)
+		meta->last_access = now;
 	SpinLockRelease(&meta->slock);
 }
 

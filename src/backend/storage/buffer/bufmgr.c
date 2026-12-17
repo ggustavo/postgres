@@ -1256,11 +1256,13 @@ PinBufferForBlock(Relation rel,
 		bufHdr = BufferAlloc(smgr, persistence, forkNum, blockNum,
 							 strategy, foundPtr, io_context);
 
-	/* PBM: an access to a shared buffer, hit or miss */
+	/* PBM: an access to a shared buffer */
 	if (persistence != RELPERSISTENCE_TEMP)
 	{
-		pbm_on_access(bufHdr);
-		/* JANUS: a hit may move a scan page to the point region */
+		/* scan region: the time of the access, hit or miss */
+		if (pbm_janus_is_s(bufHdr->buf_id))
+			pbm_on_access(bufHdr);
+		/* JANUS: a second visit, or a scan page that moves to the point region */
 		if (*foundPtr)
 			pbm_janus_on_hit(bufHdr);
 	}
@@ -2221,10 +2223,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	BufferDesc *victim_buf_hdr;
 	uint64		victim_buf_state;
 	uint64		set_bits = 0;
-	bool		janus_p_return;	/* a recent ghost of P consumed here */
-	bool		private_ring = (strategy != NULL &&
-								(io_context == IOCONTEXT_VACUUM ||
-								 io_context == IOCONTEXT_BULKWRITE));
+	PbmLoad		load;
 
 	/* Make sure we will have room to remember the buffer pin */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -2278,15 +2277,20 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	 */
 	LWLockRelease(newPartitionLock);
 
-	/* JANUS: a miss on a page evicted not long ago (a ghost); private rings stay isolated */
-	janus_p_return = private_ring ? false : pbm_janus_on_miss(&newTag, newHash);
+	/*
+	 * JANUS: the region of the page, and whether it stays in the ring of the
+	 * strategy.  A bulk read gives up its ring only for a page that another
+	 * scan will use soon.
+	 */
+	pbm_janus_before_load(&load, &newTag, newHash, io_context);
 
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
 	 * don't hold any conflicting locks. If so we'll have to undo our work
 	 * later.
 	 */
-	victim_buffer = GetVictimBuffer(strategy, io_context);
+	victim_buffer = GetVictimBuffer(load.private_ring ? strategy : NULL,
+									io_context);
 	victim_buf_hdr = GetBufferDescriptor(victim_buffer - 1);
 
 	/*
@@ -2368,12 +2372,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 					set_bits, 0, 0);
 
 	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
-	pbm_on_new_buffer(victim_buf_hdr, false, private_ring);
-
-	/* JANUS: a recent return to P is no first visit to take directly */
-	if (janus_p_return && strategy == NULL &&
-		!pbm_janus_is_s(victim_buf_hdr->buf_id))
-		pbm_janus_on_return(victim_buf_hdr);
+	pbm_on_new_buffer(victim_buf_hdr, &load);
 
 	LWLockRelease(newPartitionLock);
 
@@ -3065,9 +3064,8 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 							set_bits, 0,
 							0);
 
-			/* PBM: new buffer, accessed once */
-			pbm_on_new_buffer(victim_buf_hdr, true, false);
-			pbm_on_access(victim_buf_hdr);
+			/* PBM: new buffer, with a new block of the relation */
+			pbm_on_new_buffer(victim_buf_hdr, NULL);
 
 			LWLockRelease(partition_lock);
 

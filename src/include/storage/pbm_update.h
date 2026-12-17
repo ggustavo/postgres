@@ -1,14 +1,10 @@
 /*-------------------------------------------------------------------------
  *
  * pbm_update.h
- *	  The arithmetic of two state updates of the PBM, as pure inline
+ *	  The arithmetic of the state updates of the PBM, as pure inline
  *	  functions without locks, clock or shared memory, so that a replay test
  *	  can run the very same code against the copy of the original and
  *	  compare the results bit for bit.
- *
- *	  pbm_buffer_access_update(): original update_buffer_recent_access(),
- *	  geometric mode (pbm.c, original).  The caller holds the spinlock of the
- *	  buffer statistics.
  *
  *	  pbm_seq_blocks_since(), pbm_scan_speed(): the block count and the speed
  *	  of original internal_PBM_ReportSeqScanPosition() and
@@ -32,54 +28,6 @@
 #ifndef PBM_BLOCK_GROUP_SHIFT
 #define PBM_BLOCK_GROUP_SHIFT 7
 #endif
-
-/* the first accesses are averaged exactly, later ones exponentially */
-#ifndef PBM_BUFFER_NUM_EXACT
-#define PBM_BUFFER_NUM_EXACT		4
-#endif
-
-/*
- * An access at time 'now' (ns) of a buffer whose statistics are
- * (*nrecent_accesses, *avg, *last_access).
- */
-static inline void
-pbm_buffer_access_update(int32 *nrecent_accesses, double *avg_recent_inter_access,
-						 uint64 *last_access, uint64 now)
-{
-	double		since_last;
-	double		new_avg;
-
-	/* no inter-access time without a previous access */
-	if (*nrecent_accesses == 0)
-	{
-		*last_access = now;
-		*nrecent_accesses = 1;
-		return;
-	}
-
-	/* time since the previous access */
-	if (now >= *last_access)
-	{
-		since_last = (double) (now - *last_access);
-		*last_access = now;
-	}
-	else
-		since_last = (double) (*last_access - now);
-
-	if (*nrecent_accesses <= PBM_BUFFER_NUM_EXACT)
-	{
-		new_avg = (*avg_recent_inter_access * (*nrecent_accesses - 1) + since_last) /
-			*nrecent_accesses;
-		*nrecent_accesses += 1;
-	}
-	else
-	{
-		const double alpha = 1. / (PBM_BUFFER_NUM_EXACT + 1);
-
-		new_avg = *avg_recent_inter_access * (1 - alpha) + since_last * alpha;
-	}
-	*avg_recent_inter_access = new_avg;
-}
 
 /*
  * Blocks consumed between the last reported position and 'pos'; *wrapped is

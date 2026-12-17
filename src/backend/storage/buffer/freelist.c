@@ -201,12 +201,6 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	*from_ring = false;
 
 	/*
-	 * JANUS: a bulk read uses no ring; its pages compete in the scan region.
-	 */
-	if (strategy != NULL && strategy->btype == BAS_BULKREAD)
-		strategy = NULL;
-
-	/*
 	 * If given a strategy object, see whether it can select a buffer. We
 	 * assume strategy objects don't need buffer_strategy_lock.
 	 */

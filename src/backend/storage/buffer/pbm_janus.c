@@ -6,7 +6,8 @@
  * Every page belongs to one of two regions, according to the kind of access
  * that brought it in:
  *
- *	S (scan):  its block group had a registered sequential or bitmap scan.
+ *	S (scan):  a registered sequential or bitmap scan brought it or wants it,
+ *			   and another one will use its block group soon.
  *	P (point): everything else.
  *
  * janus_is_s[NBuffers] holds the region.  It is written when a page is loaded
@@ -17,41 +18,49 @@
  *
  * Rule of the scan region: the one of PBM-G (pbm_evict.c).
  *
- * Rule of the point region: a CLOCK hand (the one of the clock sweep) with the
- * usage_count of CLOCK collects a window of up to PBM_JANUS_WINDOW candidates
- * with usage_count 0, and the one whose predicted time to the next access is
- * the largest (the lowest predicted access frequency) is the victim.  A dirty
- * candidate is passed over once when an eligible clean one exists (an empty
- * buffer, a clean one with no predicted reuse, or a clean one with a finite
- * prediction at least half as far away as the dirty one's finite prediction,
- * or at least twice as far away as the observed age of an unpredicted dirty
- * one).  The window closes early once it holds two or more candidates with a
- * single access (no prediction: the first ones to go) and at least one of them
- * is clean.
+ * Admission to the scan region: at least two registered scans still want the
+ * block group and the second nearest one is at most 3/4 of the pool away
+ * (pbm_bg_shared_soon()).  The nearest one is normally the scan reading the
+ * page now, so this asks for another scan close enough to find it.  Any other
+ * page of a bulk read stays in the private ring of the scan, as in PostgreSQL,
+ * and any other page read without a strategy goes to the point region.
  *
- * First visits of the point region: before the window, one page is tried
- * directly, the one admitted to P about K = max(1, NBuffers / 64) admissions
- * ago, if it is still clean, unpinned and was never accessed again.  A ring of
- * K buffer ids holds the last admissions to P (not the extensions, the private
- * strategy rings, the pages of S or the demotions), and every buffer keeps the
- * number of its admission, so that a reused buffer is never taken for the page
- * it held before.  The ring only holds hints: everything is checked under the
- * buffer header lock.  A page that comes back to P soon after its eviction
- * from P (a ghost of P, see below) keeps its slot in the ring, but its
- * admission number is zeroed: zero means no suggestion (or a suppressed one),
- * so that page goes through the clock step and the window like any other.
+ * Rule of the point region: a page is "seen once" or "reused".
  *
- * Clock step of the point region: every selection starts by moving the hand
- * one position, before the first visits are tried.  It ages the page found
- * there as CLOCK does, and takes it only if it was already at usage_count 0,
- * is clean and was accessed only once.  Without it the hand stands still while
- * the direct choices succeed, and a page protected from them would stay in the
- * pool with no new access.
+ *	1. A new page enters seen once.  Accesses while the next PBM_JANUS_BURST
+ *	   pages are admitted belong to the same burst and do not count; the first
+ *	   one after that makes the page reused.
+ *	2. A page that comes back soon after its eviction from P (a ghost of P, see
+ *	   below) enters reused.
+ *	3. To free a buffer, the page admitted K = max(1, NBuffers / 64) admissions
+ *	   ago is tried first: it goes if it is still seen once, clean, unpinned and
+ *	   with a usage_count of at most 1.
+ *	4. Otherwise the hand of CLOCK moves.  The first page seen once (or empty
+ *	   buffer) with usage_count 0 goes.  If PBM_JANUS_WINDOW reused pages with
+ *	   usage_count 0 are found before one, the one not accessed for the longest
+ *	   time goes.
+ *
+ * All the state of a page of P is one 64-bit word, janus_word[buf_id]:
+ *
+ *	(n << 1)		seen once, admission number n (0 = not in the ring of the
+ *					admissions: empty buffer, extension, private strategy ring,
+ *					page of S)
+ *	(c << 1) | 1	reused, c = number of admissions, plus one, at its last
+ *					counted access
+ *
+ * so the clock of the point region is the number of admissions, and a hit takes
+ * neither a lock nor the time.  The word is written when the page is loaded and
+ * on its hits (pin held) and cleared when the page leaves the pool (buffer
+ * header lock held, no other pin).  A ring of K buffer ids holds the last
+ * admissions.  It only holds hints: the word, checked under the buffer header
+ * lock, says whether the buffer still holds that page, and seen once.
  *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
  * hash slot and region: a fingerprint of the tag and the eviction count of the
  * region).  A miss on a ghost no older than NBuffers evictions of its region
- * says that region was too small: the target moves towards it.
+ * says that region was too small: the target moves towards it.  A ghost of S
+ * counts only if the page would have fit: the pages of S plus the evictions
+ * since it left are at most NBuffers.
  *
  * Background writer: the one of CLOCK, unchanged (BgBufferSync).
  *
@@ -62,6 +71,7 @@
 #include "postgres.h"
 
 #include "common/hashfn.h"
+#include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
 #include "storage/shmem.h"
@@ -76,34 +86,31 @@ static pg_atomic_uint64 *janus_ghost = NULL;
 #define JANUS_GHOST_SEED	UINT64CONST(0x4A414E5553)
 
 /*
- * First visits: count of the admissions to P (the n-th one is admission number
- * n) and the ring of the buffer ids (buf_id + 1, 0 = none) of the last K, the
- * n-th one at (n - 1) % K.  janus_admit[buf_id] is the admission number of the
- * page in the buffer (0 = none): set when the page is loaded (pinned), cleared
- * when it leaves the pool (buffer header lock held).
+ * Admissions to P: their count (the n-th one is admission number n) and the
+ * ring of the buffer ids (buf_id + 1, 0 = none) of the last K, the n-th one at
+ * (n - 1) % K.  The count is read on every hit of P, so it does not share its
+ * cache line with the ring.
  */
 typedef struct JanusFirst
 {
 	pg_atomic_uint64 count;
+	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint64)];
 	pg_atomic_uint32 ids[FLEXIBLE_ARRAY_MEMBER];
 } JanusFirst;
 
 static JanusFirst *janus_first = NULL;
-static pg_atomic_uint64 *janus_admit = NULL;
+
+/* State of the page of each buffer in P (see the top of the file) */
+static pg_atomic_uint64 *janus_word = NULL;
 
 #define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 64))
 
-/* A candidate of the point region */
-typedef struct JanusCand
-{
-	BufferDesc *buf;
-	BufferTag	tag;
-	bool		valid;			/* the buffer holds a page */
-	bool		dirty;
-	bool		deferred;
-	uint64		pred;			/* PBM_NOT_REQUESTED = no prediction */
-	uint64		last;			/* last access, 0 = never */
-} JanusCand;
+#define JANUS_WORD_ONCE(n)		((uint64) (n) << 1)
+#define JANUS_WORD_REUSED(c)	(((uint64) (c) << 1) | 1)
+#define JANUS_IS_REUSED(word)	(((word) & 1) != 0)
+#define JANUS_WORD_NUMBER(word) ((word) >> 1)
+
+static bool janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring);
 
 void
 pbm_janus_shmem_request(void)
@@ -121,10 +128,10 @@ pbm_janus_shmem_request(void)
 										mul_size(sizeof(pg_atomic_uint32), JANUS_FIRST_K)),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_first);
-	ShmemRequestStruct(.name = "PBM JANUS Admissions",
+	ShmemRequestStruct(.name = "PBM JANUS Page Words",
 					   .size = mul_size(sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
-					   .ptr = (void **) &janus_admit);
+					   .ptr = (void **) &janus_word);
 }
 
 void
@@ -138,33 +145,57 @@ pbm_janus_shmem_init(void)
 	for (uint32 i = 0; i < JANUS_FIRST_K; i++)
 		pg_atomic_init_u32(&janus_first->ids[i], 0);
 	for (int i = 0; i < NBuffers; i++)
-		pg_atomic_init_u64(&janus_admit[i], 0);
+		pg_atomic_init_u64(&janus_word[i], 0);
 	pg_atomic_write_u64(&pbm->janus_target_x16,
 						(uint64) NBuffers * 16 * PBM_JANUS_TARGET_PCT / 100);
 }
 
 /*
- * The region of a page that was just loaded (pinned): S if its block group has
- * a registered scan.  A new block of the relation (extension) or a page loaded
- * through a private strategy ring (VACUUM, BULKWRITE) is isolated from S and
- * from the first-visit ring (janus_admit stays 0, janus_first->count does not
- * advance).  Any other page read into P gets the next admission number and
- * enters the ring of the first visits.
+ * A page is about to be read into the pool (no lock held): choose its region,
+ * consult its ghosts and say whether it uses the private ring of its strategy.
+ * The choice is made once, here, so that the buffer and the region agree.
  */
 void
-pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group,
-				  bool is_extend, bool private_ring)
+pbm_janus_before_load(PbmLoad *load, const BufferTag *tag, uint32 hashcode,
+					  int io_context)
 {
-	Assert(!pbm_janus_is_s(buf->buf_id));
+	load->group = pbm_bg_get_or_create(tag);
+	load->to_scan = false;
+	load->p_return = false;
 
-	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
-
-	if (is_extend || private_ring)
+	/* VACUUM and bulk writes always keep their ring */
+	load->private_ring = (io_context == IOCONTEXT_VACUUM ||
+						  io_context == IOCONTEXT_BULKWRITE);
+	if (load->private_ring)
 		return;
 
-	if (group != &pbm->overflow_group &&
-		pg_atomic_read_u32(&group->nscans) > 0)
+	load->to_scan = (load->group != NULL && pbm_bg_shared_soon(load->group));
+
+	/* a bulk read keeps it unless another scan needs the page soon */
+	load->private_ring = (io_context == IOCONTEXT_BULKREAD && !load->to_scan);
+
+	load->p_return = janus_on_miss(tag, hashcode, load->private_ring);
+}
+
+/*
+ * A page was just loaded (pinned).  'load' is what pbm_janus_before_load() said
+ * of it, or NULL for a new block of the relation (extension).  A new block or a
+ * page of a private strategy ring stays out of S and of the ring of admissions
+ * (number 0).  Any other page of P gets the next admission number; one that
+ * comes back soon after its eviction from P is already reused.
+ */
+void
+pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
+{
+	pg_atomic_uint64 *word = &janus_word[buf->buf_id];
+
+	Assert(!pbm_janus_is_s(buf->buf_id));
+
+	if (load == NULL || load->private_ring)
+		pg_atomic_write_u64(word, 0);
+	else if (load->to_scan)
 	{
+		pg_atomic_write_u64(word, 0);
 		pbm_janus_set_s(buf->buf_id, true);
 		pg_atomic_fetch_add_u32(&pbm->janus_s_count, 1);
 	}
@@ -172,31 +203,39 @@ pbm_janus_on_load(BufferDesc *buf, PbmBlockGroup *group,
 	{
 		uint64		n = pg_atomic_fetch_add_u64(&janus_first->count, 1) + 1;
 
-		pg_atomic_write_u64(&janus_admit[buf->buf_id], n);
+		pg_atomic_write_u64(word, load->p_return ?
+							JANUS_WORD_REUSED(n) : JANUS_WORD_ONCE(n));
 		pg_atomic_write_u32(&janus_first->ids[(n - 1) % JANUS_FIRST_K],
 							(uint32) buf->buf_id + 1);
 	}
 }
 
 /*
- * Is the page of the buffer still in its first burst, that is, were fewer than
- * PBM_JANUS_BURST pages admitted to P after it?  Never for a page without an
- * admission number (scan region, extension, recent return).  The count is
- * shared and changes on every admission, so it is read only for a page with a
- * number; an old value of it just looks like "still in the burst".
+ * A hit on a page of P (pinned).  A page seen once with fewer than
+ * PBM_JANUS_BURST admissions after it is still in its first burst, and nothing
+ * changes; an old value of the count just looks like that.  Otherwise the page
+ * is reused as of now.  Concurrent hits store (almost) the same value, and the
+ * pin keeps the page in the buffer, so a plain write is enough; it is skipped
+ * when the word would not change, to leave its cache line shared.
  */
-bool
-pbm_janus_in_first_burst(int buf_id)
+static void
+janus_point_hit(int buf_id)
 {
-	uint64		n = pg_atomic_read_u64(&janus_admit[buf_id]);
+	uint64		word = pg_atomic_read_u64(&janus_word[buf_id]);
+	uint64		count = pg_atomic_read_u64(&janus_first->count);
+	uint64		reused = JANUS_WORD_REUSED(count + 1);
 
-	return n != 0 &&
-		pg_atomic_read_u64(&janus_first->count) < n + PBM_JANUS_BURST;
+	if (!JANUS_IS_REUSED(word) && word != 0 &&
+		count < JANUS_WORD_NUMBER(word) + PBM_JANUS_BURST)
+		return;
+	if (word != reused)
+		pg_atomic_write_u64(&janus_word[buf_id], reused);
 }
 
 /*
- * Demotion: a hit on a page of S whose block group no scan wants any more (an
- * index scan reading it, for instance) moves it to P.
+ * A page was found in the pool (pin held).  Demotion: a hit on a page of S
+ * whose block group no scan wants any more (an index scan reading it, for
+ * instance) moves it to P, as a reused page.
  */
 void
 pbm_janus_on_hit(BufferDesc *buf)
@@ -206,7 +245,10 @@ pbm_janus_on_hit(BufferDesc *buf)
 	bool		demoted = false;
 
 	if (!pbm_janus_is_s(buf->buf_id))
+	{
+		janus_point_hit(buf->buf_id);
 		return;
+	}
 
 	meta = pbm_buffer_meta(buf);
 	group = meta->bg;			/* stable: the caller holds a pin */
@@ -217,6 +259,10 @@ pbm_janus_on_hit(BufferDesc *buf)
 	SpinLockAcquire(&meta->slock);
 	if (pbm_janus_is_s(buf->buf_id))
 	{
+		/* the word first: whoever sees the page in P sees it reused */
+		pg_atomic_write_u64(&janus_word[buf->buf_id],
+							JANUS_WORD_REUSED(pg_atomic_read_u64(&janus_first->count) + 1));
+		pg_write_barrier();
 		pbm_janus_set_s(buf->buf_id, false);
 		demoted = true;
 	}
@@ -230,7 +276,7 @@ pbm_janus_on_hit(BufferDesc *buf)
 void
 pbm_janus_on_remove(BufferDesc *buf)
 {
-	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
+	pg_atomic_write_u64(&janus_word[buf->buf_id], 0);
 
 	if (pbm_janus_is_s(buf->buf_id))
 	{
@@ -281,15 +327,18 @@ janus_adjust_target(int64 delta)
 /*
  * A page is about to be read: was it evicted from a region not long ago?
  * Returns true when this backend consumed a recent ghost of P (a ghost of S
- * neither grants nor cancels it).
+ * neither grants nor cancels it).  S grows only for a page that would have fit
+ * in the pool with the present pages of S.  A page read into the ring of a bulk
+ * read does not enter P, so its ghost of P stays; its ghost of S counts: it is
+ * how the last of the scans that share a page says that S was too small.
  */
-bool
-pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
+static bool
+janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 {
 	uint64		fp = janus_ghost_fingerprint(tag);
 	bool		p_return = false;
 
-	for (int region = 0; region < 2; region++)
+	for (int region = ring ? 1 : 0; region < 2; region++)
 	{
 		pg_atomic_uint64 *slot = &janus_ghost[(int64) region * NBuffers +
 											  hashcode % NBuffers];
@@ -306,173 +355,24 @@ pbm_janus_on_miss(const BufferTag *tag, uint32 hashcode)
 			continue;
 
 		if (region == 0)
+		{
 			p_return = true;
-		janus_adjust_target(region == 1 ?
-							(int64) rint(16 * PBM_JANUS_SCAN_WEIGHT) : -16);
+			janus_adjust_target(-16);
+		}
+		else if ((uint64) pg_atomic_read_u32(&pbm->janus_s_count) + age <=
+				 (uint64) NBuffers)
+			janus_adjust_target((int64) rint(16 * PBM_JANUS_SCAN_WEIGHT));
 	}
 	return p_return;
 }
 
 /*
- * A page that came back to P soon after its eviction from P was just admitted
- * to 'buf' (pinned by the caller): it is not a first visit to take directly.
- * Its slot in the ring stays (it may already hold a later admission); only its
- * admission number is zeroed, which no suggestion ever matches.
- */
-void
-pbm_janus_on_return(BufferDesc *buf)
-{
-	pg_atomic_write_u64(&janus_admit[buf->buf_id], 0);
-}
-
-/* Fill a candidate from a buffer whose header state was just read */
-static void
-janus_cand_init(JanusCand *c, BufferDesc *buf, uint64 state, uint64 now)
-{
-	PbmBufferMeta *meta = pbm_buffer_meta(buf);
-
-	c->buf = buf;
-	c->valid = (state & BM_TAG_VALID) != 0;
-	c->dirty = (state & BM_DIRTY) != 0;
-	c->deferred = false;
-	c->pred = PBM_NOT_REQUESTED;
-	c->last = 0;
-
-	if (c->valid)
-	{
-		/* not pinned: a torn tag only makes pbm_try_pin() fail */
-		c->tag = buf->tag;
-		c->deferred = meta->janus_deferred;
-		c->pred = pbm_janus_predict(meta, now, &c->last);
-		if (c->last == PBM_NOT_REQUESTED)
-			c->last = 0;
-	}
-}
-
-/* Should 'a' be evicted before 'b'? */
-static inline bool
-janus_cand_before(const JanusCand *a, const JanusCand *b)
-{
-	if (a->pred != b->pred)
-		return a->pred > b->pred;
-	return a->last < b->last;
-}
-
-/*
- * Can clean candidate 'b' replace a dirty victim whose minimum acceptable
- * predicted time to next access is 'min_pred' (PBM_NOT_REQUESTED when the
- * dirty victim itself has no predicted reuse)?
- */
-static inline bool
-janus_clean_replaces(const JanusCand *b, uint64 min_pred)
-{
-	if (b->dirty)
-		return false;
-	if (!b->valid || b->pred == PBM_NOT_REQUESTED)
-		return true;
-	return min_pred != PBM_NOT_REQUESTED && b->pred >= min_pred;
-}
-
-/*
- * Index of the best candidate (of the eligible clean ones only, if asked),
- * or -1.
- */
-static int
-janus_best(const JanusCand *cands, int n, bool clean_only, uint64 min_pred)
-{
-	int			best = -1;
-
-	for (int i = 0; i < n; i++)
-	{
-		if (clean_only && !janus_clean_replaces(&cands[i], min_pred))
-			continue;
-		if (best < 0 || janus_cand_before(&cands[i], &cands[best]))
-			best = i;
-	}
-	return best;
-}
-
-/*
- * Pin the victim of the window: the candidate with the largest predicted time.
- * A dirty one is passed over once, when an eligible clean candidate exists
- * (empty, unpredicted, or with predicted time at least half of the dirty one's
- * finite prediction, or at least twice the observed age of an unpredicted
- * dirty one).  Candidates that can no longer be pinned are dropped and the
- * next best is tried.
- */
-static BufferDesc *
-janus_pick(JanusCand *cands, int n, uint64 now, uint64 *buf_state)
-{
-	bool		passed = false; /* a dirty one was passed over */
-	bool		clean_only = false;
-	uint64		min_pred = 0;
-
-	while (n > 0)
-	{
-		int			i = janus_best(cands, n, clean_only, min_pred);
-		JanusCand  *c;
-
-		if (i < 0)				/* no eligible clean candidate left */
-		{
-			clean_only = false;
-			continue;
-		}
-		c = &cands[i];
-
-		if (!passed && c->valid && c->dirty && !c->deferred)
-		{
-			uint64		floor;
-
-			if (c->pred != PBM_NOT_REQUESTED)
-				floor = c->pred / 2;
-			else if (c->last != 0 && now > c->last)
-			{
-				uint64		age = now - c->last;
-
-				floor = (age >= PBM_NOT_REQUESTED / 2) ?
-					PBM_NOT_REQUESTED : age * 2;
-			}
-			else
-				floor = PBM_NOT_REQUESTED;
-
-			if (janus_best(cands, n, true, floor) >= 0)
-			{
-				PbmBufferMeta *meta = pbm_buffer_meta(c->buf);
-				bool		mine = false;
-
-				SpinLockAcquire(&meta->slock);
-				if (!meta->janus_deferred)
-				{
-					meta->janus_deferred = true;
-					mine = true;
-				}
-				SpinLockRelease(&meta->slock);
-
-				if (mine)
-				{
-					passed = true;
-					cands[i] = cands[--n];	/* not evicted this time */
-					clean_only = true;
-					min_pred = floor;
-					continue;
-				}
-				/* someone else passed it over already: it goes now */
-			}
-		}
-
-		if (pbm_try_pin(c->buf, c->valid ? &c->tag : NULL, buf_state))
-			return c->buf;
-		cands[i] = cands[--n];
-	}
-	return NULL;
-}
-
-/*
  * The page admitted to P K admissions ago, pinned (not tracked) if it is still
- * there, valid, clean, not in I/O, unpinned, in P, never accessed again and
- * with a usage_count of 0 or 1; NULL otherwise.  The ring only gives a hint:
- * the admission number, checked under the buffer header lock, says whether the
- * buffer still holds that page.  Nothing is changed when the page is refused.
+ * there, valid, clean, not in I/O, unpinned, in P, seen once and with a
+ * usage_count of 0 or 1; NULL otherwise.  The ring only gives a hint: the word
+ * of the buffer, checked under its header lock, says both whether the buffer
+ * still holds that page and whether it was seen once.  Nothing is changed when
+ * the page is refused.
  */
 static BufferDesc *
 janus_first_visit(uint64 *buf_state)
@@ -498,78 +398,7 @@ janus_first_visit(uint64 *buf_state)
 		(state & (BM_DIRTY | BM_IO_IN_PROGRESS)) == 0 &&
 		BUF_STATE_GET_USAGECOUNT(state) <= 1 &&
 		!pbm_janus_is_s(buf->buf_id) &&
-		pg_atomic_read_u64(&janus_admit[buf->buf_id]) == total - k + 1;
-	if (ok)
-	{
-		PbmBufferMeta *meta = pbm_buffer_meta(buf);
-
-		/* header lock, then slock: the order of pbm_on_evict() */
-		SpinLockAcquire(&meta->slock);
-		ok = (meta->nrecent_accesses == 1);
-		SpinLockRelease(&meta->slock);
-	}
-	if (!ok)
-	{
-		UnlockBufHdr(buf);
-		return NULL;
-	}
-
-	/* pin it, as pbm_try_pin() does */
-	old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
-	*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
-	return buf;
-}
-
-/*
- * One position of the clock hand.  A free page of P with a usage_count above 0
- * loses one unit, dirty or not, and is not taken now.  One that was already at
- * 0 is pinned (not tracked) and returned if it is clean and was accessed only
- * once, whatever its admission number.  NULL otherwise: no retry, and no wait
- * for a buffer in use.
- */
-static BufferDesc *
-janus_clock_step(uint64 *buf_state)
-{
-	BufferDesc *buf = GetBufferDescriptor(StrategyClockTick());
-	uint64		state;
-	uint64		old_state;
-	bool		ok;
-
-	if (pbm_janus_is_s(buf->buf_id))
-		return NULL;
-
-	state = pg_atomic_read_u64(&buf->state);
-	if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
-		(state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID) ||
-		(state & (BM_LOCKED | BM_IO_IN_PROGRESS)) != 0)
-		return NULL;
-
-	if (BUF_STATE_GET_USAGECOUNT(state) != 0)
-	{
-		/* one try: if someone else changed the buffer, leave it alone */
-		pg_atomic_compare_exchange_u64(&buf->state, &state,
-									   state - BUF_USAGECOUNT_ONE);
-		return NULL;
-	}
-	if (state & BM_DIRTY)
-		return NULL;
-
-	/* that read only filtered: check whatever page is there now, locked */
-	state = LockBufHdr(buf);
-	ok = BUF_STATE_GET_REFCOUNT(state) == 0 &&
-		(state & (BM_TAG_VALID | BM_VALID)) == (BM_TAG_VALID | BM_VALID) &&
-		(state & (BM_DIRTY | BM_IO_IN_PROGRESS)) == 0 &&
-		BUF_STATE_GET_USAGECOUNT(state) == 0 &&
-		!pbm_janus_is_s(buf->buf_id);
-	if (ok)
-	{
-		PbmBufferMeta *meta = pbm_buffer_meta(buf);
-
-		/* header lock, then slock: the order of pbm_on_evict() */
-		SpinLockAcquire(&meta->slock);
-		ok = (meta->nrecent_accesses == 1);
-		SpinLockRelease(&meta->slock);
-	}
+		pg_atomic_read_u64(&janus_word[buf->buf_id]) == JANUS_WORD_ONCE(total - k + 1);
 	if (!ok)
 	{
 		UnlockBufHdr(buf);
@@ -584,36 +413,33 @@ janus_clock_step(uint64 *buf_state)
 
 /*
  * Victim of the point region, pinned but not tracked, or NULL when a whole
- * turn of the hand finds no candidate.  One step of the hand, then the page of
- * the first visits, are tried once each, before the window.
+ * turn of the hand finds no candidate: the page admitted K admissions ago, then
+ * the clock hand.  The hand stops at the first page seen once (or empty buffer)
+ * with usage_count 0.  Of the reused pages with usage_count 0 only the one with
+ * the oldest access is kept; it goes when PBM_JANUS_WINDOW of them were found,
+ * or after 64 * PBM_JANUS_WINDOW positions.
  */
 BufferDesc *
 pbm_janus_get_point(uint64 *buf_state)
 {
-	JanusCand	cands[PBM_JANUS_WINDOW];
-	int			n = 0;
-	int64		npos = 0;		/* positions since the window was empty */
-	int			nonce = 0;		/* candidates of the window with one access */
-	bool		nonce_clean = false;	/* one of them is clean */
+	BufferDesc *oldest = NULL;
+	BufferTag	oldest_tag;
+	uint64		oldest_word = 0;
+	int			nreused = 0;	/* reused pages found since the last restart */
+	int			npos = 0;		/* positions since the last restart */
 	int			trycounter = NBuffers;
-	uint64		now;
-	BufferDesc *first;
+	BufferDesc *buf;
 
-	first = janus_clock_step(buf_state);
-	if (first != NULL)
-		return first;
-	first = janus_first_visit(buf_state);
-	if (first != NULL)
-		return first;
-
-	now = pbm_now_ns();
+	buf = janus_first_visit(buf_state);
+	if (buf != NULL)
+		return buf;
 
 	for (;;)
 	{
 		uint32		id = StrategyClockTick();
-		BufferDesc *buf = GetBufferDescriptor(id);
 		bool		stop = false;
 
+		buf = GetBufferDescriptor(id);
 		npos++;
 
 		if (pbm_janus_is_s(id))
@@ -626,6 +452,7 @@ pbm_janus_get_point(uint64 *buf_state)
 			for (;;)
 			{
 				uint64		state = old_state;
+				uint64		word;
 
 				if (BUF_STATE_GET_REFCOUNT(state) != 0)
 				{
@@ -646,42 +473,45 @@ pbm_janus_get_point(uint64 *buf_state)
 						trycounter = NBuffers;
 						break;
 					}
+					continue;
 				}
-				else
+
+				word = pg_atomic_read_u64(&janus_word[id]);
+				if (!JANUS_IS_REUSED(word))
 				{
-					bool		seen = false;
-
-					for (int i = 0; i < n && !seen; i++)
-						seen = (cands[i].buf == buf);
-					if (!seen)
+					/* seen once, or empty: pin it if nothing changed */
+					state += BUF_REFCOUNT_ONE;
+					if (pg_atomic_compare_exchange_u64(&buf->state, &old_state,
+													   state))
 					{
-						JanusCand  *c = &cands[n++];
-
-						janus_cand_init(c, buf, state, now);
-						if (c->valid && c->pred == PBM_NOT_REQUESTED &&
-							c->last != 0)
-						{
-							nonce++;
-							nonce_clean |= !c->dirty;
-						}
+						*buf_state = state;
+						return buf;
 					}
-					stop = (--trycounter <= 0);
-					break;
+					continue;
 				}
+
+				nreused++;
+				if (oldest == NULL || word < oldest_word)
+				{
+					oldest = buf;
+					oldest_word = word;
+					/* not pinned: a torn tag only makes pbm_try_pin() fail */
+					oldest_tag = buf->tag;
+				}
+				stop = (--trycounter <= 0);
+				break;
 			}
 		}
 
-		if (n == PBM_JANUS_WINDOW || (nonce >= 2 && nonce_clean) ||
-			(n > 0 && (stop || npos >= (int64) 64 * PBM_JANUS_WINDOW)))
+		if (oldest != NULL &&
+			(stop || nreused >= PBM_JANUS_WINDOW || npos >= 64 * PBM_JANUS_WINDOW))
 		{
-			buf = janus_pick(cands, n, now, buf_state);
-			if (buf != NULL)
-				return buf;
-			/* every candidate was taken by someone else: keep going */
-			n = 0;
+			if (pbm_try_pin(oldest, &oldest_tag, buf_state))
+				return oldest;
+			/* someone else took it: start over */
+			oldest = NULL;
+			nreused = 0;
 			npos = 0;
-			nonce = 0;
-			nonce_clean = false;
 		}
 		if (stop)
 			return NULL;

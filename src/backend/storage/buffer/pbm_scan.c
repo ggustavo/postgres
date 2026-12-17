@@ -316,6 +316,19 @@ pbm_remove_bitmap_groups(PbmLocalScan *local, uint32 bg_hi)
 	return i;
 }
 
+/*
+ * Is the table worth registering its scans?  The limit is the one above which
+ * the sequential scans use a ring and are synchronized (initscan() of
+ * heapam.c): a smaller table is cached like any other page.  Temporary tables
+ * are not in shared buffers.
+ */
+static bool
+pbm_scan_worthwhile(Relation rel, BlockNumber nblocks)
+{
+	return nblocks > NBuffers / 4 && pbm_num_block_groups(nblocks) > 1 &&
+		rel->rd_rel->relpersistence != RELPERSISTENCE_TEMP;
+}
+
 /* Distance of block group 'bgnum' from the start of the scan, in blocks (original InitSeqScanStatsEntry) */
 static BlockNumber
 pbm_blocks_behind(BlockNumber startblock, BlockNumber nblocks, BlockNumber bgnum)
@@ -352,8 +365,7 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	Assert(local->scan == NULL);
 	Assert(startblock != InvalidBlockNumber);
 
-	/* not worth it for small tables; temporary tables are not in shared buffers */
-	if (ngroups <= 1 || rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+	if (!pbm_scan_worthwhile(rel, nblocks))
 		return NULL;
 
 	/* room to remember the registration, before anything is registered */
@@ -721,8 +733,8 @@ pbm_parallel_report_internal(PbmLocalScan *local,
  * Register a bitmap scan of 'rel' (original PBM_RegisterBitmapScan).  The
  * block groups that the scan will visit, and the number of blocks in each,
  * are counted with an iterator of our own (for a parallel scan a second
- * shared iterator state, with its own position).  An empty bitmap is not
- * registered.
+ * shared iterator state, with its own position).  An empty bitmap, or one of a
+ * small table, is not registered.
  */
 void
 pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool parallel,
@@ -743,7 +755,7 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 
 	Assert(local->scan == NULL);
 
-	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP || nblocks == 0)
+	if (!pbm_scan_worthwhile(rel, nblocks))
 		return;
 
 	/*
@@ -912,11 +924,6 @@ pbm_report_bitmap_position_internal(PbmLocalScan *local, BlockNumber pos)
  */
 
 /*
- * Time until the scan reaches the block group of the list element (original
- * ScanTimeToNextConsumption).  Note that the original shifts the distance,
- * stored in blocks, by the block group shift once more here; we keep it.
- */
-/*
  * A time computed as a float, in ns.  The original converts it with (long),
  * which is undefined for NaN, infinity and values from 2^63 on (a speed
  * estimate close to 0); x86-64 gives 2^63 for all of them.  Keep that value,
@@ -930,11 +937,17 @@ pbm_float_to_time(float t)
 	return (uint64) (long) t;
 }
 
+/*
+ * Time until the scan reaches the block group of the list element (original
+ * ScanTimeToNextConsumption).  The original shifts the distance, stored in
+ * blocks, by the block group shift once more here, which multiplies it by the
+ * size of a group; we do not.
+ */
 static uint64
 pbm_scan_time_to_next(const PbmScanListElem *elem)
 {
 	PbmScan    *s = elem->scan;
-	const BlockNumber blocks_behind = PBM_GROUP_TO_FIRST_BLOCK(elem->blocks_behind);
+	const BlockNumber blocks_behind = elem->blocks_behind;
 	BlockNumber blocks_remaining;
 	PbmScanStats stats;
 	uint64		res;
@@ -1041,4 +1054,41 @@ pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now)
 	pg_atomic_write_u64(&bg->est_invalid_at, now + PBM_BG_NAEST_MAX_AGE_NS);
 
 	return min_next_access;
+}
+
+/*
+ * JANUS: will another scan use the block group soon?  At least two scans still
+ * want it (the nearest one is normally the caller, which is reading it), and
+ * the second nearest one has at most 3/4 of the pool left to read before it.
+ */
+bool
+pbm_bg_shared_soon(PbmBlockGroup *bg)
+{
+	uint64		nearest = PG_UINT64_MAX;
+	uint64		second = PG_UINT64_MAX;
+	slist_iter	iter;
+
+	/* common case, without the lock */
+	if (pg_atomic_read_u32(&bg->nscans) < 2)
+		return false;
+
+	SpinLockAcquire(&bg->scan_lock);
+	slist_foreach(iter, &bg->scans_list)
+	{
+		PbmScanListElem *elem = slist_container(PbmScanListElem, snode, iter.cur);
+		BlockNumber scanned = pbm_scan_stats_read(elem->scan).blocks_scanned;
+		uint64		left;
+
+		left = elem->blocks_behind > scanned ? elem->blocks_behind - scanned : 0;
+		if (left < nearest)
+		{
+			second = nearest;
+			nearest = left;
+		}
+		else if (left < second)
+			second = left;
+	}
+	SpinLockRelease(&bg->scan_lock);
+
+	return second <= (uint64) NBuffers * 3 / 4;
 }

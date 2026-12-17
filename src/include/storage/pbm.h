@@ -40,17 +40,24 @@ struct buftag;
  * Hooks of the buffer manager.  They must only be called for shared buffers
  * (never RELPERSISTENCE_TEMP).
  *
- * pbm_on_new_buffer: a shared buffer got a new tag (BufferAlloc,
- *		ExtendBufferedRelShared, which passes is_extend; BufferAlloc passes
- *		private_ring for strategies with a private buffer ring); the caller
- *		holds a pin and the buffer mapping partition lock, and the buffer
- *		header lock is NOT held.
+ * pbm_on_new_buffer: a shared buffer got a new tag (BufferAlloc, with what
+ *		pbm_janus_before_load() said of the page, and ExtendBufferedRelShared,
+ *		with NULL); the caller holds a pin and the buffer mapping partition
+ *		lock, and the buffer header lock is NOT held.
  * pbm_on_evict: the tag of a buffer is about to be cleared; the caller holds
  *		the buffer header lock.
- * pbm_on_access: a backend pinned the buffer for a block (hit or miss).
+ * pbm_on_access: a backend pinned a page of the scan region for a block (hit
+ *		or miss).
  */
-extern void pbm_on_new_buffer(struct BufferDesc *buf, bool is_extend,
-							  bool private_ring);
+typedef struct PbmLoad
+{
+	struct PbmBlockGroup *group;	/* block group, NULL if the map is full */
+	bool		to_scan;		/* goes to the scan region of JANUS */
+	bool		private_ring;	/* stays in the buffer ring of its strategy */
+	bool		p_return;		/* evicted from the point region not long ago */
+} PbmLoad;
+
+extern void pbm_on_new_buffer(struct BufferDesc *buf, const PbmLoad *load);
 extern void pbm_on_evict(struct BufferDesc *buf);
 extern void pbm_on_access(struct BufferDesc *buf);
 
@@ -67,13 +74,13 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
 
 /*
  * JANUS (pbm_janus.c): the buffer pool is split in a scan region (S), handled
- * by the PBM-G rule, and a point region (P), handled by a windowed CLOCK.
+ * by the PBM-G rule, and a point region (P), handled by a CLOCK that prefers
+ * the pages seen once.
  * janus_is_s[buf_id] != 0 marks the pages of S (pbm_janus_is_s()).
  *
  * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
- * pbm_janus_on_miss: a page is about to be read (BufferAlloc, no lock held);
- * true when it consumed a recent ghost of P.
- * pbm_janus_on_return: that page was admitted to P by this backend (pinned).
+ * pbm_janus_before_load: a page is about to be read (BufferAlloc, no lock
+ * held); fills 'load'.  io_context is the IOContext of the read.
  * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
  */
 extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
@@ -92,8 +99,8 @@ pbm_janus_set_s(int buf_id, bool is_s)
 }
 
 extern void pbm_janus_on_hit(struct BufferDesc *buf);
-extern bool pbm_janus_on_miss(const struct buftag *tag, uint32 hashcode);
-extern void pbm_janus_on_return(struct BufferDesc *buf);
+extern void pbm_janus_before_load(PbmLoad *load, const struct buftag *tag,
+								  uint32 hashcode, int io_context);
 extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
 
 /*
