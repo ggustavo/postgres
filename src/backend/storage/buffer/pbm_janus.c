@@ -42,10 +42,9 @@
  *	   one after that makes the page reused.
  *	2. A page that comes back soon after its eviction from P (a ghost of P, see
  *	   below) enters reused.
- *	3. To free a buffer, the page admitted K admissions ago is tried first: it
- *	   goes if it is still seen once, clean, unpinned and with a usage_count of
- *	   at most 1.  K starts at NBuffers / 64 and adjusts itself between
- *	   NBuffers / 256 and NBuffers / 2 (see below).
+ *	3. To free a buffer, the page admitted K = max(1, NBuffers / 64) admissions
+ *	   ago is tried first: it goes if it is still seen once, clean, unpinned and
+ *	   with a usage_count of at most 1.
  *	4. Otherwise the hand of CLOCK moves.  The first page seen once (or empty
  *	   buffer) with usage_count 0 goes.  If PBM_JANUS_WINDOW reused pages with
  *	   usage_count 0 are found before one, the one not accessed for the longest
@@ -62,24 +61,13 @@
  * so the clock of the point region is the number of admissions, and a hit takes
  * neither a lock nor the time.  The word is written when the page is loaded and
  * on its hits (pin held) and cleared when the page leaves the pool (buffer
- * header lock held, no other pin).  A ring with room for the largest K holds the
- * buffer ids of the last admissions, so a change of K moves nothing: it only
- * changes which entry is read.  The entries skipped when K shrinks are left to
- * the hand.  The ring only holds hints: the word, checked under the buffer
- * header lock, says whether the buffer still holds that page, and seen once.
+ * header lock held, no other pin).  A ring of K buffer ids holds the last
+ * admissions.  It only holds hints: the word, checked under the buffer header
+ * lock, says whether the buffer still holds that page, and seen once.
  *
- * Ghosts: the policy leaves a ghost of every page it evicts (one entry per hash
- * slot and region: a fingerprint of the tag, how the page left and the eviction
- * count of the region).  A page of P leaves seen once, reused, or without a word
- * (0); its ghost also has the count of the evictions of P of that same kind
- * (janus_ghost_own).
- *
- * Size of K: a miss that consumes a ghost of P no older than NBuffers /
- * PBM_JANUS_RETURN_DIV evictions of its own kind moves K by PBM_JANUS_FIRST_STEP
- * pages: up if the page had left seen once (K was too short to see it again),
- * down if it had left reused (the pages seen once took too much room).
- *
- * Target of S: a miss on a ghost no older than NBuffers evictions of its region
+ * Target of S: the policy leaves a ghost of every page it evicts (one entry per
+ * hash slot and region: a fingerprint of the tag and the eviction count of the
+ * region).  A miss on a ghost no older than NBuffers evictions of its region
  * says that region was too small: the target moves towards it.  A ghost of S
  * counts only if the page would have fit: the pages of S plus the evictions
  * since it left are at most NBuffers.
@@ -107,46 +95,21 @@
 
 pg_atomic_uint32 *janus_is_s = NULL;
 
-/*
- * Ghosts: NBuffers entries for each region, from the high to the low bits: 30
- * of fingerprint, 2 of how the page left and 32 of stamp (eviction count of the
- * region).  An entry in use is never 0, as no kind is 0.
- */
+/* Ghosts: NBuffers entries for each region, (fingerprint << 32) | stamp */
 static pg_atomic_uint64 *janus_ghost = NULL;
 
-/*
- * Ghosts of P only: count of the evictions of the same kind when the page left
- * (not set for JANUS_LEFT_NO_WORD).  Written before the entry of janus_ghost and
- * read after it.  The two are not read as one: if another page takes the slot in
- * between, the worst case is one wrong step of K.
- */
-static pg_atomic_uint32 *janus_ghost_own = NULL;
-
 #define JANUS_GHOST_SEED	UINT64CONST(0x4A414E5553)
-#define JANUS_GHOST_FP_MASK	UINT64CONST(0xFFFFFFFC00000000)
-
-/* How a page left its region */
-#define JANUS_LEFT_ONCE		1	/* P, seen once */
-#define JANUS_LEFT_REUSED	2	/* P, reused */
-#define JANUS_LEFT_NO_WORD	3	/* P with word 0, or S */
-
-#define JANUS_GHOST_ENTRY(fp, left, stamp) \
-	((fp) | ((uint64) (left) << 32) | (uint32) (stamp))
-#define JANUS_GHOST_LEFT(entry) ((int) (((entry) >> 32) & 3))
 
 /*
- * Admissions to P: their count (the n-th one is admission number n), the
- * present K and the ring of the buffer ids (buf_id + 1, 0 = none) of the last
- * JANUS_FIRST_CAP ones, the n-th one at (n - 1) % JANUS_FIRST_CAP.  The count is
- * read on every hit of P and written on every admission, so it shares its cache
- * line neither with K nor with the ring.
+ * Admissions to P: their count (the n-th one is admission number n) and the
+ * ring of the buffer ids (buf_id + 1, 0 = none) of the last K, the n-th one at
+ * (n - 1) % K.  The count is read on every hit of P, so it does not share its
+ * cache line with the ring.
  */
 typedef struct JanusFirst
 {
 	pg_atomic_uint64 count;
-	char		pad1[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint64)];
-	pg_atomic_uint32 k;
-	char		pad2[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint32)];
+	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint64)];
 	pg_atomic_uint32 ids[FLEXIBLE_ARRAY_MEMBER];
 } JanusFirst;
 
@@ -155,11 +118,7 @@ static JanusFirst *janus_first = NULL;
 /* State of the page of each buffer in P (see the top of the file) */
 static pg_atomic_uint64 *janus_word = NULL;
 
-/* K: start and limits; the ring has room for the largest one */
-#define JANUS_FIRST_START	((uint32) Max(1, NBuffers / 64))
-#define JANUS_FIRST_MIN		((uint32) Max(1, NBuffers / 256))
-#define JANUS_FIRST_MAX		((uint32) Max(1, NBuffers / 2))
-#define JANUS_FIRST_CAP		JANUS_FIRST_MAX
+#define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 64))
 
 #define JANUS_WORD_ONCE(n)		((uint64) (n) << 1)
 #define JANUS_WORD_REUSED(c)	(((uint64) (c) << 1) | 1)
@@ -179,13 +138,9 @@ pbm_janus_shmem_request(void)
 					   .size = mul_size(2 * sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_ghost);
-	ShmemRequestStruct(.name = "PBM JANUS Ghost Own Stamps",
-					   .size = mul_size(sizeof(pg_atomic_uint32), NBuffers),
-					   .alignment = PG_CACHE_LINE_SIZE,
-					   .ptr = (void **) &janus_ghost_own);
 	ShmemRequestStruct(.name = "PBM JANUS First Visits",
 					   .size = add_size(offsetof(JanusFirst, ids),
-										mul_size(sizeof(pg_atomic_uint32), JANUS_FIRST_CAP)),
+										mul_size(sizeof(pg_atomic_uint32), JANUS_FIRST_K)),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_first);
 	ShmemRequestStruct(.name = "PBM JANUS Page Words",
@@ -201,11 +156,8 @@ pbm_janus_shmem_init(void)
 		pg_atomic_init_u32(&janus_is_s[i], 0);
 	for (int64 i = 0; i < 2 * (int64) NBuffers; i++)
 		pg_atomic_init_u64(&janus_ghost[i], 0);
-	for (int i = 0; i < NBuffers; i++)
-		pg_atomic_init_u32(&janus_ghost_own[i], 0);
 	pg_atomic_init_u64(&janus_first->count, 0);
-	pg_atomic_init_u32(&janus_first->k, JANUS_FIRST_START);
-	for (uint32 i = 0; i < JANUS_FIRST_CAP; i++)
+	for (uint32 i = 0; i < JANUS_FIRST_K; i++)
 		pg_atomic_init_u32(&janus_first->ids[i], 0);
 	for (int i = 0; i < NBuffers; i++)
 		pg_atomic_init_u64(&janus_word[i], 0);
@@ -272,7 +224,7 @@ pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
 
 		pg_atomic_write_u64(word, load->p_return ?
 							JANUS_WORD_REUSED(n) : JANUS_WORD_ONCE(n));
-		pg_atomic_write_u32(&janus_first->ids[(n - 1) % JANUS_FIRST_CAP],
+		pg_atomic_write_u32(&janus_first->ids[(n - 1) % JANUS_FIRST_K],
 							(uint32) buf->buf_id + 1);
 	}
 }
@@ -359,39 +311,20 @@ janus_ghost_fingerprint(const BufferTag *tag)
 												  sizeof(BufferTag),
 												  JANUS_GHOST_SEED);
 
-	return ((uint64) fp << 32) & JANUS_GHOST_FP_MASK;
+	return (uint64) (fp | 1) << 32; /* never 0, the empty entry */
 }
 
-/*
- * The page is being evicted by the replacement policy (header lock held, no
- * other pin).  This must come before pbm_on_evict(), which clears the word of
- * the page and its region (pbm_janus_on_remove()).
- */
+/* The page is being evicted by the replacement policy (header lock held) */
 void
 pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode)
 {
 	int			region = pbm_janus_is_s(buf->buf_id) ? 1 : 0;
-	uint32		slot = hashcode % NBuffers;
-	int			left = JANUS_LEFT_NO_WORD;
 	uint32		stamp;
 
-	if (region == 0)
-	{
-		uint64		word = pg_atomic_read_u64(&janus_word[buf->buf_id]);
-
-		if (word != 0)
-		{
-			left = JANUS_IS_REUSED(word) ? JANUS_LEFT_REUSED : JANUS_LEFT_ONCE;
-			stamp = pg_atomic_fetch_add_u32(&pbm->janus_evict_own[left - 1], 1);
-			pg_atomic_write_u32(&janus_ghost_own[slot], stamp);
-			pg_write_barrier();	/* the own stamp before the entry */
-		}
-	}
-
 	stamp = (uint32) pg_atomic_fetch_add_u64(&pbm->janus_evict_count[region], 1);
-	pg_atomic_write_u64(&janus_ghost[(int64) region * NBuffers + slot],
-						JANUS_GHOST_ENTRY(janus_ghost_fingerprint(&buf->tag),
-										  left, stamp));
+	pg_atomic_write_u64(&janus_ghost[(int64) region * NBuffers +
+									 hashcode % NBuffers],
+						janus_ghost_fingerprint(&buf->tag) | stamp);
 }
 
 /* Move the target of S by 'delta' sixteenths of a buffer, within 1% and 99% */
@@ -410,29 +343,13 @@ janus_adjust_target(int64 delta)
 			 !pg_atomic_compare_exchange_u64(&pbm->janus_target_x16, &old, new));
 }
 
-/* Move K by 'delta' pages, within its limits */
-static void
-janus_adjust_first(int delta)
-{
-	uint32		old = pg_atomic_read_u32(&janus_first->k);
-	uint32		new;
-
-	do
-	{
-		new = (uint32) Max((int64) JANUS_FIRST_MIN,
-						   Min((int64) JANUS_FIRST_MAX, (int64) old + delta));
-	} while (new != old &&
-			 !pg_atomic_compare_exchange_u32(&janus_first->k, &old, new));
-}
-
 /*
  * A page is about to be read: was it evicted from a region not long ago?
  * Returns true when this backend consumed a recent ghost of P (a ghost of S
  * neither grants nor cancels it).  S grows only for a page that would have fit
  * in the pool with the present pages of S.  A page read into the ring of a bulk
  * read does not enter P, so its ghost of P stays; its ghost of S counts: it is
- * how the last of the scans that share a page says that S was too small.  A
- * ghost of P that is also recent among those of its own kind moves K.
+ * how the last of the scans that share a page says that S was too small.
  */
 static bool
 janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
@@ -445,17 +362,10 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 		pg_atomic_uint64 *slot = &janus_ghost[(int64) region * NBuffers +
 											  hashcode % NBuffers];
 		uint64		entry = pg_atomic_read_u64(slot);
-		uint32		own = 0;
 		uint32		age;
 
-		/* the fingerprint can be 0, a used entry cannot */
-		if (entry == 0 || (entry & JANUS_GHOST_FP_MASK) != fp)
+		if ((entry & ~UINT64CONST(0xFFFFFFFF)) != fp)
 			continue;
-		if (region == 0)
-		{
-			pg_read_barrier();	/* the entry before the own stamp */
-			own = pg_atomic_read_u32(&janus_ghost_own[hashcode % NBuffers]);
-		}
 		age = (uint32) pg_atomic_read_u64(&pbm->janus_evict_count[region]) -
 			(uint32) entry;
 		/* only the one who empties the entry counts the hit */
@@ -465,15 +375,8 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 
 		if (region == 0)
 		{
-			int			left = JANUS_GHOST_LEFT(entry);
-
 			p_return = true;
 			janus_adjust_target(-16);
-			if (left != JANUS_LEFT_NO_WORD &&
-				pg_atomic_read_u32(&pbm->janus_evict_own[left - 1]) - own <=
-				(uint32) (NBuffers / PBM_JANUS_RETURN_DIV))
-				janus_adjust_first(left == JANUS_LEFT_ONCE ?
-								   PBM_JANUS_FIRST_STEP : -PBM_JANUS_FIRST_STEP);
 		}
 		else if ((uint64) pg_atomic_read_u32(&pbm->janus_s_count) + age <=
 				 (uint64) NBuffers)
@@ -493,7 +396,7 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 static BufferDesc *
 janus_first_visit(uint64 *buf_state)
 {
-	uint32		k = pg_atomic_read_u32(&janus_first->k);	/* read only once */
+	uint32		k = JANUS_FIRST_K;
 	uint64		total = pg_atomic_read_u64(&janus_first->count);
 	uint32		id;
 	BufferDesc *buf;
@@ -503,7 +406,7 @@ janus_first_visit(uint64 *buf_state)
 
 	if (total < k)
 		return NULL;
-	id = pg_atomic_read_u32(&janus_first->ids[(total - k) % JANUS_FIRST_CAP]);
+	id = pg_atomic_read_u32(&janus_first->ids[total % k]);
 	if (id == 0 || id > (uint32) NBuffers)
 		return NULL;
 	buf = GetBufferDescriptor(id - 1);
@@ -769,15 +672,4 @@ pbm_janus_get_any(uint64 *buf_state)
 			}
 		}
 	}
-}
-
-/* State of the policy in the server log, once per checkpoint */
-void
-pbm_janus_log_state(void)
-{
-	ereport(LOG,
-			(errmsg_internal("JANUS: first visits K = %u of %d buffers, scan region target = %u, scan region pages = %u",
-							 pg_atomic_read_u32(&janus_first->k), NBuffers,
-							 (uint32) (pg_atomic_read_u64(&pbm->janus_target_x16) / 16),
-							 pg_atomic_read_u32(&pbm->janus_s_count))));
 }

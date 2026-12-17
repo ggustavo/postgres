@@ -170,8 +170,6 @@ PbmShmemInit(void *arg)
 	pg_atomic_init_u64(&pbm->janus_target_x16, 0);
 	pg_atomic_init_u64(&pbm->janus_evict_count[0], 0);
 	pg_atomic_init_u64(&pbm->janus_evict_count[1], 0);
-	pg_atomic_init_u32(&pbm->janus_evict_own[0], 0);
-	pg_atomic_init_u32(&pbm->janus_evict_own[1], 0);
 	pbm_janus_shmem_init();
 
 	/* Side vector of buffer metadata: all buffers start without a page */
