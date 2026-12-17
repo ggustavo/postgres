@@ -84,6 +84,7 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
  * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
  * pbm_janus_walk_init, pbm_janus_next_victim: the next victims of the point
  * region, for BgBufferSync(); they change nothing but the PbmJanusWalk.
+ * pbm_janus_log_state: one LOG line with the sizes of the policy (checkpoint).
  */
 extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
 
@@ -104,6 +105,7 @@ extern void pbm_janus_on_hit(struct BufferDesc *buf);
 extern void pbm_janus_before_load(PbmLoad *load, const struct buftag *tag,
 								  uint32 hashcode, int io_context);
 extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
+extern void pbm_janus_log_state(void);
 
 /* Rehearsal of the hand of the point region */
 typedef struct PbmJanusWalk

@@ -99,6 +99,13 @@
 #define PBM_JANUS_DRAW_WALK			256
 /* admissions to P after a page within which an access is not a second visit */
 #define PBM_JANUS_BURST				16
+/*
+ * Size K of the queue of first visits: pages that K moves at a return, and the
+ * returns that count, as a part of the pool (NBuffers / this) in evictions of
+ * the same kind
+ */
+#define PBM_JANUS_FIRST_STEP		4
+#define PBM_JANUS_RETURN_DIV		32
 
 /* Minimum number of average accesses per block to track an index scan */
 #define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f
@@ -417,6 +424,8 @@ typedef struct PbmShared
 	pg_atomic_uint32 janus_s_count;	/* pages of the scan region */
 	pg_atomic_uint64 janus_target_x16;	/* target of the scan region, 1/16 buffer */
 	pg_atomic_uint64 janus_evict_count[2];	/* evictions by region: 0 = P, 1 = S */
+	pg_atomic_uint32 janus_evict_own[2];	/* evictions from P: 0 = seen once, 1 =
+											 * reused */
 } PbmShared;
 
 /* Shared areas (pointers set by the shmem machinery in every process) */

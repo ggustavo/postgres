@@ -2568,7 +2568,8 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost)
 
 	/*
 	 * PBM: forget the page (buffer header lock held); JANUS leaves a ghost of
-	 * it first, while its region is known, unless recycled from a private ring
+	 * it first, while its region and its word are known, unless recycled from a
+	 * private ring
 	 */
 	if (record_ghost)
 		pbm_janus_on_victim(buf_hdr, hash);
@@ -4358,6 +4359,8 @@ void
 CheckPointBuffers(int flags)
 {
 	BufferSync(flags);
+	if (log_checkpoints)
+		pbm_janus_log_state();
 }
 
 /*
