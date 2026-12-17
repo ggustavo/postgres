@@ -157,6 +157,7 @@ typedef struct PbmScan
 	BlockNumber start_block;	/* where the scan started */
 	BlockNumber nblocks;		/* number of blocks (not groups) in the table */
 	bool		is_parallel;	/* parallel sequential scan */
+	bool		is_bitmap;		/* bitmap scan (reads without a ring) */
 
 	pg_atomic_uint64 stats;		/* packed PbmScanStats */
 
@@ -539,6 +540,7 @@ typedef struct PbmIdxSnap
 /* pbm_scan.c */
 extern uint64 pbm_bg_time_to_next(PbmBlockGroup *bg, bool *requested, uint64 now);
 extern bool pbm_bg_shared_soon(PbmBlockGroup *bg);
+extern bool pbm_bg_wanted_by_bitmap(PbmBlockGroup *bg);
 
 /* pbm_index.c */
 extern PbmIdxRel *pbm_idxrel_get_or_create(const RelFileLocator *rlocator);
