@@ -99,6 +99,16 @@
 #define PBM_JANUS_DRAW_WALK			256
 /* admissions to P after a page within which an access is not a second visit */
 #define PBM_JANUS_BURST				16
+/*
+ * Weights of the reused pages: groups of tables, step of a weight (1 / 2^shift),
+ * limit of a weight (log2 of the age), step of the mean rate of early returns (1
+ * / 2^shift), and how early a return is early (NBuffers / this, in evictions)
+ */
+#define PBM_JANUS_WEIGHT_SLOTS		256
+#define PBM_JANUS_WEIGHT_STEP_SHIFT	6
+#define PBM_JANUS_WEIGHT_LIMIT		2
+#define PBM_JANUS_RATE_SHIFT		11
+#define PBM_JANUS_EARLY_DIV			4
 
 /* Minimum number of average accesses per block to track an index scan */
 #define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f

@@ -44,30 +44,46 @@
  *	   with a usage_count of at most 1.
  *	4. Otherwise the hand of CLOCK moves.  The first page seen once (or empty
  *	   buffer) with usage_count 0 goes.  If PBM_JANUS_WINDOW reused pages with
- *	   usage_count 0 are found before one, the one not accessed for the longest
- *	   time goes.
+ *	   usage_count 0 are found before one, the one with the highest score goes:
+ *
+ *			log2(age) + weight[table][class of uses]
+ *
+ *	   The age is the number of admissions since the last access.  A weight of 1
+ *	   makes a page look twice as old (it goes earlier), -1 half as old.
  *
  * All the state of a page of P is one 64-bit word, janus_word[buf_id]:
  *
- *	(n << 1)		seen once, admission number n (0 = not in the ring of the
+ *	(n << 4)		seen once, admission number n (0 = not in the ring of the
  *					admissions: empty buffer, extension, private strategy ring,
  *					page of S)
- *	(c << 1) | 1	reused, c = number of admissions, plus one, at its last
- *					counted access
+ *	(c << 4) | (u << 1) | 1		reused, c = number of admissions, plus one, at
+ *					its last access; u = uses, from 0 to 4
  *
- * so the clock of the point region is the number of admissions, and a hit takes
+ * A use is an access at least PBM_JANUS_BURST admissions after the previous one
+ * (any access, if there was none yet).  The classes are 0, 1, 2 to 3, and 4 or
+ * more uses.
+ *
+ * So the clock of the point region is the number of admissions, and a hit takes
  * neither a lock nor the time.  The word is written when the page is loaded and
  * on its hits (pin held) and cleared when the page leaves the pool (buffer
  * header lock held, no other pin).  A ring of K buffer ids holds the last
  * admissions.  It only holds hints: the word, checked under the buffer header
  * lock, says whether the buffer still holds that page, and seen once.
  *
+ * Weights: one for each group of tables (a hash of the relation) and class of
+ * uses, between -2 and 2, 0 at the start.  They are learned from the pages that
+ * come back: the eviction of a reused page raises the weight of its class by a
+ * small step times the mean rate of early returns, and a reused page that comes
+ * back within NBuffers / PBM_JANUS_EARLY_DIV evictions from P lowers it by one
+ * step.  In balance every class loses the same share of its pages too early.
+ * Nothing of this runs on a hit.
+ *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
- * hash slot and region: a fingerprint of the tag and the eviction count of the
- * region).  A miss on a ghost no older than NBuffers evictions of its region
- * says that region was too small: the target moves towards it.  A ghost of S
- * counts only if the page would have fit: the pages of S plus the evictions
- * since it left are at most NBuffers.
+ * hash slot and region: a fingerprint of the tag, how the page left P and the
+ * eviction count of the region).  A miss on a ghost no older than NBuffers
+ * evictions of its region says that region was too small: the target moves
+ * towards it.  A ghost of S counts only if the page would have fit: the pages of
+ * S plus the evictions since it left are at most NBuffers.
  *
  * Background writer: it cleans the pages that the hand of rule 4 would evict
  * next, found by rehearsing that rule without changing anything
@@ -84,6 +100,7 @@
 
 #include "common/hashfn.h"
 #include "pgstat.h"
+#include "port/pg_bitutils.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
 #include "storage/shmem.h"
@@ -92,8 +109,17 @@
 
 pg_atomic_uint32 *janus_is_s = NULL;
 
-/* Ghosts: NBuffers entries for each region, (fingerprint << 32) | stamp */
+/*
+ * Ghosts: NBuffers entries for each region.  From the highest bit: fingerprint
+ * (28 bits), a bit always set (an entry is never 0, the empty one), whether the
+ * page left P reused, its class of uses (2 bits), and the stamp (32 bits).
+ */
 static pg_atomic_uint64 *janus_ghost = NULL;
+
+#define JANUS_GHOST_SET			(UINT64CONST(1) << 35)
+#define JANUS_GHOST_REUSED		(UINT64CONST(1) << 34)
+#define JANUS_GHOST_CLASS_SHIFT	32
+#define JANUS_GHOST_TAG_MASK	(UINT64CONST(0xFFFFFFF8) << 32)
 
 #define JANUS_GHOST_SEED	UINT64CONST(0x4A414E5553)
 
@@ -117,10 +143,29 @@ static pg_atomic_uint64 *janus_word = NULL;
 
 #define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 64))
 
-#define JANUS_WORD_ONCE(n)		((uint64) (n) << 1)
-#define JANUS_WORD_REUSED(c)	(((uint64) (c) << 1) | 1)
+#define JANUS_MAX_USES			4
+#define JANUS_WORD_ONCE(n)		((uint64) (n) << 4)
+#define JANUS_WORD_REUSED(c, u)	(((uint64) (c) << 4) | ((uint64) (u) << 1) | 1)
 #define JANUS_IS_REUSED(word)	(((word) & 1) != 0)
-#define JANUS_WORD_NUMBER(word) ((word) >> 1)
+#define JANUS_WORD_NUMBER(word) ((word) >> 4)
+#define JANUS_WORD_USES(word)	((int) (((word) >> 1) & 7))
+
+/*
+ * Weights of the reused pages (int32) and mean rate of early returns by
+ * eviction, both in units of 2^-20
+ */
+#define JANUS_CLASSES			4
+#define JANUS_UNIT_SHIFT		20
+#define JANUS_UNIT				(1 << JANUS_UNIT_SHIFT)
+
+typedef struct JanusWeights
+{
+	pg_atomic_uint32 rate;
+	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint32)];
+	pg_atomic_uint32 weight[PBM_JANUS_WEIGHT_SLOTS][JANUS_CLASSES];
+} JanusWeights;
+
+static JanusWeights *janus_weights = NULL;
 
 static bool janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring);
 
@@ -144,6 +189,10 @@ pbm_janus_shmem_request(void)
 					   .size = mul_size(sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_word);
+	ShmemRequestStruct(.name = "PBM JANUS Weights",
+					   .size = sizeof(JanusWeights),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_weights);
 }
 
 void
@@ -158,6 +207,10 @@ pbm_janus_shmem_init(void)
 		pg_atomic_init_u32(&janus_first->ids[i], 0);
 	for (int i = 0; i < NBuffers; i++)
 		pg_atomic_init_u64(&janus_word[i], 0);
+	pg_atomic_init_u32(&janus_weights->rate, JANUS_UNIT / 10);
+	for (int i = 0; i < PBM_JANUS_WEIGHT_SLOTS; i++)
+		for (int c = 0; c < JANUS_CLASSES; c++)
+			pg_atomic_init_u32(&janus_weights->weight[i][c], 0);
 	pg_atomic_write_u64(&pbm->janus_target_x16,
 						(uint64) NBuffers * 16 * PBM_JANUS_TARGET_PCT / 100);
 }
@@ -220,7 +273,7 @@ pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
 		uint64		n = pg_atomic_fetch_add_u64(&janus_first->count, 1) + 1;
 
 		pg_atomic_write_u64(word, load->p_return ?
-							JANUS_WORD_REUSED(n) : JANUS_WORD_ONCE(n));
+							JANUS_WORD_REUSED(n, 0) : JANUS_WORD_ONCE(n));
 		pg_atomic_write_u32(&janus_first->ids[(n - 1) % JANUS_FIRST_K],
 							(uint32) buf->buf_id + 1);
 	}
@@ -230,20 +283,38 @@ pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
  * A hit on a page of P (pinned).  A page seen once with fewer than
  * PBM_JANUS_BURST admissions after it is still in its first burst, and nothing
  * changes; an old value of the count just looks like that.  Otherwise the page
- * is reused as of now.  Concurrent hits store (almost) the same value, and the
- * pin keeps the page in the buffer, so a plain write is enough; it is skipped
- * when the word would not change, to leave its cache line shared.
+ * is reused as of now, with one more use unless its last access was less than
+ * PBM_JANUS_BURST admissions ago (the first use always counts).  The pin keeps
+ * the page in the buffer, so a plain write is enough: concurrent hits can only
+ * lose a use.  It is skipped when the word would not change, to leave its cache
+ * line shared.
  */
 static void
 janus_point_hit(int buf_id)
 {
 	uint64		word = pg_atomic_read_u64(&janus_word[buf_id]);
 	uint64		count = pg_atomic_read_u64(&janus_first->count);
-	uint64		reused = JANUS_WORD_REUSED(count + 1);
+	int			uses;
+	uint64		reused;
 
-	if (!JANUS_IS_REUSED(word) && word != 0 &&
-		count < JANUS_WORD_NUMBER(word) + PBM_JANUS_BURST)
-		return;
+	if (word == 0)
+		uses = 0;
+	else if (!JANUS_IS_REUSED(word))
+	{
+		if (count < JANUS_WORD_NUMBER(word) + PBM_JANUS_BURST)
+			return;
+		uses = 1;
+	}
+	else
+	{
+		uses = JANUS_WORD_USES(word);
+		if (uses == 0 ||
+			(uses < JANUS_MAX_USES &&
+			 count + 1 >= JANUS_WORD_NUMBER(word) + PBM_JANUS_BURST))
+			uses++;
+	}
+
+	reused = JANUS_WORD_REUSED(count + 1, uses);
 	if (word != reused)
 		pg_atomic_write_u64(&janus_word[buf_id], reused);
 }
@@ -277,7 +348,7 @@ pbm_janus_on_hit(BufferDesc *buf)
 	{
 		/* the word first: whoever sees the page in P sees it reused */
 		pg_atomic_write_u64(&janus_word[buf->buf_id],
-							JANUS_WORD_REUSED(pg_atomic_read_u64(&janus_first->count) + 1));
+							JANUS_WORD_REUSED(pg_atomic_read_u64(&janus_first->count) + 1, 0));
 		pg_write_barrier();
 		pbm_janus_set_s(buf->buf_id, false);
 		demoted = true;
@@ -308,20 +379,94 @@ janus_ghost_fingerprint(const BufferTag *tag)
 												  sizeof(BufferTag),
 												  JANUS_GHOST_SEED);
 
-	return (uint64) (fp | 1) << 32; /* never 0, the empty entry */
+	return ((uint64) (fp & 0xFFFFFFF0) << 32) | JANUS_GHOST_SET;
 }
 
-/* The page is being evicted by the replacement policy (header lock held) */
+/* Class of uses of a reused page: 0, 1, 2 to 3, 4 or more */
+static inline int
+janus_class(uint64 word)
+{
+	int			uses = JANUS_WORD_USES(word);
+
+	return uses < 2 ? uses : uses < 4 ? 2 : 3;
+}
+
+static inline pg_atomic_uint32 *
+janus_weight(RelFileNumber relNumber, int class)
+{
+	return &janus_weights->weight[murmurhash32(relNumber) %
+								  PBM_JANUS_WEIGHT_SLOTS][class];
+}
+
+/* Move a weight by 'delta' units, within its limits */
+static void
+janus_adjust_weight(pg_atomic_uint32 *weight, int32 delta)
+{
+	const int32 limit = PBM_JANUS_WEIGHT_LIMIT * JANUS_UNIT;
+	uint32		old = pg_atomic_read_u32(weight);
+	uint32		new;
+
+	do
+	{
+		new = (uint32) Max(-limit, Min(limit, (int32) old + delta));
+	} while (new != old &&
+			 !pg_atomic_compare_exchange_u32(weight, &old, new));
+}
+
+/* log2(x) in units of 2^-20, x > 0; linear between powers of 2 (error < 0.09) */
+static inline int64
+janus_log2(uint64 x)
+{
+	int			e = pg_leftmost_one_pos64(x);
+	uint64		fraction = e <= JANUS_UNIT_SHIFT ?
+		x << (JANUS_UNIT_SHIFT - e) : x >> (e - JANUS_UNIT_SHIFT);
+
+	return ((int64) e << JANUS_UNIT_SHIFT) +
+		(int64) (fraction & (JANUS_UNIT - 1));
+}
+
+/*
+ * Score of a reused page of P when 'count' pages were admitted: the highest one
+ * goes first.  The word can be newer than the count: the age is at least 1.
+ */
+static inline int64
+janus_score(uint64 word, RelFileNumber relNumber, uint64 count)
+{
+	int64		age = (int64) (count + 1 - JANUS_WORD_NUMBER(word));
+
+	return janus_log2((uint64) Max(age, 1)) +
+		(int32) pg_atomic_read_u32(janus_weight(relNumber, janus_class(word)));
+}
+
+/*
+ * The page is being evicted by the replacement policy (header lock held).  The
+ * word is read here, before pbm_on_evict() clears it: see
+ * InvalidateVictimBuffer().
+ */
 void
 pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode)
 {
 	int			region = pbm_janus_is_s(buf->buf_id) ? 1 : 0;
+	uint64		word = pg_atomic_read_u64(&janus_word[buf->buf_id]);
+	uint64		left = 0;
 	uint32		stamp;
+
+	if (region == 0 && JANUS_IS_REUSED(word))
+	{
+		int			class = janus_class(word);
+		uint32		rate = pg_atomic_read_u32(&janus_weights->rate);
+
+		left = JANUS_GHOST_REUSED | (uint64) class << JANUS_GHOST_CLASS_SHIFT;
+		janus_adjust_weight(janus_weight(buf->tag.relNumber, class),
+							(int32) (rate >> PBM_JANUS_WEIGHT_STEP_SHIFT));
+		pg_atomic_fetch_sub_u32(&janus_weights->rate,
+								rate >> PBM_JANUS_RATE_SHIFT);
+	}
 
 	stamp = (uint32) pg_atomic_fetch_add_u64(&pbm->janus_evict_count[region], 1);
 	pg_atomic_write_u64(&janus_ghost[(int64) region * NBuffers +
 									 hashcode % NBuffers],
-						janus_ghost_fingerprint(&buf->tag) | stamp);
+						janus_ghost_fingerprint(&buf->tag) | left | stamp);
 }
 
 /* Move the target of S by 'delta' sixteenths of a buffer, within 1% and 99% */
@@ -346,7 +491,8 @@ janus_adjust_target(int64 delta)
  * neither grants nor cancels it).  S grows only for a page that would have fit
  * in the pool with the present pages of S.  A page read into the ring of a bulk
  * read does not enter P, so its ghost of P stays; its ghost of S counts: it is
- * how the last of the scans that share a page says that S was too small.
+ * how the last of the scans that share a page says that S was too small.  A page
+ * that left P reused and comes back early lowers the weight of its class.
  */
 static bool
 janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
@@ -361,7 +507,7 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 		uint64		entry = pg_atomic_read_u64(slot);
 		uint32		age;
 
-		if ((entry & ~UINT64CONST(0xFFFFFFFF)) != fp)
+		if ((entry & JANUS_GHOST_TAG_MASK) != fp)
 			continue;
 		age = (uint32) pg_atomic_read_u64(&pbm->janus_evict_count[region]) -
 			(uint32) entry;
@@ -374,6 +520,16 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 		{
 			p_return = true;
 			janus_adjust_target(-16);
+			if ((entry & JANUS_GHOST_REUSED) != 0 &&
+				age <= (uint32) (NBuffers / PBM_JANUS_EARLY_DIV))
+			{
+				int			class = (entry >> JANUS_GHOST_CLASS_SHIFT) & 3;
+
+				janus_adjust_weight(janus_weight(tag->relNumber, class),
+									-(JANUS_UNIT >> PBM_JANUS_WEIGHT_STEP_SHIFT));
+				pg_atomic_fetch_add_u32(&janus_weights->rate,
+										JANUS_UNIT >> PBM_JANUS_RATE_SHIFT);
+			}
 		}
 		else if ((uint64) pg_atomic_read_u32(&pbm->janus_s_count) + age <=
 				 (uint64) NBuffers)
@@ -432,15 +588,16 @@ janus_first_visit(uint64 *buf_state)
  * turn of the hand finds no candidate: the page admitted K admissions ago, then
  * the clock hand.  The hand stops at the first page seen once (or empty buffer)
  * with usage_count 0.  Of the reused pages with usage_count 0 only the one with
- * the oldest access is kept; it goes when PBM_JANUS_WINDOW of them were found,
- * or after 64 * PBM_JANUS_WINDOW positions.
+ * the highest score is kept (the first one, if equal); it goes when
+ * PBM_JANUS_WINDOW of them were found, or after 64 * PBM_JANUS_WINDOW positions.
  */
 BufferDesc *
 pbm_janus_get_point(uint64 *buf_state)
 {
-	BufferDesc *oldest = NULL;
-	BufferTag	oldest_tag;
-	uint64		oldest_word = 0;
+	BufferDesc *best = NULL;
+	BufferTag	best_tag;
+	int64		best_score = 0;
+	uint64		count;
 	int			nreused = 0;	/* reused pages found since the last restart */
 	int			npos = 0;		/* positions since the last restart */
 	int			trycounter = NBuffers;
@@ -449,6 +606,7 @@ pbm_janus_get_point(uint64 *buf_state)
 	buf = janus_first_visit(buf_state);
 	if (buf != NULL)
 		return buf;
+	count = pg_atomic_read_u64(&janus_first->count);
 
 	for (;;)
 	{
@@ -469,6 +627,8 @@ pbm_janus_get_point(uint64 *buf_state)
 			{
 				uint64		state = old_state;
 				uint64		word;
+				BufferTag	tag;
+				int64		score;
 
 				if (BUF_STATE_GET_REFCOUNT(state) != 0)
 				{
@@ -507,25 +667,27 @@ pbm_janus_get_point(uint64 *buf_state)
 				}
 
 				nreused++;
-				if (oldest == NULL || word < oldest_word)
+				/* not pinned: a torn tag only makes pbm_try_pin() fail */
+				tag = buf->tag;
+				score = janus_score(word, tag.relNumber, count);
+				if (best == NULL || score > best_score)
 				{
-					oldest = buf;
-					oldest_word = word;
-					/* not pinned: a torn tag only makes pbm_try_pin() fail */
-					oldest_tag = buf->tag;
+					best = buf;
+					best_score = score;
+					best_tag = tag;
 				}
 				stop = (--trycounter <= 0);
 				break;
 			}
 		}
 
-		if (oldest != NULL &&
+		if (best != NULL &&
 			(stop || nreused >= PBM_JANUS_WINDOW || npos >= 64 * PBM_JANUS_WINDOW))
 		{
-			if (pbm_try_pin(oldest, &oldest_tag, buf_state))
-				return oldest;
+			if (pbm_try_pin(best, &best_tag, buf_state))
+				return best;
 			/* someone else took it: start over */
-			oldest = NULL;
+			best = NULL;
 			nreused = 0;
 			npos = 0;
 		}
@@ -540,8 +702,9 @@ pbm_janus_walk_init(PbmJanusWalk *walk, int start)
 {
 	walk->next = start;
 	walk->left = NBuffers;
-	walk->oldest = -1;
-	walk->oldest_word = 0;
+	walk->count = pg_atomic_read_u64(&janus_first->count);
+	walk->best = -1;
+	walk->best_score = 0;
 	walk->nreused = 0;
 	walk->npos = 0;
 }
@@ -567,12 +730,13 @@ pbm_janus_next_victim(PbmJanusWalk *walk, bool *in_scan)
 	{
 		uint64		state;
 		uint64		word;
+		int64		score;
 
-		if (walk->oldest >= 0 &&
+		if (walk->best >= 0 &&
 			(walk->nreused >= PBM_JANUS_WINDOW ||
 			 walk->npos >= 64 * PBM_JANUS_WINDOW))
 		{
-			id = walk->oldest;
+			id = walk->best;
 			break;
 		}
 
@@ -604,15 +768,17 @@ pbm_janus_next_victim(PbmJanusWalk *walk, bool *in_scan)
 			break;				/* seen once, or empty */
 
 		walk->nreused++;
-		if (walk->oldest < 0 || word < walk->oldest_word)
+		score = janus_score(word, GetBufferDescriptor(id)->tag.relNumber,
+							walk->count);
+		if (walk->best < 0 || score > walk->best_score)
 		{
-			walk->oldest = id;
-			walk->oldest_word = word;
+			walk->best = id;
+			walk->best_score = score;
 		}
 	}
 
 	/* a victim: the hand starts over at the next position */
-	walk->oldest = -1;
+	walk->best = -1;
 	walk->nreused = 0;
 	walk->npos = 0;
 	return id;
@@ -669,4 +835,30 @@ pbm_janus_get_any(uint64 *buf_state)
 			}
 		}
 	}
+}
+
+/* What the weights learned, for the LOG of a checkpoint */
+void
+pbm_janus_log_state(void)
+{
+	const int32 limit = PBM_JANUS_WEIGHT_LIMIT * JANUS_UNIT;
+	int			above = 0;
+	int			below = 0;
+	int			at_limit = 0;
+
+	for (int i = 0; i < PBM_JANUS_WEIGHT_SLOTS; i++)
+		for (int c = 0; c < JANUS_CLASSES; c++)
+		{
+			int32		w = (int32) pg_atomic_read_u32(&janus_weights->weight[i][c]);
+
+			above += w > JANUS_UNIT / 2;
+			below += w < -JANUS_UNIT / 2;
+			at_limit += w == limit || w == -limit;
+		}
+
+	ereport(LOG,
+			(errmsg_internal("JANUS: early return rate = %.4f, of %d weights %d above +0.5, %d below -0.5, %d at the limit",
+							 (double) pg_atomic_read_u32(&janus_weights->rate) / JANUS_UNIT,
+							 PBM_JANUS_WEIGHT_SLOTS * JANUS_CLASSES,
+							 above, below, at_limit)));
 }
