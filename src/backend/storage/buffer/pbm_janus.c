@@ -26,12 +26,9 @@
  *	  normally the scan reading the page now, so this asks for another scan
  *	  close enough to find it.  Any other page of a bulk read stays in the
  *	  private ring of the scan, as in PostgreSQL.
- *	- Page read without a ring (a bitmap scan has none): a registered bitmap
- *	  scan still wants the block group (pbm_bg_wanted_by_bitmap()).  Refused
- *	  here it would go to the point region, which does not know when the scan
- *	  will use it.  Sequential scans alone do not count: the page was most
- *	  likely fetched through an index, which may come back to it soon, while a
- *	  sequential scan reads it again from its ring at a much lower cost.
+ *	- Page read without a ring (a bitmap scan has none): any registered scan
+ *	  still wants the block group.  Refused here it would go to the point
+ *	  region, which does not know when the scans will use it.
  *
  * Any other page read without a ring goes to the point region.
  *
@@ -184,11 +181,11 @@ pbm_janus_before_load(PbmLoad *load, const BufferTag *tag, uint32 hashcode,
 	if (load->private_ring)
 		return;
 
-	/* a bulk read asks for another scan near, the others for a bitmap scan */
+	/* a bulk read asks for another scan near, the others for any scan */
 	if (load->group != NULL)
 		load->to_scan = (io_context == IOCONTEXT_BULKREAD) ?
 			pbm_bg_shared_soon(load->group) :
-			pbm_bg_wanted_by_bitmap(load->group);
+			pg_atomic_read_u32(&load->group->nscans) > 0;
 
 	/* a bulk read keeps its ring unless another scan needs the page soon */
 	load->private_ring = (io_context == IOCONTEXT_BULKREAD && !load->to_scan);

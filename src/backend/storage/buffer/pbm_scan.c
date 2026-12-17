@@ -388,7 +388,6 @@ pbm_register_common(Relation rel, BlockNumber startblock, BlockNumber nblocks,
 	scan->start_block = startblock;
 	scan->nblocks = nblocks;
 	scan->is_parallel = is_parallel;
-	scan->is_bitmap = false;
 	scan->nworkers = nworkers;
 	scan->chunk_size = 0;
 	pg_atomic_write_u64(&scan->nalloced, 0);
@@ -827,7 +826,6 @@ pbm_register_bitmap_scan(Relation rel, TIDBitmap *tbm, dsa_area *dsa, bool paral
 	scan->start_block = 0;
 	scan->nblocks = nblocks;
 	scan->is_parallel = false;
-	scan->is_bitmap = true;
 	scan->nworkers = 0;
 	scan->chunk_size = 0;
 	pg_atomic_write_u64(&scan->nalloced, 0);
@@ -1093,33 +1091,4 @@ pbm_bg_shared_soon(PbmBlockGroup *bg)
 	SpinLockRelease(&bg->scan_lock);
 
 	return second <= (uint64) NBuffers * 3 / 4;
-}
-
-/*
- * JANUS: does any registered bitmap scan still want the block group?
- */
-bool
-pbm_bg_wanted_by_bitmap(PbmBlockGroup *bg)
-{
-	bool		wanted = false;
-	slist_iter	iter;
-
-	/* common case, without the lock */
-	if (pg_atomic_read_u32(&bg->nscans) == 0)
-		return false;
-
-	SpinLockAcquire(&bg->scan_lock);
-	slist_foreach(iter, &bg->scans_list)
-	{
-		PbmScanListElem *elem = slist_container(PbmScanListElem, snode, iter.cur);
-
-		if (elem->scan->is_bitmap)
-		{
-			wanted = true;
-			break;
-		}
-	}
-	SpinLockRelease(&bg->scan_lock);
-
-	return wanted;
 }
