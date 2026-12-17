@@ -6,8 +6,8 @@
  * Every page belongs to one of two regions, according to the kind of access
  * that brought it in:
  *
- *	S (scan):  a registered sequential or bitmap scan brought it or wants it,
- *			   and another one will use its block group soon.
+ *	S (scan):  its block group was wanted by registered sequential or bitmap
+ *			   scans when it was read (see the admission below).
  *	P (point): everything else.
  *
  * janus_is_s[NBuffers] holds the region.  It is written when a page is loaded
@@ -18,12 +18,19 @@
  *
  * Rule of the scan region: the one of PBM-G (pbm_evict.c).
  *
- * Admission to the scan region: at least two registered scans still want the
- * block group and the second nearest one is at most 3/4 of the pool away
- * (pbm_bg_shared_soon()).  The nearest one is normally the scan reading the
- * page now, so this asks for another scan close enough to find it.  Any other
- * page of a bulk read stays in the private ring of the scan, as in PostgreSQL,
- * and any other page read without a strategy goes to the point region.
+ * Admission to the scan region:
+ *
+ *	- Page of a bulk read (sequential scan of a large table): at least two
+ *	  registered scans still want the block group and the second nearest one is
+ *	  at most 3/4 of the pool away (pbm_bg_shared_soon()).  The nearest one is
+ *	  normally the scan reading the page now, so this asks for another scan
+ *	  close enough to find it.  Any other page of a bulk read stays in the
+ *	  private ring of the scan, as in PostgreSQL.
+ *	- Page read without a ring (a bitmap scan has none): any registered scan
+ *	  still wants the block group.  Refused here it would go to the point
+ *	  region, which does not know when the scans will use it.
+ *
+ * Any other page read without a ring goes to the point region.
  *
  * Rule of the point region: a page is "seen once" or "reused".
  *
@@ -169,9 +176,13 @@ pbm_janus_before_load(PbmLoad *load, const BufferTag *tag, uint32 hashcode,
 	if (load->private_ring)
 		return;
 
-	load->to_scan = (load->group != NULL && pbm_bg_shared_soon(load->group));
+	/* a bulk read asks for another scan near, the others for any scan */
+	if (load->group != NULL)
+		load->to_scan = (io_context == IOCONTEXT_BULKREAD) ?
+			pbm_bg_shared_soon(load->group) :
+			pg_atomic_read_u32(&load->group->nscans) > 0;
 
-	/* a bulk read keeps it unless another scan needs the page soon */
+	/* a bulk read keeps its ring unless another scan needs the page soon */
 	load->private_ring = (io_context == IOCONTEXT_BULKREAD && !load->to_scan);
 
 	load->p_return = janus_on_miss(tag, hashcode, load->private_ring);
