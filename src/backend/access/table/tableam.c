@@ -675,6 +675,30 @@ table_block_parallelscan_nextpage(Relation rel,
 	return page;
 }
 
+/*
+ * Read-only peek of the next block in this worker's current parallel scan
+ * chunk without mutating worker or shared scan state.
+ */
+BlockNumber
+table_block_parallelscan_peekpage(ParallelBlockTableScanWorker pbscanwork,
+								  ParallelBlockTableScanDesc pbscan)
+{
+	BlockNumber scan_nblocks;
+	uint64		nallocated;
+
+	if (pbscanwork == NULL || pbscan == NULL ||
+		pbscanwork->phsw_chunk_remaining <= 0)
+		return InvalidBlockNumber;
+
+	scan_nblocks = (pbscan->phs_numblock == InvalidBlockNumber) ?
+		pbscan->phs_nblocks : pbscan->phs_numblock;
+	nallocated = pbscanwork->phsw_nallocated + 1;
+	if (nallocated >= scan_nblocks)
+		return InvalidBlockNumber;
+
+	return (nallocated + pbscan->phs_startblock) % pbscan->phs_nblocks;
+}
+
 /* ----------------------------------------------------------------------------
  * Helper functions to implement relation sizing for block oriented AMs.
  * ----------------------------------------------------------------------------

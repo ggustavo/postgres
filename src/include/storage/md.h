@@ -39,9 +39,11 @@ extern uint32 mdmaxcombine(SMgrRelation reln, ForkNumber forknum,
 						   BlockNumber blocknum);
 extern void mdreadv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 					void **buffers, BlockNumber nblocks);
+struct ReadDiagRequest;
 extern void mdstartreadv(PgAioHandle *ioh,
 						 SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
-						 void **buffers, BlockNumber nblocks);
+						 void **buffers, BlockNumber nblocks,
+						 const struct ReadDiagRequest *diagnostics);
 extern void mdwritev(SMgrRelation reln, ForkNumber forknum,
 					 BlockNumber blocknum,
 					 const void **buffers, BlockNumber nblocks, bool skipFsync);

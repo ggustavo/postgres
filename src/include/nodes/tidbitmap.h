@@ -113,6 +113,7 @@ extern TBMIterator tbm_begin_iterate(TIDBitmap *tbm,
 extern void tbm_end_iterate(TBMIterator *iterator);
 
 extern bool tbm_iterate(TBMIterator *iterator, TBMIterateResult *tbmres);
+extern BlockNumber tbm_peek_next(TBMIterator *iterator, BlockNumber max_blockno);
 
 static inline bool
 tbm_exhausted(TBMIterator *iterator)

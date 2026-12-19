@@ -87,3 +87,4 @@ PG_SHMEM_SUBSYSTEM(LogicalDecodingCtlShmemCallbacks)
 
 /* AIO subsystem. This delegates to the method-specific callbacks */
 PG_SHMEM_SUBSYSTEM(AioShmemCallbacks)
+PG_SHMEM_SUBSYSTEM(ReadDiagShmemCallbacks)

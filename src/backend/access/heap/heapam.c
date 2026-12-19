@@ -352,6 +352,72 @@ bitmapheap_stream_read_next(ReadStream *pgsr, void *private_data,
 	Assert(false);
 }
 
+static BlockNumber
+heap_scan_stream_peek_next_parallel(ReadStream *stream,
+									void *callback_private_data)
+{
+	HeapScanDesc scan = (HeapScanDesc) callback_private_data;
+
+	if (!scan->rs_inited)
+		return InvalidBlockNumber;
+
+	return table_block_parallelscan_peekpage(scan->rs_parallelworkerdata,
+											 (ParallelBlockTableScanDesc) scan->rs_base.rs_parallel);
+}
+
+static BlockNumber
+heap_scan_stream_peek_next_serial(ReadStream *stream,
+								  void *callback_private_data)
+{
+	HeapScanDesc scan = (HeapScanDesc) callback_private_data;
+	BlockNumber block;
+
+	if (!scan->rs_inited)
+		return InvalidBlockNumber;
+
+	block = scan->rs_prefetch_block;
+	if (block == InvalidBlockNumber || scan->rs_nblocks == 0)
+		return InvalidBlockNumber;
+
+	if (likely(ScanDirectionIsForward(scan->rs_dir)))
+	{
+		block++;
+		if (block >= scan->rs_nblocks)
+			block = 0;
+		if (block == scan->rs_startblock)
+			return InvalidBlockNumber;
+		if (scan->rs_numblocks != InvalidBlockNumber)
+		{
+			BlockNumber endblock = (scan->rs_startblock + scan->rs_numblocks) %
+				scan->rs_nblocks;
+
+			if (block == endblock)
+				return InvalidBlockNumber;
+		}
+		return block;
+	}
+	else
+	{
+		if (block == scan->rs_startblock)
+			return InvalidBlockNumber;
+		if (block == 0)
+			block = scan->rs_nblocks;
+		return block - 1;
+	}
+}
+
+static BlockNumber
+bitmapheap_stream_peek_next(ReadStream *pgsr, void *private_data)
+{
+	BitmapHeapScanDesc bscan = (BitmapHeapScanDesc) private_data;
+	HeapScanDesc hscan = (HeapScanDesc) bscan;
+	TableScanDesc sscan = &hscan->rs_base;
+	BlockNumber max_blockno = IsolationIsSerializable() ?
+		InvalidBlockNumber : hscan->rs_nblocks;
+
+	return tbm_peek_next(&sscan->st.rs_tbmiterator, max_blockno);
+}
+
 /* ----------------
  *		initscan - scan code common to heap_beginscan and heap_rescan
  * ----------------
@@ -543,6 +609,10 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 										   cb,
 										   scan,
 										   0);
+			read_stream_set_read_diag_peek_cb(scan->rs_read_stream,
+											  scan->rs_base.rs_parallel ?
+											  heap_scan_stream_peek_next_parallel :
+											  heap_scan_stream_peek_next_serial);
 		}
 		else if (scan->rs_base.rs_flags & SO_TYPE_BITMAPSCAN)
 		{
@@ -555,6 +625,8 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 										   bitmapheap_stream_read_next,
 										   scan,
 										   sizeof(TBMIterateResult));
+			read_stream_set_read_diag_peek_cb(scan->rs_read_stream,
+											  bitmapheap_stream_peek_next);
 		}
 
 		if (scan->rs_read_stream && scan->rs_base.rs_instrument)
