@@ -33,9 +33,11 @@
 #include "pg_trace.h"
 #include "pgstat.h"
 #include "storage/aio.h"
+#include "storage/aio_internal.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "storage/md.h"
+#include "storage/read_diag.h"
 #include "storage/relfilelocator.h"
 #include "storage/smgr.h"
 #include "storage/sync.h"
@@ -896,6 +898,14 @@ mdreadv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		 */
 		for (;;)
 		{
+			ReadDiagRequest diagnostics = {
+				.limit = READ_DIAG_UNKNOWN,
+				.attempt = transferred_this_segment == 0 ? READ_DIAG_FIRST : READ_DIAG_RETRY,
+				.object = RelFileLocatorBackendIsTemp(reln->smgr_rlocator) ?
+					IOOBJECT_TEMP_RELATION : IOOBJECT_RELATION,
+				.context = IOCONTEXT_NUM_TYPES,
+			};
+
 			TRACE_POSTGRESQL_SMGR_MD_READ_START(forknum, blocknum,
 												reln->smgr_rlocator.locator.spcOid,
 												reln->smgr_rlocator.locator.dbOid,
@@ -973,6 +983,9 @@ mdreadv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 									size_this_segment)));
 			}
 
+			ReadDiagSubmit(diagnostics, true,
+						   size_this_segment - transferred_this_segment);
+
 			/* One loop should usually be enough. */
 			transferred_this_segment += nbytes;
 			Assert(transferred_this_segment <= size_this_segment);
@@ -996,13 +1009,15 @@ mdreadv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 void
 mdstartreadv(PgAioHandle *ioh,
 			 SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
-			 void **buffers, BlockNumber nblocks)
+			 void **buffers, BlockNumber nblocks,
+			 const ReadDiagRequest *diagnostics)
 {
 	pgoff_t		seekpos;
 	MdfdVec    *v;
 	BlockNumber nblocks_this_segment;
 	struct iovec *iov;
 	int			iovcnt;
+	bool		synchronous;
 	int			ret;
 
 	v = _mdfd_getseg(reln, forknum, blocknum, false,
@@ -1038,6 +1053,7 @@ mdstartreadv(PgAioHandle *ioh,
 							 false);
 	pgaio_io_register_callbacks(ioh, PGAIO_HCB_MD_READV, 0);
 
+	synchronous = pgaio_io_needs_synchronous_execution(ioh);
 	ret = FileStartReadV(ioh, v->mdfd_vfd, iovcnt, seekpos, WAIT_EVENT_DATA_FILE_READ);
 	if (ret != 0)
 		ereport(ERROR,
@@ -1046,6 +1062,8 @@ mdstartreadv(PgAioHandle *ioh,
 						blocknum,
 						blocknum + nblocks_this_segment - 1,
 						FilePathName(v->mdfd_vfd))));
+
+	ReadDiagSubmit(*diagnostics, synchronous, nblocks * (Size) BLCKSZ);
 
 	/*
 	 * The error checks corresponding to the post-read checks in mdreadv() are

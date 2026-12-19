@@ -1,0 +1,57 @@
+EXP-32 read grouping diagnostics
+================================
+
+Build this helper in a writable build directory using the debug installation's
+pg_config. Copy this directory there before running make, to keep the source
+worktree clean. Load the shared library by absolute path from the test database
+as a superuser. The frozen installation does not need to be modified.
+
+    CREATE FUNCTION read_diag_snapshot() RETURNS text
+      AS '/absolute/path/read_diag', 'read_diag_snapshot'
+      LANGUAGE C VOLATILE PARALLEL UNSAFE;
+    CREATE FUNCTION read_diag_scan(regclass, integer, integer) RETURNS text
+      AS '/absolute/path/read_diag', 'read_diag_scan'
+      LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+
+read_diag_scan reads a contiguous range through ReadStream and returns JSON text with the
+sum of block numbers delivered and the counter differences in this backend
+during that scan. The operations array starts at one page, the targets array
+starts at zero, and the limits array follows the enum in read_diag.h. Use a relation with known contents and enough
+blocks in a single segment. Check the returned block-number sum and the SQL
+results against their expected values. Use the same setup on both builds.
+
+- For the cold case, evict the relation's shared buffers before scanning a
+  16-block range. Expect one submission of 16 pages for the range.
+- For the alternating case, evict the range then prewarm only alternating
+  blocks with pg_prewarm in buffer mode. Expect eight one-page submissions.
+- For the concurrent case, use an injection-enabled debug build and attach
+  the read-diag-after-first-check wait point locally in the scanning session.
+  After that session is waiting, read one intermediate block in a second
+  session, then wake the scanning session. Detach the wait point before any
+  further range that could stop there. Verify both sessions and all pieces,
+  including that the original session did not submit the intervening block.
+- For the adaptive case, prewarm a long prefix and scan it followed by cold
+  contiguous pages in the same range. Use a prefix longer than the
+  stream's holdoff and decay window. Observe a decreased and then increased
+  target. A small request only carries the adaptive reason when the next
+  contiguous block is known without consuming it.
+- For the negative control, exercise the isolated checker with a deliberately
+  wrong expected bucket count. It must fail before accepting the evidence.
+
+Call read_diag_snapshot() once, after the workload and its clients have
+finished. It finalizes process-local counters in shared memory, including
+processes already exited and surviving server processes. No reset is provided.
+Use a fresh instance for each independent collection. Treat the snapshot as
+cumulative from server start and include setup/background activity when
+reconciling scoped totals. The collector's own early SQL activity can appear
+in the snapshot.
+
+Only rows marked submission are storage-manager submissions. The other rows
+are independent observations and should not be added to those counts.
+Histograms are attributed to the initiating process, not the completion
+worker. The direct context is for mdreadv outside the buffer manager.
+The first, forwarded and retry columns distinguish the start of a range,
+its later pieces and additional attempts within one buffer operation.
+Page bucket 17 includes all sizes above 16; the bytes column is exact even
+for a partial-page retry. The histogram measures calls handed to the storage
+I/O interface, not physical-device reads.

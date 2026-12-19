@@ -147,6 +147,9 @@ struct ReadBuffersOperation
 	uint16		flags;
 	int16		nblocks;
 	int16		nblocks_done;
+	uint8		read_diag_limit;
+	bool		read_diag_forwarded;
+	bool		read_diag_submitted;
 	/* true if waiting on another backend's IO */
 	bool		foreign_io;
 	PgAioWaitRef io_wref;

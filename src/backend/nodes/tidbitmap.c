@@ -1621,3 +1621,148 @@ tbm_iterate(TBMIterator *iterator, TBMIterateResult *tbmres)
 	else
 		return tbm_private_iterate(iterator->i.private_iterator, tbmres);
 }
+
+/*
+ * Read-only peek of the next block number (< max_blockno when valid) without
+ * mutating iterator state. Used only for read grouping diagnostics.
+ */
+BlockNumber
+tbm_peek_next(TBMIterator *iterator, BlockNumber max_blockno)
+{
+	if (iterator == NULL || tbm_exhausted(iterator))
+		return InvalidBlockNumber;
+
+	if (iterator->shared)
+	{
+		TBMSharedIterator *siter = iterator->i.shared_iterator;
+		TBMSharedIteratorState *istate = siter->state;
+		PagetableEntry *ptbase = siter->ptbase ? siter->ptbase->ptentry : NULL;
+		int		   *idxpages = siter->ptpages ? siter->ptpages->index : NULL;
+		int		   *idxchunks = siter->ptchunks ? siter->ptchunks->index : NULL;
+		int			schunkptr;
+		int			schunkbit;
+		int			spageptr;
+		BlockNumber result = InvalidBlockNumber;
+
+		LWLockAcquire(&istate->lock, LW_SHARED);
+		schunkptr = istate->schunkptr;
+		schunkbit = istate->schunkbit;
+		spageptr = istate->spageptr;
+
+		for (;;)
+		{
+			BlockNumber blockno;
+
+			while (schunkptr < istate->nchunks)
+			{
+				PagetableEntry *chunk = &ptbase[idxchunks[schunkptr]];
+				int			nextbit = schunkbit;
+
+				tbm_advance_schunkbit(chunk, &nextbit);
+				if (nextbit < PAGES_PER_CHUNK)
+				{
+					schunkbit = nextbit;
+					break;
+				}
+				schunkptr++;
+				schunkbit = 0;
+			}
+
+			if (schunkptr < istate->nchunks)
+			{
+				BlockNumber chunk_blockno =
+					ptbase[idxchunks[schunkptr]].blockno + schunkbit;
+
+				if (spageptr >= istate->npages ||
+					chunk_blockno < ptbase[idxpages[spageptr]].blockno)
+				{
+					blockno = chunk_blockno;
+					schunkbit++;
+				}
+				else
+				{
+					blockno = ptbase[idxpages[spageptr]].blockno;
+					spageptr++;
+				}
+			}
+			else if (spageptr < istate->npages)
+			{
+				blockno = ptbase[idxpages[spageptr]].blockno;
+				spageptr++;
+			}
+			else
+				break;
+
+			if (max_blockno == InvalidBlockNumber || blockno < max_blockno)
+			{
+				result = blockno;
+				break;
+			}
+		}
+
+		LWLockRelease(&istate->lock);
+		return result;
+	}
+	else
+	{
+		TBMPrivateIterator *piter = iterator->i.private_iterator;
+		TIDBitmap  *tbm = piter->tbm;
+		int			schunkptr = piter->schunkptr;
+		int			schunkbit = piter->schunkbit;
+		int			spageptr = piter->spageptr;
+
+		for (;;)
+		{
+			BlockNumber blockno;
+
+			while (schunkptr < tbm->nchunks)
+			{
+				PagetableEntry *chunk = tbm->schunks[schunkptr];
+				int			nextbit = schunkbit;
+
+				tbm_advance_schunkbit(chunk, &nextbit);
+				if (nextbit < PAGES_PER_CHUNK)
+				{
+					schunkbit = nextbit;
+					break;
+				}
+				schunkptr++;
+				schunkbit = 0;
+			}
+
+			if (schunkptr < tbm->nchunks)
+			{
+				BlockNumber chunk_blockno =
+					tbm->schunks[schunkptr]->blockno + schunkbit;
+
+				if (spageptr >= tbm->npages ||
+					chunk_blockno < tbm->spages[spageptr]->blockno)
+				{
+					blockno = chunk_blockno;
+					schunkbit++;
+				}
+				else
+				{
+					PagetableEntry *page = (tbm->status == TBM_ONE_PAGE) ?
+						&tbm->entry1 : tbm->spages[spageptr];
+
+					blockno = page->blockno;
+					spageptr++;
+				}
+			}
+			else if (spageptr < tbm->npages)
+			{
+				PagetableEntry *page = (tbm->status == TBM_ONE_PAGE) ?
+					&tbm->entry1 : tbm->spages[spageptr];
+
+				blockno = page->blockno;
+				spageptr++;
+			}
+			else
+				return InvalidBlockNumber;
+
+			if (max_blockno == InvalidBlockNumber || blockno < max_blockno)
+				return blockno;
+		}
+	}
+}

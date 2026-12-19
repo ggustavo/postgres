@@ -100,10 +100,12 @@ extern uint32 smgrmaxcombine(SMgrRelation reln, ForkNumber forknum,
 extern void smgrreadv(SMgrRelation reln, ForkNumber forknum,
 					  BlockNumber blocknum,
 					  void **buffers, BlockNumber nblocks);
+struct ReadDiagRequest;
 extern void smgrstartreadv(PgAioHandle *ioh,
 						   SMgrRelation reln, ForkNumber forknum,
 						   BlockNumber blocknum,
-						   void **buffers, BlockNumber nblocks);
+						   void **buffers, BlockNumber nblocks,
+						   const struct ReadDiagRequest *diagnostics);
 extern void smgrwritev(SMgrRelation reln, ForkNumber forknum,
 					   BlockNumber blocknum,
 					   const void **buffers, BlockNumber nblocks,

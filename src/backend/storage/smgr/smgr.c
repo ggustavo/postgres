@@ -110,7 +110,8 @@ typedef struct f_smgr
 	void		(*smgr_startreadv) (PgAioHandle *ioh,
 									SMgrRelation reln, ForkNumber forknum,
 									BlockNumber blocknum,
-									void **buffers, BlockNumber nblocks);
+									void **buffers, BlockNumber nblocks,
+									const struct ReadDiagRequest *diagnostics);
 	void		(*smgr_writev) (SMgrRelation reln, ForkNumber forknum,
 								BlockNumber blocknum,
 								const void **buffers, BlockNumber nblocks,
@@ -752,12 +753,13 @@ smgrreadv(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 void
 smgrstartreadv(PgAioHandle *ioh,
 			   SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
-			   void **buffers, BlockNumber nblocks)
+			   void **buffers, BlockNumber nblocks,
+			   const struct ReadDiagRequest *diagnostics)
 {
 	HOLD_INTERRUPTS();
 	smgrsw[reln->smgr_which].smgr_startreadv(ioh,
 											 reln, forknum, blocknum, buffers,
-											 nblocks);
+											 nblocks, diagnostics);
 	RESUME_INTERRUPTS();
 }
 

@@ -18,6 +18,7 @@ OBJS = \
 	method_io_uring.o \
 	method_sync.o \
 	method_worker.o \
+	read_diag.o \
 	read_stream.o
 
 include $(top_srcdir)/src/backend/common.mk

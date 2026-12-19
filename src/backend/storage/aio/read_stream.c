@@ -76,6 +76,7 @@
 #include "miscadmin.h"
 #include "executor/instrument_node.h"
 #include "storage/aio.h"
+#include "storage/read_diag.h"
 #include "storage/fd.h"
 #include "storage/smgr.h"
 #include "storage/read_stream.h"
@@ -138,6 +139,7 @@ struct ReadStream
 	 * opaque pointer that will be pass to it for its own purposes.
 	 */
 	ReadStreamBlockNumberCB callback;
+	ReadStreamPeekCB read_diag_peek_cb;
 	void	   *callback_private_data;
 
 	/* Next expected block, for detecting sequential access. */
@@ -146,6 +148,8 @@ struct ReadStream
 
 	/* The read operation we are currently preparing. */
 	BlockNumber pending_read_blocknum;
+	bool		read_diag_continuation;
+	bool		read_diag_end_seen;
 	int16		pending_read_nblocks;
 
 	/* Space for buffers and optional per-buffer private data. */
@@ -261,6 +265,12 @@ read_stream_enable_stats(ReadStream *stream, IOStats *stats)
 		stream->stats->distance_capacity = stream->max_pinned_buffers;
 }
 
+void
+read_stream_set_read_diag_peek_cb(ReadStream *stream, ReadStreamPeekCB peek_cb)
+{
+	stream->read_diag_peek_cb = peek_cb;
+}
+
 /*
  * Ask the callback which block it would like us to read next, with a one block
  * buffer in front to allow read_stream_unget_block() to work.
@@ -317,7 +327,7 @@ read_stream_unget_block(ReadStream *stream, BlockNumber blocknum)
  * distance to a level that prevents look-ahead until buffers are released.
  */
 static bool
-read_stream_start_pending_read(ReadStream *stream)
+read_stream_start_pending_read(ReadStream *stream, ReadDiagLimit limit)
 {
 	bool		need_wait;
 	int			requested_nblocks;
@@ -418,6 +428,8 @@ read_stream_start_pending_read(ReadStream *stream)
 	{
 		int16		new_distance;
 
+		ReadDiagCount(READ_DIAG_STREAM_RESOURCE, 1);
+
 		/* Shrink distance: no more look-ahead until buffers are released. */
 		new_distance = stream->pinned_buffers + buffer_limit;
 		if (stream->readahead_distance > new_distance)
@@ -428,6 +440,8 @@ read_stream_start_pending_read(ReadStream *stream)
 			return false;
 
 		/* A short read is required to make progress. */
+		if (limit == READ_DIAG_UNKNOWN && buffer_limit < READ_DIAG_GROUP_SIZE)
+			limit = READ_DIAG_RESOURCE;
 		nblocks = buffer_limit;
 	}
 
@@ -443,6 +457,17 @@ read_stream_start_pending_read(ReadStream *stream)
 	while (stream->initialized_buffers < buffer_index + nblocks)
 		stream->buffers[stream->initialized_buffers++] = InvalidBuffer;
 	requested_nblocks = nblocks;
+	flags |= limit << READ_DIAG_LIMIT_SHIFT;
+	if (stream->read_diag_continuation)
+		flags |= READ_DIAG_FORWARDED_FLAG;
+	if (stream->combine_distance > 0)
+	{
+		ReadDiagCount(READ_DIAG_TARGET, stream->combine_distance);
+		ReadDiagSize(READ_DIAG_TARGET_SIZE, stream->combine_distance);
+	}
+	ReadDiagSize(READ_DIAG_STREAM_SIZE, nblocks);
+	ReadDiagCount(READ_DIAG_STREAM_REQUEST, 1);
+	ReadDiagCount(READ_DIAG_STREAM_PAGES, nblocks);
 	need_wait = StartReadBuffers(&stream->ios[io_index].op,
 								 &stream->buffers[buffer_index],
 								 stream->pending_read_blocknum,
@@ -483,7 +508,10 @@ read_stream_start_pending_read(ReadStream *stream)
 				 * another IO in that situation.
 				 */
 				if (stream->combine_distance > 1)
+				{
 					stream->combine_distance--;
+					ReadDiagCount(READ_DIAG_TARGET_DOWN, 1);
+				}
 			}
 		}
 	}
@@ -544,6 +572,7 @@ read_stream_start_pending_read(ReadStream *stream)
 	/* Adjust the pending read to cover the remaining portion, if any. */
 	stream->pending_read_blocknum += nblocks;
 	stream->pending_read_nblocks -= nblocks;
+	stream->read_diag_continuation = stream->pending_read_nblocks > 0;
 
 	return true;
 }
@@ -656,6 +685,51 @@ read_stream_should_issue_now(ReadStream *stream)
 	return false;
 }
 
+/*
+ * Only the fixed range callback allows looking at the next block without
+ * consuming it, filling per-buffer data or invoking user callback code.
+ * For other callbacks, a small target alone is not evidence of a cut.
+ */
+static bool
+read_diag_next_contiguous(ReadStream *stream, BlockNumber expected)
+{
+	BlockRangeReadStreamPrivate *range;
+
+	if (stream->buffered_blocknum != InvalidBlockNumber)
+		return stream->buffered_blocknum == expected;
+	if (stream->callback == block_range_read_stream_cb)
+	{
+		range = stream->callback_private_data;
+		return range->current_blocknum == expected &&
+			range->current_blocknum < range->last_exclusive;
+	}
+	if (stream->read_diag_peek_cb != NULL)
+		return stream->read_diag_peek_cb(stream, stream->callback_private_data) == expected;
+
+	return false;
+}
+
+static ReadDiagLimit
+read_diag_stream_limit(ReadStream *stream)
+{
+	int			pages = stream->pending_read_nblocks;
+
+	if (stream->read_diag_end_seen && pages < READ_DIAG_GROUP_SIZE)
+		return READ_DIAG_END;
+
+	if (pages >= READ_DIAG_GROUP_SIZE ||
+		!read_diag_next_contiguous(stream, stream->pending_read_blocknum + pages))
+		return READ_DIAG_UNKNOWN;
+
+	if (pages >= stream->io_combine_limit ||
+		stream->pinned_buffers + pages >= stream->max_pinned_buffers)
+		return READ_DIAG_RESOURCE;
+	if (pages >= stream->combine_distance)
+		return READ_DIAG_ADAPTIVE;
+
+	return READ_DIAG_UNKNOWN;
+}
+
 static void
 read_stream_look_ahead(ReadStream *stream)
 {
@@ -676,7 +750,7 @@ read_stream_look_ahead(ReadStream *stream)
 
 		if (read_stream_should_issue_now(stream))
 		{
-			read_stream_start_pending_read(stream);
+			read_stream_start_pending_read(stream, read_diag_stream_limit(stream));
 			continue;
 		}
 
@@ -694,6 +768,8 @@ read_stream_look_ahead(ReadStream *stream)
 		if (blocknum == InvalidBlockNumber)
 		{
 			/* End of stream. */
+			stream->read_diag_end_seen = true;
+			ReadDiagCount(READ_DIAG_STREAM_END, 1);
 			stream->readahead_distance = 0;
 			stream->combine_distance = 0;
 			break;
@@ -708,12 +784,20 @@ read_stream_look_ahead(ReadStream *stream)
 		}
 
 		/* We have to start the pending read before we can build another. */
+		if (stream->pending_read_nblocks > 0)
+			ReadDiagCount(READ_DIAG_STREAM_GAP, 1);
 		while (stream->pending_read_nblocks > 0)
 		{
-			if (!read_stream_start_pending_read(stream) ||
-				stream->ios_in_progress == stream->max_ios)
+			ReadDiagLimit limit = stream->pending_read_nblocks < READ_DIAG_GROUP_SIZE ?
+				READ_DIAG_GAP : READ_DIAG_UNKNOWN;
+
+			bool		started = read_stream_start_pending_read(stream, limit);
+
+			if (!started || stream->ios_in_progress == stream->max_ios)
 			{
 				/* We've hit the buffer or I/O limit.  Rewind and stop here. */
+				if (started)
+					ReadDiagCount(READ_DIAG_STREAM_RESOURCE, 1);
 				read_stream_unget_block(stream, blocknum);
 				if (stream->batch_mode)
 					pgaio_exit_batchmode();
@@ -724,6 +808,7 @@ read_stream_look_ahead(ReadStream *stream)
 		/* This is the start of a new pending read. */
 		stream->pending_read_blocknum = blocknum;
 		stream->pending_read_nblocks = 1;
+		stream->read_diag_continuation = false;
 	}
 
 	/*
@@ -734,7 +819,7 @@ read_stream_look_ahead(ReadStream *stream)
 	 * was reduced after hitting the per-backend buffer limit.
 	 */
 	if (read_stream_should_issue_now(stream))
-		read_stream_start_pending_read(stream);
+		read_stream_start_pending_read(stream, read_diag_stream_limit(stream));
 
 	/*
 	 * There should always be something pinned when we leave this function,
@@ -931,6 +1016,7 @@ read_stream_begin_impl(int flags,
 	stream->callback_private_data = callback_private_data;
 	stream->buffered_blocknum = InvalidBlockNumber;
 	stream->seq_blocknum = InvalidBlockNumber;
+	stream->read_diag_continuation = false;
 	stream->seq_until_processed = InvalidBlockNumber;
 	stream->temporary = SmgrIsTemp(smgr);
 	stream->distance_decay_holdoff = 0;
@@ -1087,6 +1173,18 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 			 * seems not great from an abstraction POV.
 			 */
 			flags |= READ_BUFFERS_SYNCHRONOUSLY;
+			if (read_diag_next_contiguous(stream, next_blocknum + 1))
+			{
+				ReadDiagLimit limit = stream->io_combine_limit == 1 ||
+					stream->max_pinned_buffers == 1 ? READ_DIAG_RESOURCE : READ_DIAG_ADAPTIVE;
+
+				flags |= limit << READ_DIAG_LIMIT_SHIFT;
+			}
+			ReadDiagCount(READ_DIAG_TARGET, 1);
+			ReadDiagSize(READ_DIAG_TARGET_SIZE, 1);
+			ReadDiagSize(READ_DIAG_STREAM_SIZE, 1);
+			ReadDiagCount(READ_DIAG_STREAM_REQUEST, 1);
+			ReadDiagCount(READ_DIAG_STREAM_PAGES, 1);
 
 			/*
 			 * Pin a buffer for the next call.  Same buffer entry, and
@@ -1132,6 +1230,8 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		else
 		{
 			/* No more blocks, end of stream. */
+			stream->read_diag_end_seen = true;
+			ReadDiagCount(READ_DIAG_STREAM_END, 1);
 			stream->readahead_distance = 0;
 			stream->combine_distance = 0;
 			stream->oldest_buffer_index = stream->next_buffer_index;
@@ -1273,6 +1373,8 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 			combine_distance = stream->combine_distance * 2;
 			combine_distance = Min(combine_distance, stream->io_combine_limit);
 			combine_distance = Min(combine_distance, stream->max_pinned_buffers);
+			if (combine_distance > stream->combine_distance)
+				ReadDiagCount(READ_DIAG_TARGET_UP, 1);
 			stream->combine_distance = combine_distance;
 		}
 
@@ -1481,6 +1583,8 @@ read_stream_reset(ReadStream *stream)
 	stream->resume_readahead_distance = stream->readahead_distance;
 	stream->resume_combine_distance = stream->combine_distance;
 	stream->distance_decay_holdoff = 0;
+	stream->read_diag_end_seen = false;
+	stream->read_diag_continuation = false;
 }
 
 /*

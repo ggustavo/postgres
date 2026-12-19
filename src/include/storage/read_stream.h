@@ -78,6 +78,8 @@ typedef struct BlockRangeReadStreamPrivate
 typedef BlockNumber (*ReadStreamBlockNumberCB) (ReadStream *stream,
 												void *callback_private_data,
 												void *per_buffer_data);
+typedef BlockNumber (*ReadStreamPeekCB) (ReadStream *stream,
+										 void *callback_private_data);
 
 extern BlockNumber block_range_read_stream_cb(ReadStream *stream,
 											  void *callback_private_data,
@@ -106,5 +108,7 @@ extern void read_stream_clear_strategy(ReadStream *stream);
 extern void read_stream_reset(ReadStream *stream);
 extern void read_stream_end(ReadStream *stream);
 extern void read_stream_enable_stats(ReadStream *stream, struct IOStats *stats);
+extern void read_stream_set_read_diag_peek_cb(ReadStream *stream,
+											  ReadStreamPeekCB peek_cb);
 
 #endif							/* READ_STREAM_H */

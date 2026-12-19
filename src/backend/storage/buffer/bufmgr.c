@@ -55,6 +55,7 @@
 #include "storage/aio.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
+#include "storage/read_diag.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
@@ -65,6 +66,7 @@
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
 #include "storage/standby.h"
+#include "utils/injection_point.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
@@ -1385,10 +1387,17 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 					 bool allow_forwarding)
 {
 	int			actual_nblocks = *nblocks;
+	ReadDiagLimit limit = (flags & READ_DIAG_LIMIT_MASK) >> READ_DIAG_LIMIT_SHIFT;
+	bool		forwarded = (flags & READ_DIAG_FORWARDED_FLAG) != 0;
 	int			maxcombine = 0;
 	bool		did_start_io;
 	IOContext	io_context;
 	IOObject	io_object;
+
+	flags &= ~(READ_DIAG_LIMIT_MASK | READ_DIAG_FORWARDED_FLAG);
+	ReadDiagCount(READ_DIAG_BUFFER_REQUEST, 1);
+	ReadDiagCount(READ_DIAG_BUFFER_PAGES, *nblocks);
+	ReadDiagSize(READ_DIAG_REQUESTED_SIZE, *nblocks);
 
 	Assert(*nblocks == 1 || allow_forwarding);
 	Assert(*nblocks > 0);
@@ -1474,6 +1483,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			if (i == 0)
 			{
 				*nblocks = 1;
+				ReadDiagCount(READ_DIAG_MEMORY_ONLY, 1);
 
 #ifdef USE_ASSERT_CHECKING
 
@@ -1500,6 +1510,9 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 * to the next call, avoiding the need to unpin it here and re-pin
 			 * it in the next call.
 			 */
+			ReadDiagCount(READ_DIAG_INTERMEDIATE_HIT, 1);
+			if (i < READ_DIAG_GROUP_SIZE)
+				limit = READ_DIAG_HIT;
 			actual_nblocks = i;
 			break;
 		}
@@ -1518,6 +1531,9 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 				{
 					elog(DEBUG2, "limiting nblocks at %u from %u to %u",
 						 blockNum, actual_nblocks, maxcombine);
+					ReadDiagCount(READ_DIAG_SEGMENT_CUT, 1);
+					if (maxcombine < READ_DIAG_GROUP_SIZE)
+						limit = READ_DIAG_RESOURCE;
 					actual_nblocks = maxcombine;
 				}
 			}
@@ -1531,6 +1547,9 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	operation->flags = flags;
 	operation->nblocks = actual_nblocks;
 	operation->nblocks_done = 0;
+	operation->read_diag_limit = limit;
+	operation->read_diag_forwarded = forwarded;
+	operation->read_diag_submitted = false;
 	pgaio_wref_clear(&operation->io_wref);
 
 	/*
@@ -1563,6 +1582,8 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		 * overall read size anymore, we need to retry until done in its
 		 * entirety or until failed.
 		 */
+		if (actual_nblocks > 1)
+			INJECTION_POINT("read-diag-after-first-check", operation);
 		did_start_io = AsyncReadBuffers(operation, nblocks);
 
 		operation->nblocks = *nblocks;
@@ -1747,6 +1768,7 @@ ProcessReadBuffersResult(ReadBuffersOperation *operation)
 		 * not even that in prod scenarios).
 		 */
 		pgaio_result_report(aio_ret->result, &aio_ret->target_data, DEBUG1);
+		ReadDiagCount(READ_DIAG_SHORT_READ, 1);
 		elog(DEBUG3, "partial read, will retry");
 	}
 
@@ -1962,6 +1984,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	IOObject	io_object;
 	instr_time	io_start;
 	StartBufferIOResult status;
+	ReadDiagRequest diagnostics;
 
 	if (persistence == RELPERSISTENCE_TEMP)
 	{
@@ -2068,6 +2091,10 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 						   &operation->io_wref);
 	if (status != BUFFER_IO_READY_FOR_IO)
 	{
+		ReadDiagCount(status == BUFFER_IO_ALREADY_DONE ?
+					  READ_DIAG_CONCURRENT_DONE : READ_DIAG_CONCURRENT_BUSY, 1);
+		if (status == BUFFER_IO_ALREADY_DONE && !operation->read_diag_submitted)
+			ReadDiagCount(READ_DIAG_MEMORY_ONLY, 1);
 		pgaio_io_release(ioh);
 		*nblocks_progress = 1;
 		if (status == BUFFER_IO_ALREADY_DONE)
@@ -2135,6 +2162,18 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 		io_pages[io_buffers_len++] = BufferGetBlock(buffers[i]);
 	}
 
+	diagnostics.limit = operation->read_diag_limit;
+	diagnostics.object = io_object;
+	diagnostics.context = io_context;
+	diagnostics.attempt = operation->read_diag_submitted ? READ_DIAG_RETRY :
+		operation->read_diag_forwarded ? READ_DIAG_FORWARDED : READ_DIAG_FIRST;
+	if (io_buffers_len < operation->nblocks - nblocks_done)
+	{
+		ReadDiagCount(status == BUFFER_IO_ALREADY_DONE ?
+					  READ_DIAG_CONCURRENT_DONE : READ_DIAG_CONCURRENT_BUSY, 1);
+		diagnostics.limit = READ_DIAG_CONCURRENT;
+	}
+
 	/* get a reference to wait for in WaitReadBuffers() */
 	pgaio_io_get_wref(ioh, &operation->io_wref);
 
@@ -2161,7 +2200,11 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	io_start = pgstat_prepare_io_time(track_io_timing);
 	smgrstartreadv(ioh, operation->smgr, forknum,
 				   blocknum,
-				   io_pages, io_buffers_len);
+				   io_pages, io_buffers_len, &diagnostics);
+	operation->read_diag_submitted = true;
+	ReadDiagCount(READ_DIAG_BUFFER_SUBMIT, 1);
+	ReadDiagCount(READ_DIAG_BUFFER_SUBMIT_PAGES, io_buffers_len);
+	ReadDiagSize(READ_DIAG_STARTED_SIZE, io_buffers_len);
 	pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
 							io_start, 1, io_buffers_len * BLCKSZ);
 
