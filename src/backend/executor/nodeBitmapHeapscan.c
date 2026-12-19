@@ -106,6 +106,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 	TBMIterator tbmiterator = {0};
 	ParallelBitmapHeapState *pstate = node->pstate;
 	dsa_area   *dsa = node->ss.ps.state->es_query_dsa;
+	bool		initialized_shared = false;
 
 	if (!pstate)
 	{
@@ -131,8 +132,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 		 */
 		pstate->tbmiterator = tbm_prepare_shared_iterate(node->tbm);
 
-		/* We have initialized the shared state so wake up others. */
-		BitmapDoneInitializingSharedState(pstate);
+		initialized_shared = true;
 	}
 
 	tbmiterator = tbm_begin_iterate(node->tbm, dsa,
@@ -171,6 +171,10 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 	if (node->tbm != NULL)
 		heap_pbm_register_bitmap(node->ss.ss_currentScanDesc, node->tbm, dsa,
 								 pstate != NULL);
+
+	/* Let other participants start only after PBM registration returns. */
+	if (initialized_shared)
+		BitmapDoneInitializingSharedState(pstate);
 
 	node->initialized = true;
 }

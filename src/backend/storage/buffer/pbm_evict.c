@@ -235,7 +235,6 @@ pbm_evict_sample(uint64 *buf_state)
 {
 	PbmSample	samples[PBM_EVICT_NUM_SAMPLES];
 	int			n_selected = 0;
-	int64		pinned_streak = 0;
 
 	while (n_selected < PBM_EVICT_NUM_SAMPLES)
 	{
@@ -263,21 +262,14 @@ pbm_evict_sample(uint64 *buf_state)
 		meta = pbm_buffer_meta(buf);
 
 		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) != 0)
-		{
-			if (++pinned_streak >= 2 * (int64) NBuffers)
-				elog(ERROR, "no unpinned buffers available");
 			continue;
-		}
 
 		state = LockBufHdr(buf);
 		if (BUF_STATE_GET_REFCOUNT(state) != 0)
 		{
 			UnlockBufHdr(buf);
-			if (++pinned_streak >= 2 * (int64) NBuffers)
-				elog(ERROR, "no unpinned buffers available");
 			continue;
 		}
-		pinned_streak = 0;
 
 		/* no valid page (so no block group): just use the buffer */
 		if (!(state & BM_TAG_VALID))
@@ -383,7 +375,6 @@ BufferDesc *
 pbm_get_victim(uint64 *buf_state)
 {
 	BufferDesc *buf;
-	int64		pinned_streak = 0;
 
 	/* empty buffers first, as the free list of the original */
 	buf = pbm_empty_pop(buf_state);
@@ -412,11 +403,6 @@ pbm_get_victim(uint64 *buf_state)
 
 		if (BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&buf->state)) == 0 &&
 			pbm_try_pin(buf, NULL, buf_state))
-		{
 			return buf;
-		}
-
-		if (++pinned_streak >= 2 * (int64) NBuffers)
-			elog(ERROR, "no unpinned buffers available");
 	}
 }

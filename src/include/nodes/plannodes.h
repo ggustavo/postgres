@@ -216,9 +216,9 @@ typedef struct Plan
 	 * PBM: estimates for index scans (zero for other nodes): repetitions of
 	 * the scan, correlation of the index with the table, tuples in the table
 	 */
-	double		plan_loops;
-	double		plan_idx_correlation;
-	double		plan_rel_tuples;
+	double		plan_loops pg_node_attr(copy_as(0), read_write_ignore, read_as(0));
+	double		plan_idx_correlation pg_node_attr(copy_as(0), read_write_ignore, read_as(0));
+	double		plan_rel_tuples pg_node_attr(copy_as(0), read_write_ignore, read_as(0));
 
 	/*
 	 * information needed for parallel query
