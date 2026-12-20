@@ -214,6 +214,7 @@ Exp37ParallelResultHook exp37_parallel_result_hook = NULL;
 typedef struct Exp37PinEntry
 {
 	ResourceOwner owner;
+	uint64		owner_id;
 	uint64		id;
 	uint64		request;
 	Buffer		buffer;
@@ -271,6 +272,7 @@ void
 Exp37Pin(Buffer buffer, uint64 request, bool internal)
 {
 	int free_slot = -1;
+	uint64 owner_id = 0;
 	bool ambiguous = false;
 
 	if (!exp37_record_hook)
@@ -282,6 +284,8 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 
 		if (!entry->id && free_slot < 0)
 			free_slot = i;
+		else if (entry->id && entry->owner == CurrentResourceOwner)
+			owner_id = entry->owner_id;
 	}
 	if (!request)
 	{
@@ -310,7 +314,7 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 	}
 
 	{
-		uint64 fields[] = {request, internal, ResourceOwnerTraceId(CurrentResourceOwner)};
+		uint64 fields[] = {request, internal, owner_id ? owner_id : Exp37NewOrdinal()};
 		uint64 id = Exp37Record(EXP37_PIN, 0, fields, lengthof(fields));
 
 		if (!id)
@@ -323,7 +327,7 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 			return;
 		}
 		exp37_pins[free_slot] = (Exp37PinEntry) {
-			CurrentResourceOwner, id, request, buffer, internal
+			CurrentResourceOwner, fields[2], id, request, buffer, internal
 		};
 		if (free_slot == exp37_pin_high_water)
 			exp37_pin_high_water++;
@@ -354,7 +358,7 @@ Exp37DeliverPin(Buffer buffer, uint64 request)
 	}
 	if (match)
 	{
-		uint64 fields[] = {match->id, request, ResourceOwnerTraceId(match->owner)};
+		uint64 fields[] = {match->id, request, match->owner_id};
 
 		Exp37Record(EXP37_PIN_DELIVER, 0, fields, lengthof(fields));
 	}
@@ -367,7 +371,7 @@ Exp37DeliverPin(Buffer buffer, uint64 request)
 }
 
 void
-Exp37ReleasePin(unsigned slot, Buffer buffer, uint64 owner, bool cleanup)
+Exp37ReleasePin(unsigned slot, Buffer buffer, ResourceOwner owner, bool cleanup)
 {
 	Exp37PinEntry *entry;
 	uint64 fields[3];
@@ -377,7 +381,7 @@ Exp37ReleasePin(unsigned slot, Buffer buffer, uint64 owner, bool cleanup)
 	Assert(slot > 0 && slot <= EXP37_TRACKED_PINS);
 	entry = &exp37_pins[slot - 1];
 	if (!entry->id || entry->buffer != buffer ||
-		ResourceOwnerTraceId(entry->owner) != owner)
+		entry->owner != owner)
 	{
 		uint64 failure[] = {0, 5};
 
@@ -387,7 +391,7 @@ Exp37ReleasePin(unsigned slot, Buffer buffer, uint64 owner, bool cleanup)
 
 	fields[0] = entry->id;
 	fields[1] = entry->request;
-	fields[2] = owner;
+	fields[2] = entry->owner_id;
 	if (cleanup && entry->pending)
 		Exp37Finish(EXP37_DISCARD, entry->request, 3);
 	Exp37Record(EXP37_UNPIN, 0, fields, lengthof(fields));

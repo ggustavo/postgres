@@ -114,7 +114,6 @@ StaticAssertDecl(RESOWNER_HASH_MAX_ITEMS(RESOWNER_HASH_INIT_SIZE) >= RESOWNER_AR
  */
 struct ResourceOwnerData
 {
-	uint64 exp37_id;
 	ResourceOwner parent;		/* NULL if no parent (toplevel owner) */
 	ResourceOwner firstchild;	/* head of linked list of children */
 	ResourceOwner nextchild;	/* next child of same parent */
@@ -229,16 +228,6 @@ resource_value(Datum stored, const ResourceOwnerDesc *kind)
 	return kind == &buffer_resowner_desc ? Int32GetDatum(DatumGetInt32(stored)) : stored;
 }
 
-uint64
-ResourceOwnerTraceId(ResourceOwner owner)
-{
-	if (!owner)
-		return 0;
-	if (!owner->exp37_id)
-		owner->exp37_id = Exp37NewOrdinal();
-	return owner->exp37_id;
-}
-
 static inline void
 resource_trace_release(ResourceOwner owner, Datum stored, const ResourceOwnerDesc *kind, bool cleanup)
 {
@@ -247,7 +236,7 @@ resource_trace_release(ResourceOwner owner, Datum stored, const ResourceOwnerDes
 		unsigned token = (stored ^ resource_value(stored, kind)) >> 32;
 
 		if (token)
-			Exp37ReleasePin(token, DatumGetInt32(stored), ResourceOwnerTraceId(owner), cleanup);
+			Exp37ReleasePin(token, DatumGetInt32(stored), owner, cleanup);
 	}
 }
 

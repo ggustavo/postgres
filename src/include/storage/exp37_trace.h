@@ -79,7 +79,9 @@ extern uint64 Exp37BeginRequest(RelFileLocatorBackend physical, ForkNumber fork,
 							   int strategy, int ring_capacity, uint64 ring_id,
 							   const Exp37Batch *batch, unsigned position);
 extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
-extern void Exp37ReleasePin(unsigned slot, Buffer buffer, uint64 owner, bool cleanup);
+struct ResourceOwnerData;
+extern void Exp37ReleasePin(unsigned slot, Buffer buffer,
+							struct ResourceOwnerData *owner, bool cleanup);
 extern void Exp37DeliverPin(Buffer buffer, uint64 request);
 extern int Exp37ProbeBufferPins(Buffer buffer);
 extern uint64 Exp37NativePinBalance(void);

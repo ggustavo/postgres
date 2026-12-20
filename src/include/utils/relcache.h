@@ -17,6 +17,7 @@
 #include "access/tupdesc.h"
 #include "common/relpath.h"
 #include "nodes/bitmapset.h"
+#include "storage/relfilelocator.h"
 
 
 /*
