@@ -15,6 +15,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "pgstat.h"
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
@@ -73,6 +75,7 @@ const ShmemCallbacks StrategyCtlShmemCallbacks = {
  */
 typedef struct BufferAccessStrategyData
 {
+	uint64		exp37_ring_id;
 	/* Overall strategy type */
 	BufferAccessStrategyType btype;
 	/* Number of elements in buffers[] array */
@@ -764,4 +767,19 @@ StrategyRejectBuffer(BufferAccessStrategy strategy, BufferDesc *buf, bool from_r
 	strategy->buffers[strategy->current] = InvalidBuffer;
 
 	return true;
+}
+
+uint64
+Exp37RingId(BufferAccessStrategy strategy)
+{
+	if (!strategy || !exp37_record_hook)
+		return 0;
+	if (!strategy->exp37_ring_id)
+	{
+		uint64 fields[] = {Exp37NewOrdinal(), strategy->btype, strategy->nbuffers};
+
+		if (Exp37Record(EXP37_STRATEGY, 0, fields, lengthof(fields)))
+			strategy->exp37_ring_id = fields[0];
+	}
+	return strategy->exp37_ring_id;
 }

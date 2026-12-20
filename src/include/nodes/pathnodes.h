@@ -2082,6 +2082,9 @@ typedef struct IndexPath
 	ScanDirection indexscandir;
 	Cost		indextotalcost;
 	Selectivity indexselectivity;
+	bool		exp37_cost_known;
+	double		exp37_loops;
+	double		exp37_correlation;
 } IndexPath;
 
 /*

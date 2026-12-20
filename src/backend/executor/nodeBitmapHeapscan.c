@@ -35,6 +35,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "access/relscan.h"
 #include "access/tableam.h"
 #include "access/visibilitymap.h"
@@ -53,7 +55,7 @@
 static void BitmapTableScanSetup(BitmapHeapScanState *node);
 static TupleTableSlot *BitmapHeapNext(BitmapHeapScanState *node);
 static inline void BitmapDoneInitializingSharedState(ParallelBitmapHeapState *pstate);
-static bool BitmapShouldInitializeSharedState(ParallelBitmapHeapState *pstate);
+static bool BitmapShouldInitializeSharedState(ParallelBitmapHeapState *pstate, int node_id);
 
 
 /* ----------------
@@ -90,6 +92,9 @@ typedef struct ParallelBitmapHeapState
 	slock_t		mutex;
 	SharedBitmapState state;
 	ConditionVariable cv;
+	uint32		trace_cycle;
+	uint32		trace_producer;
+	uint64		trace_publication;
 } ParallelBitmapHeapState;
 
 
@@ -98,12 +103,33 @@ typedef struct ParallelBitmapHeapState
  * needed for parallel workers to iterate through the bitmap, and set up the
  * underlying table scan descriptor.
  */
+static uint64
+exp37_bitmap_observe(BitmapHeapScanState *node, unsigned phase, bool has_bitmap)
+{
+	int exact = 0;
+	int lossy = 0;
+	uint64 fields[5];
+
+	if (!exp37_record_hook)
+		return 0;
+	if (has_bitmap)
+		Exp37BitmapSize(node->tbm, &exact, &lossy);
+	fields[0] = node->ss.ps.plan->plan_node_id;
+	fields[1] = node->pstate ? node->pstate->trace_cycle : 0;
+	fields[2] = phase;
+	fields[3] = exact;
+	fields[4] = lossy;
+	return Exp37Record(EXP37_BITMAP, 0, fields, lengthof(fields));
+}
+
 static void
 BitmapTableScanSetup(BitmapHeapScanState *node)
 {
 	TBMIterator tbmiterator = {0};
 	ParallelBitmapHeapState *pstate = node->pstate;
 	dsa_area   *dsa = node->ss.ps.state->es_query_dsa;
+
+	exp37_bitmap_observe(node, 1, false);
 
 	if (!pstate)
 	{
@@ -112,7 +138,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 		if (!node->tbm || !IsA(node->tbm, TIDBitmap))
 			elog(ERROR, "unrecognized result from subplan");
 	}
-	else if (BitmapShouldInitializeSharedState(pstate))
+	else if (BitmapShouldInitializeSharedState(pstate, node->ss.ps.plan->plan_node_id))
 	{
 		/*
 		 * The leader will immediately come out of the function, but others
@@ -129,9 +155,22 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 		 */
 		pstate->tbmiterator = tbm_prepare_shared_iterate(node->tbm);
 
+		pstate->trace_publication = exp37_bitmap_observe(node, 3, true);
+		pstate->trace_producer = pstate->trace_publication ? exp37_producer : 0;
+
 		/* We have initialized the shared state so wake up others. */
 		BitmapDoneInitializingSharedState(pstate);
 	}
+
+	if (!pstate)
+		exp37_bitmap_observe(node, 3, true);
+	else if (pstate->trace_publication && pstate->trace_producer != exp37_producer)
+	{
+		uint64 fields[] = {pstate->trace_producer, pstate->trace_publication};
+
+		Exp37Record(EXP37_EDGE, 0, fields, lengthof(fields));
+	}
+	exp37_bitmap_observe(node, 4, false);
 
 	tbmiterator = tbm_begin_iterate(node->tbm, dsa,
 									pstate ?
@@ -160,6 +199,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 							   flags);
 	}
 
+	node->ss.ss_currentScanDesc->exp37_node = node->ss.ps.plan->plan_node_id;
 	node->ss.ss_currentScanDesc->st.rs_tbmiterator = tbmiterator;
 	node->initialized = true;
 }
@@ -474,7 +514,7 @@ ExecInitBitmapHeapScan(BitmapHeapScan *node, EState *estate, int eflags)
  * ---------------
  */
 static bool
-BitmapShouldInitializeSharedState(ParallelBitmapHeapState *pstate)
+BitmapShouldInitializeSharedState(ParallelBitmapHeapState *pstate, int node_id)
 {
 	SharedBitmapState state;
 
@@ -490,6 +530,12 @@ BitmapShouldInitializeSharedState(ParallelBitmapHeapState *pstate)
 		if (state != BM_INPROGRESS)
 			break;
 
+		if (exp37_record_hook)
+		{
+			uint64 fields[] = {node_id, pstate->trace_cycle, 2, 0, 0};
+
+			Exp37Record(EXP37_BITMAP, 0, fields, lengthof(fields));
+		}
 		/* Wait for the leader to wake us up. */
 		ConditionVariableSleep(&pstate->cv, WAIT_EVENT_PARALLEL_BITMAP_SCAN);
 	}
@@ -540,6 +586,9 @@ ExecBitmapHeapInitializeDSM(BitmapHeapScanState *node,
 
 	/* Initialize the mutex */
 	SpinLockInit(&pstate->mutex);
+	pstate->trace_cycle = 0;
+	pstate->trace_producer = 0;
+	pstate->trace_publication = 0;
 	pstate->state = BM_INITIAL;
 
 	ConditionVariableInit(&pstate->cv);
@@ -565,6 +614,9 @@ ExecBitmapHeapReInitializeDSM(BitmapHeapScanState *node,
 	if (dsa == NULL)
 		return;
 
+	pstate->trace_cycle++;
+	pstate->trace_producer = 0;
+	pstate->trace_publication = 0;
 	pstate->state = BM_INITIAL;
 
 	if (DsaPointerIsValid(pstate->tbmiterator))

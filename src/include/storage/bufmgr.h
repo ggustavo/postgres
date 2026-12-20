@@ -155,6 +155,12 @@ struct ReadBuffersOperation
 
 typedef struct ReadBuffersOperation ReadBuffersOperation;
 
+struct Exp37Batch;
+extern bool StartReadBuffersTraced(ReadBuffersOperation *operation, Buffer *buffers,
+								   BlockNumber block, int *nblocks, int flags,
+								   bool allow_forwarding, struct Exp37Batch *trace);
+
+
 /* to avoid having to expose buf_internals.h here */
 typedef struct WritebackContext WritebackContext;
 

@@ -668,6 +668,7 @@ typedef struct AsyncRequest
 typedef struct EState
 {
 	NodeTag		type;
+	uint32		es_exp37_context;
 
 	/* Basic state for all query types: */
 	ScanDirection es_direction; /* current scan direction */

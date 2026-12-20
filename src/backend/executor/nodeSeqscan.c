@@ -87,6 +87,7 @@ SeqNext(SeqScanState *node)
 	/*
 	 * get the next tuple from the table
 	 */
+	scandesc->exp37_node = node->ss.ps.plan->plan_node_id;
 	if (table_scan_getnextslot(scandesc, direction, slot))
 		return slot;
 	return NULL;

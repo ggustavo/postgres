@@ -209,6 +209,11 @@ typedef struct Plan
 	 */
 	/* number of rows plan is expected to emit */
 	Cardinality plan_rows;
+
+	/* Observations from the chosen IndexPath, never consumed by the planner. */
+	bool		exp37_cost_known;
+	double		exp37_loops;
+	double		exp37_correlation;
 	/* average row width in bytes */
 	int			plan_width;
 

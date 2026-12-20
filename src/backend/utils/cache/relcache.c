@@ -26,6 +26,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -3939,6 +3941,9 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 		elog(ERROR, "relation \"%s\" does not have storage",
 			 RelationGetRelationName(relation));
 	}
+
+	Exp37RelationEvent(5, relation->rd_locator, 255, relation->rd_locator.relNumber,
+					   newrlocator.relNumber, RelationGetRelid(relation));
 
 	/*
 	 * If we're dealing with a mapped index, pg_class.relfilenode doesn't

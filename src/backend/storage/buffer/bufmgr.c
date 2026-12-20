@@ -39,6 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "access/parallel.h"
 #include "access/tableam.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
@@ -57,6 +58,7 @@
 #include "storage/aio.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
+#include "storage/exp37_trace.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
@@ -194,6 +196,150 @@ int			bgwriter_lru_maxpages = 100;
 double		bgwriter_lru_multiplier = 2.0;
 bool		track_io_timing = false;
 char	   *clock_trace_dir = NULL;
+Exp37RecordHook exp37_record_hook = NULL;
+uint64 exp37_current_scan;
+uint64 exp37_current_cycle;
+uint32 exp37_context;
+uint32 exp37_producer;
+uint32 exp37_parent_context;
+Exp37ParallelJoinHook exp37_parallel_join_hook = NULL;
+
+#define EXP37_TRACKED_PINS 1024
+typedef struct Exp37PinEntry
+{
+	ResourceOwner owner;
+	uint64		id;
+	uint64		request;
+	Buffer		buffer;
+	bool		pending;
+} Exp37PinEntry;
+
+static Exp37PinEntry exp37_pins[EXP37_TRACKED_PINS];
+static uint64 exp37_next_origin;
+static int exp37_pin_high_water;
+
+uint64
+Exp37NewOrdinal(void)
+{
+	return ++exp37_next_origin;
+}
+
+uint64
+Exp37BeginRequest(RelFileLocator locator, ForkNumber fork, BlockNumber block,
+				  char persistence, unsigned mode, int strategy, int ring_capacity, uint64 ring_id,
+				  const Exp37Batch *batch, unsigned position)
+{
+	Exp37Origin origin = batch && batch->origins ? batch->origins[position] :
+		(Exp37Origin) {batch ? batch->ordinal : Exp37NewOrdinal(),
+					   batch ? batch->length : 1,
+					   batch ? batch->offset + position : 0};
+	unsigned scope = persistence == RELPERSISTENCE_TEMP ? 2 :
+		(AmAutoVacuumWorkerProcess() || AmStartupProcess() ? 3 :
+		 (AmRegularBackendProcess() || IsParallelWorker() ? 1 : 0));
+	uint64 fields[] = {locator.spcOid, locator.dbOid, locator.relNumber,
+		fork, block, persistence, mode, strategy, ring_capacity, ring_id, scope,
+		batch ? batch->stream : exp37_current_scan, batch ? batch->cycle : exp37_current_cycle,
+		origin.ordinal, origin.length, origin.position};
+
+	return Exp37Record(EXP37_REQUEST, 0, fields, lengthof(fields));
+}
+
+void
+Exp37Finish(Exp37Kind kind, uint64 request, unsigned reason)
+{
+	if (request)
+	{
+		uint64 fields[] = {request, reason};
+
+		Exp37Record(kind, 0, fields, lengthof(fields));
+		if (kind == EXP37_CONSUME || kind == EXP37_DISCARD || kind == EXP37_ERROR)
+			for (int i = 0; i < exp37_pin_high_water; ++i)
+				if (exp37_pins[i].request == request)
+					exp37_pins[i].pending = false;
+	}
+}
+
+void
+Exp37Pin(Buffer buffer, uint64 request, bool internal)
+{
+	int free_slot = -1;
+
+	if (!exp37_record_hook)
+		return;
+
+	/*
+	 * Observations are bounded. An untracked pin is signaled explicitly,
+	 * so an apparently balanced prefix cannot certify this capture.
+	 */
+	for (int i = 0; i < exp37_pin_high_water; ++i)
+	{
+		if (!exp37_pins[i].id && free_slot < 0)
+			free_slot = i;
+		if (exp37_pins[i].owner == CurrentResourceOwner &&
+			exp37_pins[i].buffer == buffer && exp37_pins[i].id &&
+			request == 0)
+			request = exp37_pins[i].request;
+	}
+	if (free_slot < 0 && exp37_pin_high_water < EXP37_TRACKED_PINS)
+		free_slot = exp37_pin_high_water;
+	if (free_slot < 0)
+	{
+		uint64 fields[] = {0, 1};
+
+		Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
+		return;
+	}
+
+	if (request)
+	{
+		uint64 fields[] = {request, internal};
+		uint64 id = Exp37Record(EXP37_PIN, 0, fields, lengthof(fields));
+
+		if (id)
+		{
+			exp37_pins[free_slot] = (Exp37PinEntry) {
+				CurrentResourceOwner, id, request, buffer, internal
+			};
+			if (free_slot == exp37_pin_high_water)
+				exp37_pin_high_water++;
+		}
+	}
+}
+
+static void
+exp37_unpin(Buffer buffer, ResourceOwner owner, bool aborting)
+{
+	Exp37PinEntry *entry = NULL;
+
+	if (!exp37_record_hook)
+		return;
+	for (int i = 0; i < exp37_pin_high_water; ++i)
+	{
+		Exp37PinEntry *candidate = &exp37_pins[i];
+
+		if (candidate->id && candidate->buffer == buffer &&
+			candidate->owner == owner && (!entry || candidate->id > entry->id))
+			entry = candidate;
+	}
+	if (entry)
+	{
+		uint64 fields[] = {entry->id, entry->request};
+
+		if (aborting && entry->pending)
+			Exp37Finish(EXP37_DISCARD, entry->request, 3);
+		Exp37Record(EXP37_UNPIN, 0, fields, lengthof(fields));
+		entry->id = 0;
+		while (exp37_pin_high_water > 0 && !exp37_pins[exp37_pin_high_water - 1].id)
+			exp37_pin_high_water--;
+	}
+}
+
+
+void
+Exp37LocalUnpin(Buffer buffer, bool aborting)
+{
+	exp37_unpin(buffer, CurrentResourceOwner, aborting);
+}
 
 /*
  * How many buffers PrefetchBuffer callers should try to stay ahead of their
@@ -711,6 +857,9 @@ PrefetchSharedBuffer(SMgrRelation smgr_reln,
 	LWLock	   *newPartitionLock;	/* buffer partition lock for it */
 	int			buf_id;
 
+	Exp37PageEvent(EXP37_PREFETCH, smgr_reln->smgr_rlocator.locator, forkNum,
+				   blockNum);
+
 	Assert(BlockNumberIsValid(blockNum));
 
 	/* create a tag so we can lookup the buffer */
@@ -868,6 +1017,15 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 		{
 			if (BufferTagsEqual(&tag, &bufHdr->tag))
 			{
+				if (exp37_record_hook)
+				{
+					uint64 request = Exp37BeginRequest(rlocator, forkNum, blockNum,
+													   RELPERSISTENCE_PERMANENT, RBM_NORMAL,
+													   IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+					if (request)
+						Exp37Pin(recent_buffer, request, false);
+					Exp37Finish(EXP37_CONSUME, request, 0);
+				}
 				pgBufferUsage.shared_blks_hit++;
 				return true;
 			}
@@ -1508,10 +1666,10 @@ PinBufferForBlock(Relation rel,
  * smgr is required, rel is optional unless using P_NEW.
  */
 static pg_always_inline Buffer
-ReadBuffer_common(Relation rel, SMgrRelation smgr, char smgr_persistence,
+read_buffer_impl(Relation rel, SMgrRelation smgr, char smgr_persistence,
 				  ForkNumber forkNum,
 				  BlockNumber blockNum, ReadBufferMode mode,
-				  BufferAccessStrategy strategy)
+				  BufferAccessStrategy strategy, uint64 request)
 {
 	ReadBuffersOperation operation;
 	Buffer		buffer;
@@ -1576,6 +1734,8 @@ ReadBuffer_common(Relation rel, SMgrRelation smgr, char smgr_persistence,
 		buffer = PinBufferForBlock(rel, smgr, persistence,
 								   forkNum, blockNum, strategy,
 								   io_object, io_context, &found);
+		if (request)
+			Exp37Pin(buffer, request, false);
 		ZeroAndLockBuffer(buffer, mode, found);
 		return buffer;
 	}
@@ -1593,13 +1753,60 @@ ReadBuffer_common(Relation rel, SMgrRelation smgr, char smgr_persistence,
 	operation.persistence = persistence;
 	operation.forknum = forkNum;
 	operation.strategy = strategy;
-	if (StartReadBuffer(&operation,
+	{
+		bool need_wait = StartReadBuffer(&operation,
 						&buffer,
 						blockNum,
-						flags))
-		WaitReadBuffers(&operation);
+						flags);
+
+		if (request)
+			Exp37Pin(buffer, request, false);
+		if (need_wait)
+			WaitReadBuffers(&operation);
+	}
 
 	return buffer;
+}
+
+static pg_noinline Buffer
+read_buffer_traced(Relation rel, SMgrRelation smgr, char smgr_persistence,
+				  ForkNumber forkNum, BlockNumber blockNum, ReadBufferMode mode,
+				  BufferAccessStrategy strategy)
+{
+	Buffer buffer;
+	uint64 request;
+
+	request = Exp37BeginRequest(smgr->smgr_rlocator.locator, forkNum, blockNum,
+								rel ? rel->rd_rel->relpersistence : smgr_persistence,
+								mode, IOContextForStrategy(strategy),
+								GetAccessStrategyBufferCount(strategy), Exp37RingId(strategy), NULL, 0);
+	PG_TRY();
+	{
+		buffer = read_buffer_impl(rel, smgr, smgr_persistence, forkNum, blockNum,
+								  mode, strategy, request);
+	}
+	PG_CATCH();
+	{
+		Exp37Finish(geterrcode() == ERRCODE_QUERY_CANCELED ? EXP37_DISCARD : EXP37_ERROR,
+					request, 1);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	Exp37Finish(EXP37_CONSUME, request, 0);
+	return buffer;
+}
+
+static pg_always_inline Buffer
+ReadBuffer_common(Relation rel, SMgrRelation smgr, char smgr_persistence,
+				  ForkNumber forkNum, BlockNumber blockNum, ReadBufferMode mode,
+				  BufferAccessStrategy strategy)
+{
+	if (exp37_record_hook && blockNum != P_NEW &&
+		(!rel || !RELATION_IS_OTHER_TEMP(rel)))
+		return read_buffer_traced(rel, smgr, smgr_persistence, forkNum, blockNum,
+								  mode, strategy);
+	return read_buffer_impl(rel, smgr, smgr_persistence, forkNum, blockNum,
+							mode, strategy, 0);
 }
 
 static pg_always_inline bool
@@ -1608,7 +1815,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 					 BlockNumber blockNum,
 					 int *nblocks,
 					 int flags,
-					 bool allow_forwarding)
+					 bool allow_forwarding, Exp37Batch *trace)
 {
 	int			actual_nblocks = *nblocks;
 	int			maxcombine = 0;
@@ -1640,6 +1847,20 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	for (int i = 0; i < actual_nblocks; ++i)
 	{
 		bool		found;
+
+		if (trace)
+		{
+			if (!trace->ids[i])
+				trace->ids[i] = Exp37BeginRequest(operation->smgr->smgr_rlocator.locator,
+												  operation->forknum, blockNum + i,
+												  operation->persistence, flags, io_context,
+												  GetAccessStrategyBufferCount(operation->strategy),
+												  Exp37RingId(operation->strategy),
+												  trace, i);
+			else
+				Exp37Finish(EXP37_FORWARD, trace->ids[i], 0);
+			trace->active_request = trace->ids[i];
+		}
 
 		if (allow_forwarding && buffers[i] != InvalidBuffer)
 		{
@@ -1687,7 +1908,12 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 										   operation->strategy,
 										   io_object, io_context,
 										   &found);
+			if (trace && trace->ids[i])
+				Exp37Pin(buffers[i], trace->ids[i], true);
 		}
+
+		if (trace)
+			trace->active_request = 0;
 
 		if (found)
 		{
@@ -1857,7 +2083,7 @@ StartReadBuffers(ReadBuffersOperation *operation,
 				 int flags)
 {
 	return StartReadBuffersImpl(operation, buffers, blockNum, nblocks, flags,
-								true /* expect forwarded buffers */ );
+								true /* expect forwarded buffers */, NULL);
 }
 
 /*
@@ -1878,10 +2104,42 @@ StartReadBuffer(ReadBuffersOperation *operation,
 	bool		result;
 
 	result = StartReadBuffersImpl(operation, buffer, blocknum, &nblocks, flags,
-								  false /* single block, no forwarding */ );
+								  false /* single block, no forwarding */, NULL);
 	Assert(nblocks == 1);		/* single block can't be short */
 
 	return result;
+}
+
+bool
+StartReadBuffersTraced(ReadBuffersOperation *operation, Buffer *buffers,
+					   BlockNumber block, int *nblocks, int flags,
+					   bool allow_forwarding, Exp37Batch *trace)
+{
+	bool wait;
+
+	if (!exp37_record_hook)
+		return StartReadBuffersImpl(operation, buffers, block, nblocks, flags,
+									allow_forwarding, NULL);
+	PG_TRY();
+	{
+		wait = StartReadBuffersImpl(operation, buffers, block, nblocks, flags,
+									allow_forwarding, trace);
+	}
+	PG_CATCH();
+	{
+		if (trace->active_request)
+			Exp37Finish(geterrcode() == ERRCODE_QUERY_CANCELED ? EXP37_DISCARD : EXP37_ERROR,
+						trace->active_request, 1);
+		else
+		{
+			uint64 fields[] = {0, 3};
+
+			Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
+		}
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return wait;
 }
 
 /*
@@ -3023,6 +3281,24 @@ ExtendBufferedRelCommon(BufferManagerRelation bmr,
 		first_block = ExtendBufferedRelShared(bmr, fork, strategy, flags,
 											  extend_by, extend_upto,
 											  buffers, &extend_by);
+	if (exp37_record_hook && extend_by > 0)
+	{
+		Exp37Batch origin = {.ordinal = Exp37NewOrdinal(), .length = extend_by};
+
+		for (uint32 i = 0; i < extend_by; ++i)
+		{
+			uint64 request = Exp37BeginRequest(BMR_GET_SMGR(bmr)->smgr_rlocator.locator,
+											   fork, first_block + i, bmr.relpersistence,
+											   256, IOContextForStrategy(strategy),
+											   GetAccessStrategyBufferCount(strategy), Exp37RingId(strategy),
+											   &origin, i);
+
+			if (request)
+				Exp37Pin(buffers[i], request, false);
+			Exp37Finish(EXP37_CONSUME, request, 0);
+		}
+	}
+
 	*extended_by = extend_by;
 
 	TRACE_POSTGRESQL_BUFFER_EXTEND_DONE(fork,
@@ -3442,6 +3718,9 @@ MarkBufferDirty(Buffer buffer)
 			break;
 	}
 
+	Exp37PageEvent(EXP37_DIRTY, BufTagGetRelFileLocator(&bufHdr->tag),
+				   BufTagGetForkNum(&bufHdr->tag), bufHdr->tag.blockNum);
+
 	/*
 	 * If the buffer was not dirty already, do vacuum accounting.
 	 */
@@ -3483,7 +3762,16 @@ ReleaseAndReadBuffer(Buffer buffer,
 			if (bufHdr->tag.blockNum == blockNum &&
 				BufTagMatchesRelFileLocator(&bufHdr->tag, &relation->rd_locator) &&
 				BufTagGetForkNum(&bufHdr->tag) == forkNum)
+			{
+				if (exp37_record_hook)
+				{
+					uint64 request = Exp37BeginRequest(relation->rd_locator, forkNum,
+													   blockNum, relation->rd_rel->relpersistence,
+													   RBM_NORMAL, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+					Exp37Finish(EXP37_CONSUME, request, 0);
+				}
 				return buffer;
+			}
 			UnpinLocalBuffer(buffer);
 		}
 		else
@@ -3493,7 +3781,16 @@ ReleaseAndReadBuffer(Buffer buffer,
 			if (bufHdr->tag.blockNum == blockNum &&
 				BufTagMatchesRelFileLocator(&bufHdr->tag, &relation->rd_locator) &&
 				BufTagGetForkNum(&bufHdr->tag) == forkNum)
+			{
+				if (exp37_record_hook)
+				{
+					uint64 request = Exp37BeginRequest(relation->rd_locator, forkNum,
+													   blockNum, relation->rd_rel->relpersistence,
+													   RBM_NORMAL, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+					Exp37Finish(EXP37_CONSUME, request, 0);
+				}
 				return buffer;
+			}
 			UnpinBuffer(bufHdr);
 		}
 	}
@@ -3715,6 +4012,7 @@ UnpinBuffer(BufferDesc *buf)
 {
 	Buffer		b = BufferDescriptorGetBuffer(buf);
 
+	exp37_unpin(b, CurrentResourceOwner, false);
 	ResourceOwnerForgetBuffer(CurrentResourceOwner, b);
 	UnpinBufferNoOwner(buf);
 }
@@ -4863,6 +5161,8 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	pgstat_count_io_op_time(io_object, io_context,
 							IOOP_WRITE, io_start, 1, BLCKSZ);
 
+	Exp37PageEvent(EXP37_FLUSH, BufTagGetRelFileLocator(&buf->tag),
+				   BufTagGetForkNum(&buf->tag), buf->tag.blockNum);
 	pgBufferUsage.shared_blks_written++;
 
 	/*
@@ -5978,6 +6278,7 @@ IncrBufferRefCount(Buffer buffer)
 		ref->data.refcount++;
 	}
 	ResourceOwnerRememberBuffer(CurrentResourceOwner, buffer);
+	Exp37Pin(buffer, 0, false);
 }
 
 /*
@@ -6096,6 +6397,8 @@ MarkSharedBufferDirtyHint(Buffer buffer, BufferDesc *bufHdr, uint64 lockstate,
 		if (VacuumCostActive)
 			VacuumCostBalance += VacuumCostPageDirty;
 	}
+	Exp37PageEvent(EXP37_HINT, BufTagGetRelFileLocator(&bufHdr->tag),
+				   BufTagGetForkNum(&bufHdr->tag), bufHdr->tag.blockNum);
 }
 
 /*
@@ -8173,7 +8476,10 @@ ResOwnerReleaseBuffer(Datum res)
 		elog(ERROR, "bad buffer ID: %d", buffer);
 
 	if (BufferIsLocal(buffer))
+	{
+		Exp37LocalUnpin(buffer, true);
 		UnpinLocalBufferNoOwner(buffer);
+	}
 	else
 	{
 		PrivateRefCountEntry *ref;
@@ -8195,6 +8501,7 @@ ResOwnerReleaseBuffer(Datum res)
 			BufferLockUnlock(buffer, buf);
 		}
 
+		exp37_unpin(buffer, CurrentResourceOwner, true);
 		UnpinBufferNoOwner(GetBufferDescriptor(buffer - 1));
 	}
 }

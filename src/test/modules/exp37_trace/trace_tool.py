@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""EXP-37 binary reader, semantic validator, exporter, and EXP-25 import."""
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+from dataclasses import dataclass
+import hashlib
+import heapq
+import itertools
+import tempfile
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import sys
+import uuid
+
+HEADER = struct.Struct("<8sHHII16sII")
+FRAME = struct.Struct("<HHIQQI")
+ENDIAN = 0x01020304
+LEGACY_FIELDS = "QIIIBBBB"
+LAYOUTS = {
+    1: ("WINDOW", "44", "phase db"),
+    2: ("CONTEXT", "444", "leader worker db"),
+    3: ("RELATION", "14441444", "action spc db rel fork prior current extra"),
+    4: ("STRATEGY", "814", "ring_id strategy capacity"),
+    5: ("FLOW", "88444418888", "stream cycle node spc db rel present rows loops correlation tuples"),
+    6: ("REQUEST", "4441412148188844",
+        "spc db rel fork block persistence mode strategy ring ring_id scope "
+        "stream cycle ordinal length position"),
+    7: ("CONSUME", "81", "request reason"),
+    8: ("DISCARD", "81", "request reason"),
+    9: ("ERROR", "81", "request reason"),
+    10: ("PIN", "81", "request stream_owned"),
+    11: ("UNPIN", "88", "pin request"),
+    12: ("DIRTY", "44414", "spc db rel fork block"),
+    13: ("HINT", "44414", "spc db rel fork block"),
+    14: ("FLUSH", "44414", "spc db rel fork block"),
+    15: ("SCAN_BEGIN", "88444444411", "stream cycle node spc db rel scan_flags start size direction parallel"),
+    16: ("PROGRESS", "881414", "stream cycle stage block direction detail"),
+    17: ("RESCAN", "88", "stream cycle"),
+    18: ("END", "88", "stream cycle"),
+    19: ("FORWARD", "81", "request reason"),
+    20: ("PREFETCH", "44414", "spc db rel fork block"),
+    21: ("EDGE", "48", "from_producer from_sequence"),
+    22: ("QUERY", "4441", "db transaction parent_context backend_type"),
+    23: ("BITMAP", "44144", "node cycle phase exact_pages lossy_chunks"),
+}
+WIDTH_FORMAT = {"1": "B", "2": "H", "4": "I", "8": "Q"}
+
+TERMINAL = {"CONSUME", "DISCARD", "ERROR"}
+PAGE_FIELDS = ("spc", "db", "rel", "fork", "block")
+
+
+class InvalidTrace(ValueError):
+    """The trace provides insufficient or contradictory evidence."""
+
+
+@dataclass
+class Event:
+    producer: int
+    sequence: int
+    time_ns: int
+    kind: str
+    context: int
+    fields: dict
+
+    @property
+    def key(self):
+        return self.producer, self.sequence
+
+
+def require(condition, reason):
+    if not condition:
+        raise InvalidTrace(reason)
+
+
+def segment(path, capture, producer, ordinal):
+    with path.open("rb") as source:
+        raw = source.read(HEADER.size)
+        require(len(raw) == HEADER.size, f"{path.name}: truncated header")
+        magic, major, minor, marker, size, uid, proc, number = HEADER.unpack(raw)
+        require((magic, major, minor, marker, size) ==
+                (b"PGTRC002", 2, 0, ENDIAN, HEADER.size),
+                f"{path.name}: unsupported segment header")
+        require((uid, proc, number) == (capture.bytes, producer, ordinal),
+                f"{path.name}: unexpected capture, producer, or ordinal")
+        while raw := source.read(FRAME.size):
+            require(len(raw) == FRAME.size, f"{path.name}: truncated frame")
+            kind, flags, length, sequence, ns, context = FRAME.unpack(raw)
+            require(kind in LAYOUTS and flags == 0, f"unsupported event {kind}/{flags}")
+            name, widths, keys = LAYOUTS[kind]
+            keys = keys.split()
+            layout = struct.Struct("<" + "".join(WIDTH_FORMAT[width] for width in widths))
+            field_bytes = layout.size
+            require(length == FRAME.size + field_bytes, f"{name}: invalid frame size")
+            payload = source.read(field_bytes)
+            require(len(payload) == field_bytes, f"{name}: truncated payload")
+            fields = dict(zip(keys, layout.unpack(payload), strict=True))
+            if name == "FLOW":
+                for bit, field in enumerate(("rows", "loops", "correlation", "tuples")):
+                    fields[field] = (struct.unpack("<d", struct.pack("<Q", fields[field]))[0]
+                                     if fields["present"] & (1 << bit) else None)
+                require(all(value is None or math.isfinite(value) for value in
+                            (fields[field] for field in ("rows", "loops", "correlation", "tuples"))),
+                        "nonfinite index estimate")
+            yield Event(producer, sequence, ns, name, context, fields)
+
+
+def read_capture(manifest_path):
+    manifest = json.loads(manifest_path.read_text())
+    require(manifest["format"] == "PGTRC002", "unsupported manifest format")
+    capture = uuid.UUID(manifest["capture_id"])
+    expected = manifest["expected_producers"]
+    require(expected and len(set(expected)) == len(expected), "invalid producer inventory")
+    entries = manifest["segments"]
+    require({item["producer"] for item in entries} == set(expected),
+            "segment or producer missing")
+    require(len({item["file"] for item in entries}) == len(entries), "duplicate segment file")
+    require(len({(item["producer"], item["ordinal"]) for item in entries}) == len(entries),
+            "duplicate segment ordinal")
+    by_producer = defaultdict(list)
+    for item in sorted(entries, key=lambda item: (item["producer"], item["ordinal"])):
+        producer = item["producer"]
+        require(item["sealed"] and not item["overflow"], f"producer {producer} incomplete")
+        name = item["file"]
+        require(Path(name).name == name, "invalid segment filename")
+        path = manifest_path.parent / name
+        with path.open("rb") as source:
+            require(hashlib.file_digest(source, "sha256").hexdigest() == item["sha256"],
+                    f"{name}: checksum differs")
+        require(path.stat().st_size == item["bytes"], f"{name}: byte count differs")
+        events = list(segment(path, capture, producer, item["ordinal"]))
+        require(len(events) == item["events"], f"{name}: record count differs")
+        require(dict(Counter(event.kind for event in events)) == item["counts"],
+                f"{name}: per-type counts differ")
+        by_producer[producer].extend(events)
+    for producer, events in by_producer.items():
+        last = 0
+        for index, event in enumerate(events, 1):
+            require(event.sequence == index and event.time_ns >= last,
+                    f"producer {producer}: invalid local sequence or timestamp")
+            last = event.time_ns
+    for producer in expected:
+        ordinals = sorted(item["ordinal"] for item in entries if item["producer"] == producer)
+        require(ordinals == list(range(len(ordinals))), f"producer {producer}: segment gap")
+    return manifest, by_producer
+
+
+def order_events(by_producer, reverse_ties=False):
+    events = {event.key: event for items in by_producer.values() for event in items}
+    predecessors = dict.fromkeys(events, 0)
+    successors = defaultdict(list)
+    for key, event in events.items():
+        dependencies = set()
+        if event.sequence > 1:
+            dependencies.add((event.producer, event.sequence - 1))
+        if event.kind == "EDGE":
+            dependencies.add((event.fields["from_producer"], event.fields["from_sequence"]))
+        for source in dependencies:
+            require(source in events and source != key, f"{key}: invalid causal edge")
+            if event.kind == "EDGE":
+                require(events[source].time_ns <= event.time_ns,
+                        f"{key}: causal barrier reverses observed time")
+            predecessors[key] += 1
+            successors[source].append(key)
+
+    def order_key(key):
+        event = events[key]
+        producer = -event.producer if reverse_ties else event.producer
+        return event.time_ns, producer, event.sequence, key
+
+    ready = [order_key(key) for key, count in predecessors.items() if count == 0]
+    heapq.heapify(ready)
+    yielded = 0
+    while ready:
+        key = heapq.heappop(ready)[-1]
+        yield events[key]
+        yielded += 1
+        for target in successors[key]:
+            predecessors[target] -= 1
+            if predecessors[target] == 0:
+                heapq.heappush(ready, order_key(target))
+    require(yielded == len(events), "causal cycle")
+
+
+def validate(events, oracle=None):
+    requests = {}
+    origins = set()
+    outcomes = {}
+    pins = {}
+    for event in events:
+        fields = event.fields
+        request = (event.producer, fields.get("request"))
+        if event.kind == "REQUEST":
+            origin = (event.producer, *(fields[k] for k in
+                      ("stream", "cycle", "ordinal", "position")))
+            require(origin not in origins, f"duplicate request origin {origin}")
+            require(fields["ordinal"] > 0 and fields["position"] < fields["length"],
+                    f"{event.key}: invalid request origin")
+            require(fields["fork"] <= 3 and fields["block"] < 0xFFFFFFFF,
+                    f"{event.key}: invalid page identity")
+            origins.add(origin)
+            requests[event.key] = event
+        elif event.kind in TERMINAL:
+            require(request in requests, f"{event.key}: missing request or capture error")
+            require(request not in outcomes, f"{request}: multiple outcomes")
+            outcomes[request] = event
+        elif event.kind == "PIN":
+            require(request in requests, f"{event.key}: pin has no request")
+            require(fields["stream_owned"] in (0, 1), f"{event.key}: invalid pin owner")
+            pins[event.key] = request
+        elif event.kind == "UNPIN":
+            pin = (event.producer, fields["pin"])
+            require(pins.pop(pin, None) == request, f"{event.key}: unmatched pin")
+        elif event.kind == "FORWARD":
+            require(request in requests and request not in outcomes,
+                    f"{event.key}: orphaned or completed forwarded request")
+    require(requests.keys() == outcomes.keys(), "request with no outcome")
+    require(not pins, "unreleased observed pin")
+    if oracle is not None:
+        for record in oracle:
+            proc = record["producer"]
+            match = record.get("filter", {})
+            selected = []
+            for event in events:
+                if event.producer != proc:
+                    continue
+                request_id = event.fields.get("request")
+                source = (requests.get((proc, request_id)) if request_id else event)
+                if source is not None and all(source.fields.get(k) == v for k, v in match.items()):
+                    selected.append(event)
+            actual = [event.fields["block"] for event in selected if event.kind == "REQUEST"]
+            require(actual == record["blocks"], f"producer {proc}: unexpected requests")
+            for kind, count in record["counts"].items():
+                require(sum(event.kind == kind for event in selected) == count,
+                        f"producer {proc}: independently counted {kind} differs")
+    return requests, outcomes
+
+
+def page_generations(events):
+    """Infer only epochs comparable with each request under recorded causality."""
+    local = defaultdict(dict)
+    ancestry = {}
+    lifecycle = defaultdict(list)
+    requests = []
+    for event in events:
+        clock = local[event.producer].copy()
+        if event.kind == "EDGE":
+            source_id = (event.fields["from_producer"], event.fields["from_sequence"])
+            for producer, sequence in ancestry[source_id].items():
+                clock[producer] = max(clock.get(producer, 0), sequence)
+        clock[event.producer] = event.sequence
+        ancestry[event.key] = clock
+        local[event.producer] = clock
+        if event.kind in ("REQUEST", "RELATION"):
+            locator = tuple(event.fields[key] for key in ("spc", "db", "rel"))
+            if event.kind == "RELATION":
+                lifecycle[locator].append(event)
+            else:
+                requests.append((event, locator))
+
+    def before(first, second):
+        return ancestry[second.key].get(first.producer, 0) >= first.sequence
+
+    for request, locator in requests:
+        affected = (
+            event for event in lifecycle[locator]
+            if event.fields["action"] != 4 and
+            event.fields["fork"] in (request.fields["fork"], 255) and
+            (event.fields["action"] != 2 or
+             event.fields["current"] < event.fields["prior"] and
+             request.fields["block"] >= event.fields["current"])
+        )
+        generation = "initial"
+        last = None
+        for event in affected:
+            if before(request, event):
+                continue
+            if not before(event, request) or (last is not None and not before(last, event)):
+                generation = None
+                break
+            last = event
+            generation = (None if event.fields["action"] in (3, 5) else
+                          f"{event.producer}.{event.sequence}")
+        # Local temporary files have a producer-specific namespace.
+        if generation is not None and request.fields["scope"] == 2:
+            generation = f"local.{request.producer}.{generation}"
+        yield request.key, generation
+
+def export(events, outcomes, output):
+    generation = dict(page_generations(events))
+    output.mkdir()
+    with (output / "requests.csv").open("w", newline="") as reqfile, \
+         (output / "outcomes.csv").open("w", newline="") as resultfile:
+        req = csv.writer(reqfile)
+        result = csv.writer(resultfile)
+        req.writerow(("producer", "request", "time_ns", *PAGE_FIELDS, "generation",
+                      "stream", "cycle", "ordinal", "position", "outcome"))
+        result.writerow(("producer", "request", "time_ns", "outcome", "reason"))
+        for event in events:
+            if event.kind == "REQUEST":
+                req.writerow((event.producer, event.sequence, event.time_ns,
+                              *(event.fields[key] for key in PAGE_FIELDS), generation[event.key],
+                              *(event.fields[key] for key in
+                                ("stream", "cycle", "ordinal", "position")),
+                              outcomes[event.key].kind))
+            elif event.kind in TERMINAL:
+                result.writerow((event.producer, event.fields["request"], event.time_ns,
+                                 event.kind, event.fields["reason"]))
+    with (output / "events.jsonl").open("w") as file:
+        for event in events:
+            print(json.dumps(vars(event), separators=(",", ":")), file=file)
+
+
+def legacy_rows(path, layout, source):
+    with path.open("rb") as file:
+        previous = 0
+        ordinal = 0
+        while raw := file.read(layout.size):
+            require(len(raw) == layout.size, f"{path.name}: partial legacy record")
+            ns, db, rel, block, fork, found, strategy, pad = layout.unpack(raw)
+            require(ns >= previous and block < 0xFFFFFFFF and fork <= 3 and
+                    found in (0, 1) and strategy in (0, 1) and pad == 0,
+                    f"{path.name}: invalid legacy fields at record {ordinal}")
+            previous = ns
+            ordinal += 1
+            yield (ns, source, ordinal, db, rel, block, fork, strategy)
+
+
+def import_legacy(descriptor):
+    info = json.loads(descriptor.read_text())
+    require(info["format"] == "EXP-25" and
+            info["commit"] == "62ee5bb754bb77b5955c10b25f09a6ac6b46f7b5" and
+            info["scope"] and info["files"], "missing EXP-25 provenance")
+    require(info["endian"] in ("little", "big"), "legacy byte order required")
+    require(len(set(info["files"])) == len(info["files"]), "duplicate legacy source")
+    layout = struct.Struct(("<" if info["endian"] == "little" else ">") + LEGACY_FIELDS)
+    rows = heapq.merge(*(legacy_rows(descriptor.parent / path, layout, index)
+                         for index, path in enumerate(info["files"], 1)))
+    # Stage stdout until every source has passed validation.
+    with tempfile.TemporaryFile(mode="w+") as staged:
+        writer = csv.writer(staged)
+        writer.writerow(("time_ns", "source", "ordinal", "db", "rel", "block", "fork",
+                         "strategy_present", "order_ambiguous"))
+        groups = itertools.groupby(rows, key=lambda row: row[0])
+        for _, group in groups:
+            tied = list(group)
+            ambiguous = len({row[1] for row in tied}) > 1
+            for row in tied:
+                writer.writerow((*row, int(ambiguous)))
+        staged.seek(0)
+        for line in staged:
+            sys.stdout.write(line)
+    print("EXP-25 descriptive import; generation, tablespace, outcomes, writes, pins and "
+          "capture completeness unknown", file=sys.stderr)
+
+
+def assemble(descriptor, status_path, output):
+    require(not output.exists(), "manifest destination exists")
+    manifest = json.loads(descriptor.read_text())
+    status = json.loads(status_path.read_text())
+    require(manifest.get("coverage") == "development", "capture requires a coverage declaration")
+    capture = uuid.UUID(manifest["capture_id"])
+    require(1 <= status["expected"] <= 16, "invalid expected producer count")
+    expected = list(range(1, status["expected"] + 1))
+    require([entry["id"] for entry in status["producers"]] == expected,
+            "producer inventory differs from declared slots")
+    manifest["expected_producers"] = expected
+    manifest["format"] = "PGTRC002"
+    manifest["segments"] = []
+    manifest["reserved_bytes"] = status["reserved_bytes"]
+    for entry in status["producers"]:
+        producer = entry["id"]
+        require(entry["sealed"] and not entry["overflow"], f"producer {producer} incomplete")
+        path = output.parent / f"producer-{producer}.trace"
+        with path.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        counts = Counter(event.kind for event in segment(path, capture, producer, 0))
+        manifest["segments"].append({
+            "producer": producer, "ordinal": 0, "file": path.name,
+            "sealed": entry["sealed"], "overflow": entry["overflow"],
+            "bytes": entry["bytes"], "events": entry["events"], "counts": dict(counts),
+            "sha256": digest,
+        })
+    with tempfile.NamedTemporaryFile(mode="w", dir=output.parent, delete=False) as staged:
+        json.dump(manifest, staged, indent=2)
+        path = Path(staged.name)
+    try:
+        _, sources = read_capture(path)
+        validate(list(order_events(sources)))
+        os.link(path, output)
+    finally:
+        path.unlink()
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("validate", "export"):
+        command = sub.add_parser(name)
+        command.add_argument("manifest", type=Path)
+        command.add_argument("--oracle", type=Path)
+        command.add_argument("--reverse-ties", action="store_true")
+        if name == "export":
+            command.add_argument("output", type=Path)
+    sub.add_parser("legacy").add_argument("descriptor", type=Path)
+    assembler = sub.add_parser("assemble")
+    assembler.add_argument("descriptor", type=Path)
+    assembler.add_argument("status", type=Path)
+    assembler.add_argument("output", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "legacy":
+            import_legacy(args.descriptor)
+        elif args.command == "assemble":
+            assemble(args.descriptor, args.status, args.output)
+        else:
+            manifest, by_producer = read_capture(args.manifest)
+            events = list(order_events(by_producer, args.reverse_ties))
+            oracle = json.loads(args.oracle.read_text()) if args.oracle else None
+            requests, outcomes = validate(events, oracle)
+            # This reader can audit a partial instrumentation build, never certify it.
+            require(manifest.get("coverage") == "development", "unsupported coverage declaration")
+            if args.command == "export":
+                export(events, outcomes, args.output)
+            print(f"Development capture: {len(events)} events, {len(requests)} requests")
+    except (InvalidTrace, OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"Trace refused: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

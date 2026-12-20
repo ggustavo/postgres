@@ -112,6 +112,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include <limits.h>
 
 #include "access/htup_details.h"
@@ -1756,6 +1758,8 @@ CacheInvalidateSmgr(RelFileLocatorBackend rlocator)
 	/* verify optimization stated above stays valid */
 	StaticAssertDecl(MAX_BACKENDS_BITS <= 23,
 					 "MAX_BACKENDS_BITS is too big for inval.c");
+
+	Exp37RelationEvent(4, rlocator.locator, 255, 0, 0, 0);
 
 	msg.sm.id = SHAREDINVALSMGR_ID;
 	msg.sm.backend_hi = rlocator.backend >> 16;

@@ -15,6 +15,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "access/parallel.h"
 #include "executor/instrument.h"
 #include "pgstat.h"
@@ -865,6 +867,7 @@ void
 UnpinLocalBuffer(Buffer buffer)
 {
 	UnpinLocalBufferNoOwner(buffer);
+	Exp37LocalUnpin(buffer, false);
 	ResourceOwnerForgetBuffer(CurrentResourceOwner, buffer);
 }
 

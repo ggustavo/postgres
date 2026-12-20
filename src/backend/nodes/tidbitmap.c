@@ -1621,3 +1621,10 @@ tbm_iterate(TBMIterator *iterator, TBMIterateResult *tbmres)
 	else
 		return tbm_private_iterate(iterator->i.private_iterator, tbmres);
 }
+
+void
+Exp37BitmapSize(const TIDBitmap *tbm, int *pages, int *chunks)
+{
+	*pages = tbm->npages;
+	*chunks = tbm->nchunks;
+}

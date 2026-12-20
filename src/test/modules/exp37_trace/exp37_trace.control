@@ -1,0 +1,4 @@
+comment = 'Bounded PostgreSQL buffer trace for EXP-37'
+default_version = '1.0'
+module_pathname = '$libdir/exp37_trace'
+relocatable = true

@@ -46,6 +46,7 @@
 #include "executor/instrument_node.h"
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
+#include "storage/exp37_trace.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
@@ -247,6 +248,35 @@ AssertHasSnapshotForToast(Relation rel)
  * ----------------------------------------------------------------
  */
 
+static void
+exp37_heap_progress(HeapScanDesc scan, BlockNumber start, BlockNumber block,
+					unsigned stage, unsigned detail)
+{
+	if (!exp37_record_hook)
+		return;
+	if (!scan->exp37_scan)
+		scan->exp37_scan = Exp37NewOrdinal();
+	if (!scan->exp37_cycle_started)
+	{
+		RelFileLocator locator = scan->rs_base.rs_rd->rd_locator;
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle,
+			scan->rs_base.exp37_node, locator.spcOid, locator.dbOid, locator.relNumber,
+			scan->rs_base.rs_flags, start, scan->rs_nblocks,
+			scan->rs_dir + 1, scan->rs_base.rs_parallel != NULL};
+
+		Exp37Record(EXP37_SCAN_BEGIN, 0, fields, lengthof(fields));
+		scan->exp37_cycle_started = true;
+		if (scan->rs_read_stream)
+			Exp37StreamBind(scan->rs_read_stream, scan->exp37_scan, scan->exp37_cycle);
+	}
+	{
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle, stage,
+			block, scan->rs_dir + 1, detail};
+
+		Exp37Record(EXP37_PROGRESS, 0, fields, lengthof(fields));
+	}
+}
+
 /*
  * Streaming read API callback for parallel sequential scans. Returns the next
  * block the caller wants from the read stream or InvalidBlockNumber when done.
@@ -283,6 +313,11 @@ heap_scan_stream_read_next_parallel(ReadStream *stream,
 																	scan->rs_base.rs_parallel);
 	}
 
+	if (exp37_record_hook)
+		exp37_heap_progress(scan,
+							((ParallelBlockTableScanDesc) scan->rs_base.rs_parallel)->phs_startblock,
+							scan->rs_prefetch_block, 1,
+							scan->rs_parallelworkerdata->phsw_chunk_remaining);
 	return scan->rs_prefetch_block;
 }
 
@@ -308,6 +343,7 @@ heap_scan_stream_read_next_serial(ReadStream *stream,
 														   scan->rs_prefetch_block,
 														   scan->rs_dir);
 
+	exp37_heap_progress(scan, scan->rs_startblock, scan->rs_prefetch_block, 1, 0);
 	return scan->rs_prefetch_block;
 }
 
@@ -331,7 +367,11 @@ bitmapheap_stream_read_next(ReadStream *pgsr, void *private_data,
 
 		/* no more entries in the bitmap */
 		if (!tbm_iterate(&sscan->st.rs_tbmiterator, tbmres))
+		{
+			exp37_heap_progress(hscan, InvalidBlockNumber, InvalidBlockNumber, 3, 0);
 			return InvalidBlockNumber;
+		}
+		exp37_heap_progress(hscan, InvalidBlockNumber, tbmres->blockno, 3, tbmres->lossy);
 
 		/*
 		 * Ignore any claimed entries past what we think is the end of the
@@ -812,7 +852,11 @@ heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 
 	scan->rs_cbuf = read_stream_next_buffer(scan->rs_read_stream, NULL);
 	if (BufferIsValid(scan->rs_cbuf))
+	{
 		scan->rs_cblock = BufferGetBlockNumber(scan->rs_cbuf);
+		if (exp37_record_hook)
+			exp37_heap_progress(scan, scan->rs_startblock, scan->rs_cblock, 2, 0);
+	}
 }
 
 /*
@@ -1343,6 +1387,10 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	else
 		scan->rs_base.rs_key = NULL;
 
+	scan->rs_base.exp37_node = 0;
+	scan->exp37_scan = 0;
+	scan->exp37_cycle = 0;
+	scan->exp37_cycle_started = false;
 	scan->rs_read_stream = NULL;
 	initscan(scan, key, false);
 
@@ -1400,6 +1448,13 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	 * reinitialize scan descriptor
 	 */
 	initscan(scan, key, true);
+	if (exp37_record_hook && scan->exp37_scan)
+	{
+		uint64 fields[] = {scan->exp37_scan, ++scan->exp37_cycle};
+
+		scan->exp37_cycle_started = false;
+		Exp37Record(EXP37_RESCAN, 0, fields, lengthof(fields));
+	}
 }
 
 void

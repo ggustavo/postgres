@@ -43,6 +43,9 @@
 
 #include "postgres.h"
 
+#include "nodes/plannodes.h"
+#include "storage/exp37_trace.h"
+
 #include "access/amapi.h"
 #include "access/relation.h"
 #include "access/reloptions.h"
@@ -365,10 +368,51 @@ index_beginscan_internal(Relation indexRelation,
  * ----------------
  */
 void
+Exp37IndexPlan(IndexScanDesc scan, const Plan *plan)
+{
+	RelFileLocator locator;
+	union { double value; uint64 bits; } rows, loops, correlation, tuples;
+	uint64 fields[11];
+
+	if (!exp37_record_hook || scan->exp37_scan)
+		return;
+	scan->exp37_scan = Exp37NewOrdinal();
+	scan->exp37_cycle = 0;
+	locator = scan->indexRelation->rd_locator;
+	rows.value = plan->plan_rows;
+	loops.value = plan->exp37_loops;
+	correlation.value = plan->exp37_correlation;
+	tuples.value = scan->heapRelation ? scan->heapRelation->rd_rel->reltuples : 0;
+	fields[0] = scan->exp37_scan;
+	fields[1] = scan->exp37_cycle;
+	fields[2] = plan->plan_node_id;
+	fields[3] = locator.spcOid;
+	fields[4] = locator.dbOid;
+	fields[5] = locator.relNumber;
+	fields[6] = 1 | (plan->exp37_cost_known ? 6 : 0) | (scan->heapRelation ? 8 : 0);
+	fields[7] = rows.bits;
+	fields[8] = loops.bits;
+	fields[9] = correlation.bits;
+	fields[10] = tuples.bits;
+	Exp37Record(EXP37_FLOW, 0, fields, lengthof(fields));
+}
+
+void
 index_rescan(IndexScanDesc scan,
 			 ScanKey keys, int nkeys,
 			 ScanKey orderbys, int norderbys)
 {
+	if (exp37_record_hook && scan->exp37_scan)
+	{
+		if (scan->exp37_index_initialized)
+		{
+			uint64 fields[] = {scan->exp37_scan, ++scan->exp37_cycle};
+
+			Exp37Record(EXP37_RESCAN, 0, fields, lengthof(fields));
+		}
+		scan->exp37_index_initialized = true;
+	}
+
 	SCAN_CHECKS;
 	CHECK_SCAN_PROCEDURE(amrescan);
 
@@ -393,6 +437,13 @@ index_rescan(IndexScanDesc scan,
 void
 index_endscan(IndexScanDesc scan)
 {
+	if (exp37_record_hook && scan->exp37_scan)
+	{
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle};
+
+		Exp37Record(EXP37_END, 0, fields, lengthof(fields));
+	}
+
 	SCAN_CHECKS;
 	CHECK_SCAN_PROCEDURE(amendscan);
 
@@ -612,7 +663,27 @@ index_getnext_tid(IndexScanDesc scan, ScanDirection direction)
 	 * scan->xs_recheck and possibly scan->xs_itup/scan->xs_hitup, though we
 	 * pay no attention to those fields here.
 	 */
-	found = scan->indexRelation->rd_indam->amgettuple(scan, direction);
+	if (!exp37_record_hook || !scan->exp37_scan)
+		found = scan->indexRelation->rd_indam->amgettuple(scan, direction);
+	else
+	{
+		uint64 previous = exp37_current_scan;
+		uint64 previous_cycle = exp37_current_cycle;
+
+		scan->exp37_index_initialized = true;
+		exp37_current_scan = scan->exp37_scan;
+		exp37_current_cycle = scan->exp37_cycle;
+		PG_TRY();
+		{
+			found = scan->indexRelation->rd_indam->amgettuple(scan, direction);
+		}
+		PG_FINALLY();
+		{
+			exp37_current_scan = previous;
+			exp37_current_cycle = previous_cycle;
+		}
+		PG_END_TRY();
+	}
 
 	/* Reset kill flag immediately for safety */
 	scan->kill_prior_tuple = false;
@@ -628,6 +699,14 @@ index_getnext_tid(IndexScanDesc scan, ScanDirection direction)
 		return NULL;
 	}
 	Assert(ItemPointerIsValid(&scan->xs_heaptid));
+	if (exp37_record_hook && scan->exp37_scan)
+	{
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle, 4,
+			ItemPointerGetBlockNumber(&scan->xs_heaptid), direction + 1, 0};
+
+		Exp37Record(EXP37_PROGRESS, 0, fields, lengthof(fields));
+	}
+
 
 	pgstat_count_index_tuples(scan->indexRelation, 1);
 

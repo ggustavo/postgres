@@ -32,6 +32,7 @@ struct TableScanInstrumentation;
  */
 typedef struct TableScanDescData
 {
+	int			exp37_node;
 	/* scan parameters */
 	Relation	rs_rd;			/* heap relation descriptor */
 	struct SnapshotData *rs_snapshot;	/* snapshot to see */
@@ -145,6 +146,9 @@ struct IndexScanInstrumentation;
  */
 typedef struct IndexScanDescData
 {
+	uint64		exp37_scan;
+	uint64		exp37_cycle;
+	bool		exp37_index_initialized;
 	/* scan parameters */
 	Relation	heapRelation;	/* heap relation descriptor, or NULL */
 	Relation	indexRelation;	/* index relation descriptor */

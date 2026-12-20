@@ -82,6 +82,9 @@ RelationGetIndexScan(Relation indexRelation, int nkeys, int norderbys)
 	IndexScanDesc scan;
 
 	scan = palloc_object(IndexScanDescData);
+	scan->exp37_scan = 0;
+	scan->exp37_cycle = 0;
+	scan->exp37_index_initialized = false;
 
 	scan->heapRelation = NULL;	/* may be set later */
 	scan->xs_heapfetch = NULL;

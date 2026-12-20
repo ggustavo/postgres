@@ -30,6 +30,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/relscan.h"
@@ -101,6 +103,7 @@ IndexOnlyNext(IndexOnlyScanState *node)
 								   SO_HINT_REL_READ_ONLY : SO_NONE);
 
 		node->ioss_ScanDesc = scandesc;
+		Exp37IndexPlan(scandesc, node->ss.ps.plan);
 
 
 		/* Set it up for index-only scan */
@@ -782,6 +785,8 @@ ExecIndexOnlyScanInitializeDSM(IndexOnlyScanState *node,
 	node->ioss_ScanDesc->xs_want_itup = true;
 	node->ioss_VMBuffer = InvalidBuffer;
 
+	Exp37IndexPlan(node->ioss_ScanDesc, node->ss.ps.plan);
+
 	/*
 	 * If no run-time keys to calculate or they are ready, go ahead and pass
 	 * the scankeys to the index AM.
@@ -830,6 +835,8 @@ ExecIndexOnlyScanInitializeWorker(IndexOnlyScanState *node,
 								 ScanRelIsReadOnly(&node->ss) ?
 								 SO_HINT_REL_READ_ONLY : SO_NONE);
 	node->ioss_ScanDesc->xs_want_itup = true;
+
+	Exp37IndexPlan(node->ioss_ScanDesc, node->ss.ps.plan);
 
 	/*
 	 * If no run-time keys to calculate or they are ready, go ahead and pass

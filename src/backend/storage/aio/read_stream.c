@@ -76,6 +76,7 @@
 #include "miscadmin.h"
 #include "executor/instrument_node.h"
 #include "storage/aio.h"
+#include "storage/exp37_trace.h"
 #include "storage/fd.h"
 #include "storage/smgr.h"
 #include "storage/read_stream.h"
@@ -159,11 +160,67 @@ struct ReadStream
 
 	bool		fast_path;
 
+	/* Observation-only state, independent of the live buffer queue. */
+	uint64	   *trace_ids;
+	uint64		trace_stream;
+	uint64		trace_cycle;
+	Exp37Origin *trace_origins;
+	int			trace_reserved;
+	bool		trace_draining;
+	bool		trace_unavailable;
+	Exp37StreamEvidence *trace_evidence;
+
 	/* Circular queue of buffers. */
 	int16		oldest_buffer_index;	/* Next pinned buffer to return */
 	int16		next_buffer_index;	/* Index of next buffer to pin */
 	Buffer		buffers[FLEXIBLE_ARRAY_MEMBER];
 };
+
+#define EXP37_STREAMS 8
+#define EXP37_QUEUE_IDS 4096
+static uint64 exp37_stream_ids[EXP37_STREAMS][EXP37_QUEUE_IDS];
+static Exp37Origin exp37_stream_origins[EXP37_STREAMS][EXP37_QUEUE_IDS];
+static ReadStream *exp37_stream_users[EXP37_STREAMS];
+
+static void
+trace_stream_prepare(ReadStream *stream)
+{
+	if (!exp37_record_hook || stream->trace_ids || stream->trace_unavailable)
+		return;
+	if (stream->queue_size + stream->io_combine_limit - 1 <= EXP37_QUEUE_IDS)
+	{
+		for (int i = 0; i < EXP37_STREAMS; ++i)
+		{
+			if (exp37_stream_users[i] == NULL)
+			{
+				exp37_stream_users[i] = stream;
+				stream->trace_ids = exp37_stream_ids[i];
+				stream->trace_origins = exp37_stream_origins[i];
+				memset(stream->trace_ids, 0, sizeof(exp37_stream_ids[i]));
+				if (!stream->trace_stream)
+					stream->trace_stream = Exp37NewOrdinal();
+				return;
+			}
+		}
+	}
+
+	/* Mark incomplete coverage outside the request sequence. */
+	{
+		uint64 fields[] = {0, 2};
+
+		Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
+	}
+	stream->trace_unavailable = true;
+}
+
+static void
+trace_stream_finish(ReadStream *stream, uint64 id)
+{
+	if (stream->trace_draining)
+		Exp37Finish(EXP37_DISCARD, id, 1);
+	else
+		Exp37Finish(EXP37_CONSUME, id, 0);
+}
 
 /*
  * Return a pointer to the per-buffer data by index.
@@ -443,11 +500,45 @@ read_stream_start_pending_read(ReadStream *stream)
 	while (stream->initialized_buffers < buffer_index + nblocks)
 		stream->buffers[stream->initialized_buffers++] = InvalidBuffer;
 	requested_nblocks = nblocks;
-	need_wait = StartReadBuffers(&stream->ios[io_index].op,
-								 &stream->buffers[buffer_index],
-								 stream->pending_read_blocknum,
-								 &nblocks,
-								 flags);
+	if (stream->trace_evidence && stream->forwarded_buffers && stream->trace_ids &&
+		!stream->trace_evidence->first_repassed_id)
+		stream->trace_evidence->first_repassed_id = stream->trace_ids[buffer_index];
+
+	trace_stream_prepare(stream);
+	if (stream->trace_ids && exp37_record_hook)
+	{
+		Exp37Batch batch;
+
+		if (stream->trace_reserved < stream->pending_read_nblocks)
+		{
+			uint64 ordinal = Exp37NewOrdinal();
+			int count = stream->pending_read_nblocks - stream->trace_reserved;
+
+			for (int i = 0; i < count; ++i)
+				stream->trace_origins[stream->trace_reserved + i] =
+					(Exp37Origin) {ordinal, count, i};
+			stream->trace_reserved += count;
+		}
+		batch = (Exp37Batch) {
+			.ids = stream->trace_ids + buffer_index,
+			.origins = stream->trace_origins,
+			.stream = stream->trace_stream,
+			.cycle = stream->trace_cycle
+		};
+		need_wait = StartReadBuffersTraced(&stream->ios[io_index].op,
+										 stream->buffers + buffer_index,
+										 stream->pending_read_blocknum,
+										 &nblocks, flags, true, &batch);
+	}
+	else
+	{
+		need_wait = StartReadBuffers(&stream->ios[io_index].op,
+									 &stream->buffers[buffer_index],
+									 stream->pending_read_blocknum,
+									 &nblocks,
+									 flags);
+	}
+
 	stream->pinned_buffers += nblocks;
 
 	/* Remember whether we need to wait before returning this buffer. */
@@ -515,6 +606,13 @@ read_stream_start_pending_read(ReadStream *stream)
 	while (nblocks + forwarded < requested_nblocks &&
 		   stream->buffers[buffer_index + nblocks + forwarded] != InvalidBuffer)
 		forwarded++;
+	if (stream->trace_evidence)
+	{
+		stream->trace_evidence->presented += nblocks + forwarded - stream->forwarded_buffers;
+		stream->trace_evidence->forwarded += forwarded;
+		if (forwarded && stream->trace_ids && !stream->trace_evidence->first_forwarded_id)
+			stream->trace_evidence->first_forwarded_id = stream->trace_ids[buffer_index + nblocks];
+	}
 	stream->forwarded_buffers = forwarded;
 
 	/*
@@ -529,6 +627,9 @@ read_stream_start_pending_read(ReadStream *stream)
 	if (overflow > 0)
 	{
 		Assert(overflow < stream->queue_size);	/* can't overlap */
+		if (stream->trace_ids)
+			memcpy(stream->trace_ids, stream->trace_ids + stream->queue_size,
+				   sizeof(*stream->trace_ids) * overflow);
 		memcpy(&stream->buffers[0],
 			   &stream->buffers[stream->queue_size],
 			   sizeof(stream->buffers[0]) * overflow);
@@ -544,6 +645,12 @@ read_stream_start_pending_read(ReadStream *stream)
 	/* Adjust the pending read to cover the remaining portion, if any. */
 	stream->pending_read_blocknum += nblocks;
 	stream->pending_read_nblocks -= nblocks;
+	if (stream->trace_origins && stream->trace_reserved >= nblocks)
+	{
+		stream->trace_reserved -= nblocks;
+		memmove(stream->trace_origins, stream->trace_origins + nblocks,
+				sizeof(*stream->trace_origins) * stream->trace_reserved);
+	}
 
 	return true;
 }
@@ -1033,6 +1140,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 {
 	Buffer		buffer;
 	int16		oldest_buffer_index;
+	uint64		trace_id = 0;
 
 #ifndef READ_STREAM_DISABLE_FAST_PATH
 
@@ -1061,6 +1169,12 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		Assert((oldest_buffer_index + 1) % stream->queue_size ==
 			   stream->next_buffer_index);
 		buffer = stream->buffers[oldest_buffer_index];
+		if (stream->trace_ids)
+		{
+			trace_id = stream->trace_ids[oldest_buffer_index];
+			stream->trace_ids[oldest_buffer_index] = 0;
+		}
+
 		Assert(buffer != InvalidBuffer);
 
 		/* Choose the next block to pin. */
@@ -1068,6 +1182,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 
 		if (likely(next_blocknum != InvalidBlockNumber))
 		{
+			bool need_wait;
 			int			flags = stream->read_buffers_flags;
 
 			if (stream->advice_enabled)
@@ -1100,13 +1215,32 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 			 * held at the same time, the model used here is that the stream
 			 * holds only one, and the other now belongs to the caller.
 			 */
-			if (likely(!StartReadBuffer(&stream->ios[0].op,
-										&stream->buffers[oldest_buffer_index],
-										next_blocknum,
-										flags)))
+			if (stream->trace_ids && exp37_record_hook)
+			{
+				int count = 1;
+				Exp37Batch batch = {
+					.ids = stream->trace_ids + oldest_buffer_index,
+					.stream = stream->trace_stream,
+					.cycle = stream->trace_cycle,
+					.ordinal = Exp37NewOrdinal(),
+					.length = 1
+				};
+
+				if (stream->trace_evidence)
+					stream->trace_evidence->presented++;
+				need_wait = StartReadBuffersTraced(&stream->ios[0].op,
+												 stream->buffers + oldest_buffer_index,
+												 next_blocknum, &count, flags, false, &batch);
+			}
+			else
+				need_wait = StartReadBuffer(&stream->ios[0].op,
+										   stream->buffers + oldest_buffer_index,
+										   next_blocknum, flags);
+			if (likely(!need_wait))
 			{
 				/* Fast return. */
 				read_stream_count_prefetch(stream);
+				trace_stream_finish(stream, trace_id);
 				return buffer;
 			}
 
@@ -1140,6 +1274,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		}
 
 		stream->fast_path = false;
+		trace_stream_finish(stream, trace_id);
 		return buffer;
 	}
 #endif
@@ -1190,7 +1325,32 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		Assert(stream->ios[io_index].op.buffers ==
 			   &stream->buffers[oldest_buffer_index]);
 
-		needed_wait = WaitReadBuffers(&stream->ios[io_index].op);
+		if (stream->trace_ids && exp37_record_hook)
+		{
+			PG_TRY();
+			{
+				needed_wait = WaitReadBuffers(&stream->ios[io_index].op);
+			}
+			PG_CATCH();
+			{
+				/* ResourceOwner cleanup closes the references on cancellation. */
+				if (geterrcode() != ERRCODE_QUERY_CANCELED)
+				{
+					if (stream->ios[io_index].op.nblocks == 1)
+						Exp37Finish(EXP37_ERROR, stream->trace_ids[oldest_buffer_index], 2);
+					else
+					{
+						uint64 fields[] = {0, 4};
+
+						Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
+					}
+				}
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
+		}
+		else
+			needed_wait = WaitReadBuffers(&stream->ios[io_index].op);
 
 		Assert(stream->ios_in_progress > 0);
 		stream->ios_in_progress--;
@@ -1286,6 +1446,14 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 			stream->seq_until_processed = InvalidBlockNumber;
 	}
 
+	if (stream->trace_ids)
+	{
+		trace_id = stream->trace_ids[oldest_buffer_index];
+		stream->trace_ids[oldest_buffer_index] = 0;
+		if (oldest_buffer_index < stream->io_combine_limit - 1)
+			stream->trace_ids[stream->queue_size + oldest_buffer_index] = 0;
+	}
+
 	/*
 	 * We must zap this queue entry, or else it would appear as a forwarded
 	 * buffer.  If it's potentially in the overflow zone (ie from a
@@ -1365,6 +1533,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 	}
 #endif
 
+	trace_stream_finish(stream, trace_id);
 	return buffer;
 }
 
@@ -1450,6 +1619,7 @@ read_stream_reset(ReadStream *stream)
 	stream->buffered_blocknum = InvalidBlockNumber;
 	stream->fast_path = false;
 
+	stream->trace_draining = true;
 	/* Unpin anything that wasn't consumed. */
 	while ((buffer = read_stream_next_buffer(stream, NULL)) != InvalidBuffer)
 		ReleaseBuffer(buffer);
@@ -1461,6 +1631,13 @@ read_stream_reset(ReadStream *stream)
 	{
 		Assert(stream->forwarded_buffers > 0);
 		stream->forwarded_buffers--;
+		if (stream->trace_ids)
+		{
+			Exp37Finish(EXP37_DISCARD, stream->trace_ids[index], 2);
+			stream->trace_ids[index] = 0;
+			if (index < stream->io_combine_limit - 1)
+				stream->trace_ids[stream->queue_size + index] = 0;
+		}
 		ReleaseBuffer(buffer);
 
 		stream->buffers[index] = InvalidBuffer;
@@ -1474,6 +1651,10 @@ read_stream_reset(ReadStream *stream)
 	Assert(stream->forwarded_buffers == 0);
 	Assert(stream->pinned_buffers == 0);
 	Assert(stream->ios_in_progress == 0);
+
+	stream->trace_draining = false;
+	stream->trace_cycle++;
+	stream->trace_reserved = 0;
 
 	/* Start off assuming data is cached. */
 	stream->readahead_distance = 1;
@@ -1490,5 +1671,49 @@ void
 read_stream_end(ReadStream *stream)
 {
 	read_stream_reset(stream);
+	if (stream->trace_ids)
+	{
+		for (int i = 0; i < EXP37_STREAMS; ++i)
+		{
+			if (exp37_stream_users[i] == stream)
+				exp37_stream_users[i] = NULL;
+		}
+	}
 	pfree(stream);
+}
+
+void
+Exp37StreamDepth(ReadStream *stream, int *queued, int *forwarded)
+{
+	*queued = stream->pinned_buffers;
+	*forwarded = stream->forwarded_buffers;
+}
+
+void
+Exp37StreamSetForwarded(ReadStream *stream, Buffer buffer, uint64 id)
+{
+	if (stream->pinned_buffers || stream->forwarded_buffers ||
+		stream->next_buffer_index != 0 || stream->initialized_buffers != 0)
+		elog(ERROR, "EXP-37 probe requires a fresh stream");
+
+	trace_stream_prepare(stream);
+	stream->initialized_buffers = 1;
+	stream->forwarded_buffers = 1;
+	stream->buffers[0] = buffer;
+	if (stream->trace_ids != NULL)
+		stream->trace_ids[0] = id;
+}
+
+void
+Exp37StreamBind(ReadStream *stream, uint64 scan, uint64 cycle)
+{
+	stream->trace_stream = scan;
+	stream->trace_cycle = cycle;
+}
+
+
+void
+Exp37StreamMeasure(ReadStream *stream, Exp37StreamEvidence *evidence)
+{
+	stream->trace_evidence = evidence;
 }

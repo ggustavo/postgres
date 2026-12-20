@@ -626,6 +626,9 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 */
 	path->indextotalcost = indexTotalCost;
 	path->indexselectivity = indexSelectivity;
+	path->exp37_cost_known = true;
+	path->exp37_loops = loop_count;
+	path->exp37_correlation = indexCorrelation;
 
 	/* all costs for touching index itself included here */
 	startup_cost += indexStartupCost;

@@ -1,0 +1,130 @@
+/* EXP-37 observation interface for the isolated CLOCK derivative. */
+#ifndef EXP37_TRACE_H
+#define EXP37_TRACE_H
+
+#include "storage/block.h"
+#include "storage/buf.h"
+#include "storage/relfilelocator.h"
+
+typedef enum Exp37Kind
+{
+	EXP37_WINDOW = 1,
+	EXP37_CONTEXT,
+	EXP37_RELATION,
+	EXP37_STRATEGY,
+	EXP37_FLOW,
+	EXP37_REQUEST,
+	EXP37_CONSUME,
+	EXP37_DISCARD,
+	EXP37_ERROR,
+	EXP37_PIN,
+	EXP37_UNPIN,
+	EXP37_DIRTY,
+	EXP37_HINT,
+	EXP37_FLUSH,
+	EXP37_SCAN_BEGIN,
+	EXP37_PROGRESS,
+	EXP37_RESCAN,
+	EXP37_END,
+	EXP37_FORWARD,
+	EXP37_PREFETCH,
+	EXP37_EDGE,
+	EXP37_QUERY,
+	EXP37_BITMAP
+} Exp37Kind;
+
+/* The hook serializes integer words explicitly as little-endian u64. */
+typedef uint64 (*Exp37RecordHook) (Exp37Kind kind, uint32 context,
+								  const uint64 *fields, uint8 count);
+extern PGDLLIMPORT Exp37RecordHook exp37_record_hook;
+extern PGDLLIMPORT uint32 exp37_context;
+extern PGDLLIMPORT uint32 exp37_producer;
+extern PGDLLIMPORT uint32 exp37_parent_context;
+
+/* Optional provenance passed by ReadStream for one physical admission. */
+typedef struct Exp37Origin
+{
+	uint64		ordinal;
+	uint32		length;
+	uint32		position;
+} Exp37Origin;
+
+typedef struct Exp37Batch
+{
+	uint64	   *ids;
+	const Exp37Origin *origins;
+	uint64		stream;
+	uint64		cycle;
+	uint64		ordinal;
+	uint32		length;
+	uint32		offset;
+	uint64		active_request;
+} Exp37Batch;
+
+extern uint64 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork,
+							   BlockNumber block, char persistence, unsigned mode,
+							   int strategy, int ring_capacity, uint64 ring_id,
+							   const Exp37Batch *batch, unsigned position);
+extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
+extern void Exp37LocalUnpin(Buffer buffer, bool aborting);
+extern void Exp37Finish(Exp37Kind kind, uint64 request, unsigned reason);
+extern uint64 Exp37NewOrdinal(void);
+struct BufferAccessStrategyData;
+extern uint64 Exp37RingId(struct BufferAccessStrategyData *strategy);
+
+static inline uint64
+Exp37Record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
+{
+	if (exp37_record_hook)
+		return exp37_record_hook(kind, context ? context : exp37_context, fields, count);
+	return 0;
+}
+
+static inline void
+Exp37PageEvent(Exp37Kind kind, RelFileLocator locator, ForkNumber fork,
+			   BlockNumber block)
+{
+	if (exp37_record_hook)
+	{
+		uint64 fields[] = {locator.spcOid, locator.dbOid, locator.relNumber,
+			fork, block};
+
+		Exp37Record(kind, 0, fields, lengthof(fields));
+	}
+}
+
+static inline void
+Exp37RelationEvent(unsigned action, RelFileLocator locator, unsigned fork,
+				   uint32 prior, uint32 current, uint32 extra)
+{
+	if (exp37_record_hook)
+	{
+		uint64 fields[] = {action, locator.spcOid, locator.dbOid, locator.relNumber,
+			fork, prior, current, extra};
+
+		Exp37Record(EXP37_RELATION, 0, fields, lengthof(fields));
+	}
+}
+
+/* Examination helpers for the directed module, isolated from production trees. */
+struct ReadStream;
+struct IndexScanDescData;
+struct Plan;
+extern void Exp37IndexPlan(struct IndexScanDescData *scan, const struct Plan *plan);
+extern void Exp37StreamBind(struct ReadStream *stream, uint64 scan, uint64 cycle);
+extern PGDLLIMPORT uint64 exp37_current_scan;
+extern PGDLLIMPORT uint64 exp37_current_cycle;
+typedef void (*Exp37ParallelJoinHook) (int leader_pid, int worker_number);
+extern PGDLLIMPORT Exp37ParallelJoinHook exp37_parallel_join_hook;
+typedef struct Exp37StreamEvidence
+{
+	int			presented;
+	int			forwarded;
+	uint64		first_forwarded_id;
+	uint64		first_repassed_id;
+} Exp37StreamEvidence;
+extern void Exp37StreamMeasure(struct ReadStream *stream, Exp37StreamEvidence *evidence);
+extern void Exp37StreamDepth(struct ReadStream *stream, int *queued, int *forwarded);
+extern void Exp37StreamSetForwarded(struct ReadStream *stream, Buffer buffer, uint64 id);
+
+#endif

@@ -58,6 +58,9 @@ typedef struct VacuumParams VacuumParams;
 typedef struct HeapScanDescData
 {
 	TableScanDescData rs_base;	/* AM independent part of the descriptor */
+	uint64		exp37_scan;
+	uint64		exp37_cycle;
+	bool		exp37_cycle_started;
 
 	/* state set up at initscan time */
 	BlockNumber rs_nblocks;		/* total number of blocks in rel */

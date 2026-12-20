@@ -37,6 +37,9 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+#include "storage/proc.h"
+
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -304,14 +307,45 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
  *
  * ----------------------------------------------------------------
  */
-void
-ExecutorRun(QueryDesc *queryDesc,
+static void
+executor_run_impl(QueryDesc *queryDesc,
 			ScanDirection direction, uint64 count)
 {
 	if (ExecutorRun_hook)
 		(*ExecutorRun_hook) (queryDesc, direction, count);
 	else
 		standard_ExecutorRun(queryDesc, direction, count);
+}
+
+void
+ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+{
+	if (exp37_record_hook)
+	{
+		EState *estate = queryDesc->estate;
+		uint32 previous = exp37_context;
+
+		if (!estate->es_exp37_context)
+		{
+			uint64 fields[] = {MyDatabaseId, MyProc->vxid.lxid, exp37_parent_context,
+				MyBackendType};
+
+			estate->es_exp37_context = Exp37NewOrdinal();
+			Exp37Record(EXP37_QUERY, estate->es_exp37_context, fields, lengthof(fields));
+		}
+		exp37_context = estate->es_exp37_context;
+		PG_TRY();
+		{
+			executor_run_impl(queryDesc, direction, count);
+		}
+		PG_FINALLY();
+		{
+			exp37_context = previous;
+		}
+		PG_END_TRY();
+	}
+	else
+		executor_run_impl(queryDesc, direction, count);
 }
 
 void

@@ -23,6 +23,9 @@
 
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+#include "storage/proc.h"
+
 #include "executor/execParallel.h"
 #include "executor/executor.h"
 #include "executor/nodeAgg.h"
@@ -79,6 +82,7 @@ typedef struct FixedParallelExecutorState
 	dsa_pointer param_exec;
 	int			eflags;
 	int			jit_flags;
+	uint32		trace_parent_context;
 } FixedParallelExecutorState;
 
 /*
@@ -810,6 +814,7 @@ ExecInitParallelPlan(PlanState *planstate, EState *estate,
 	fpes->param_exec = InvalidDsaPointer;
 	fpes->eflags = estate->es_top_eflags;
 	fpes->jit_flags = estate->es_jit_flags;
+	fpes->trace_parent_context = exp37_context;
 	shm_toc_insert(pcxt->toc, PARALLEL_KEY_EXECUTOR_FIXED, fpes);
 
 	/* Store query string */
@@ -1525,8 +1530,12 @@ ParallelQueryMain(dsm_segment *seg, shm_toc *toc)
 	dsa_area   *area;
 	ParallelWorkerContext pwcxt;
 
+	if (exp37_parallel_join_hook && MyProc->lockGroupLeader)
+		exp37_parallel_join_hook(MyProc->lockGroupLeader->pid, ParallelWorkerNumber);
+
 	/* Get fixed-size state. */
 	fpes = shm_toc_lookup(toc, PARALLEL_KEY_EXECUTOR_FIXED, false);
+	exp37_parent_context = fpes->trace_parent_context;
 
 	/* Set up DestReceiver, SharedExecutorInstrumentation, and QueryDesc. */
 	receiver = ExecParallelGetReceiver(seg, toc);

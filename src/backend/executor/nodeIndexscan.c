@@ -29,6 +29,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "access/nbtree.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
@@ -118,6 +120,7 @@ IndexNext(IndexScanState *node)
 								   SO_HINT_REL_READ_ONLY : SO_NONE);
 
 		node->iss_ScanDesc = scandesc;
+		Exp37IndexPlan(scandesc, node->ss.ps.plan);
 
 		/*
 		 * If no run-time keys to calculate or they are ready, go ahead and
@@ -216,6 +219,7 @@ IndexNextWithReorder(IndexScanState *node)
 								   SO_HINT_REL_READ_ONLY : SO_NONE);
 
 		node->iss_ScanDesc = scandesc;
+		Exp37IndexPlan(scandesc, node->ss.ps.plan);
 
 		/*
 		 * If no run-time keys to calculate or they are ready, go ahead and
@@ -1713,6 +1717,8 @@ ExecIndexScanInitializeDSM(IndexScanState *node,
 								 ScanRelIsReadOnly(&node->ss) ?
 								 SO_HINT_REL_READ_ONLY : SO_NONE);
 
+	Exp37IndexPlan(node->iss_ScanDesc, node->ss.ps.plan);
+
 	/*
 	 * If no run-time keys to calculate or they are ready, go ahead and pass
 	 * the scankeys to the index AM.
@@ -1760,6 +1766,8 @@ ExecIndexScanInitializeWorker(IndexScanState *node,
 								 piscan,
 								 ScanRelIsReadOnly(&node->ss) ?
 								 SO_HINT_REL_READ_ONLY : SO_NONE);
+
+	Exp37IndexPlan(node->iss_ScanDesc, node->ss.ps.plan);
 
 	/*
 	 * If no run-time keys to calculate or they are ready, go ahead and pass

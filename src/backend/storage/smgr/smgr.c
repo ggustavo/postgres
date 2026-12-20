@@ -63,6 +63,8 @@
  */
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "access/xlogutils.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
@@ -482,6 +484,7 @@ smgrcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 {
 	HOLD_INTERRUPTS();
 	smgrsw[reln->smgr_which].smgr_create(reln, forknum, isRedo);
+	Exp37RelationEvent(1, reln->smgr_rlocator.locator, forknum, 0, 0, isRedo);
 	RESUME_INTERRUPTS();
 }
 
@@ -598,7 +601,10 @@ smgrdounlinkall(SMgrRelation *rels, int nrels, bool isRedo)
 		int			which = rels[i]->smgr_which;
 
 		for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
+		{
 			smgrsw[which].smgr_unlink(rlocators[i], forknum, isRedo);
+			Exp37RelationEvent(3, rlocators[i].locator, forknum, 0, 0, isRedo);
+		}
 	}
 
 	pfree(rlocators);
@@ -903,6 +909,8 @@ smgrtruncate(SMgrRelation reln, ForkNumber *forknum, int nforks,
 
 		smgrsw[reln->smgr_which].smgr_truncate(reln, forknum[i],
 											   old_nblocks[i], nblocks[i]);
+		Exp37RelationEvent(2, reln->smgr_rlocator.locator, forknum[i],
+						   old_nblocks[i], nblocks[i], 0);
 
 		/*
 		 * We might as well update the local smgr_cached_nblocks values. The

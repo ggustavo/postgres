@@ -5430,6 +5430,14 @@ copy_generic_path_info(Plan *dest, Path *src)
 	dest->startup_cost = src->startup_cost;
 	dest->total_cost = src->total_cost;
 	dest->plan_rows = src->rows;
+	if (IsA(src, IndexPath))
+	{
+		IndexPath *path = (IndexPath *) src;
+
+		dest->exp37_cost_known = path->exp37_cost_known;
+		dest->exp37_loops = path->exp37_loops;
+		dest->exp37_correlation = path->exp37_correlation;
+	}
 	dest->plan_width = src->pathtarget->width;
 	dest->parallel_aware = src->parallel_aware;
 	dest->parallel_safe = src->parallel_safe;
