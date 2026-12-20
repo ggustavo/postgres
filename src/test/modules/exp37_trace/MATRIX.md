@@ -86,3 +86,100 @@ be chosen.
   with each previous completion, then compute latest final release minus
   common barrier release. Report drain separately. The native timestamps
   alone only bound the work inside each phase.
+
+## C4 executable preparation
+
+Use `c4/setup.sql` once before taking the disposable snapshot. Keep
+`c4/expected.json` alongside the independent SQL outputs. Ranges in
+that file are inclusive. Evaluate every actual plan, obtain native
+participants from the backend and worker PIDs, and map plan-node IDs
+and locators to the scoped events. Retain the analyzed JSON plan from
+the same execution for cases using EXPLAIN ANALYZE. Restore the
+fixture between cases. Planning and capture control SQL must use
+separate phases or sessions and must be excluded from the comparison.
+
+- **Serial wrap.** Seed block 1024 from an unenrolled session and check
+  the returned location. Check that the simple SELECT ran as a Seq Scan
+  and compare the unmodified output order with `expected.json`. The
+  independently checked CTID mapping in setup relates the IDs to blocks.
+  Compare SCAN_BEGIN, each offer and delivery, the 8191 → 0 boundary,
+  and END. A seed alone does not prove the scan used that start.
+- **Parallel ranges.** Use `parallel-seq.sql`. Require a parallel-aware
+  scan, a launched worker, and trace evidence of both participants.
+  RANGE is the actual valid prefix of each reservation of offsets, even
+  if a scan aborts before offering every reserved block. Compare the
+  union to offsets 0–8191 and check offsets do not overlap. Expand each
+  reservation with the physical modulo mapping and compare the block
+  offers and actual deliveries separately per participant. The result
+  for a separate SQL sum control is 33558528.
+- **Index rescan.** Use `index.sql` and require an Index Only Scan with
+  three loops on one node/instance, with the three TID sequences listed.
+  Compare index pages, visibility-map fork requests, and heap fetches
+  independently. A held visibility-map pin can cover several tuples
+  without a new buffer request. Check estimate presence and provenance
+  for each cycle. Run the bare query outside the capture for result
+  rows or compare with the independent key list in the file.
+- **Bitmap serial.** Run `bitmap-rescan.sql`, demanding one Bitmap Heap
+  Scan instance over three outer values 1/2/1. Phases 1, 3 and 4 mark
+  entry, ready bitmap and iterator attachment. Phase 5 closes a cycle
+  after exhaustion. Phase 6 closes it at rescan if still open and phase
+  8 at ordinary shutdown if still open. A new cycle must begin on the
+  same node with a greater cycle number. A bounded executor node can
+  close without exhausting the iterator.
+- **Bitmap parallel.** Run `bitmap.sql` with workers=1 for keys 1 and 2
+  separately. Require a parallel-aware Bitmap Heap Scan with one worker
+  launched. In the diagnostic build attach `wait` to
+  `exp37-bitmap-before-publication` before issuing the query. From the
+  observer, require the publisher at the injection wait and the other
+  participant in the native ParallelBitmapScan wait for that query.
+  Release the publisher with `injection_points_wakeup`, then detach.
+  Compare phase 3 to the follower's EDGE and phase 4, and phase 5 and
+  iterator exhaustion for both participants. Empty means no claimed
+  valid page, even if entry and exhaustion are recorded. If the actual
+  plan is serial or either participant never enters, retain the plan
+  and mark the case inconclusive. Check the sum and row count in a
+  separate SQL control outside the capture.
+- **Cancel pending read.** Start with a cold heap and worker I/O. In a
+  disposable injection build, use the existing
+  `aio-worker-after-reopen` wait point. Verify it paused the worker for
+  this query and the reader has entered the native AIO wait; send
+  `pg_cancel_backend` to this PID and release/detach the injection.
+  Do not assume cancellation occurred on pending I/O from elapsed
+  time. Require SQLSTATE 57014, STREAM_ABORT reason 1 with outstanding
+  I/O, and check that the same connection is usable and returns to its
+  original observation-slot balance. Reconcile REQUEST/terminal and
+  PIN/UNPIN per origin. If the wait, pending state or reference
+  association cannot be proved, record the gap. Bitmap phase 7 is
+  cancellation, phase 9 another failure; neither implies successful
+  executor shutdown. Do not use phase 2 alone as proof of blocking.
+
+## C8 runner
+
+`c8_run.py` uses psycopg 3 and Linux `CLOCK_MONOTONIC` on the database
+host. The disposable server uses the same build, preloaded module,
+configuration and restored fixture in all six periods. Set
+`autovacuum=off` for these isolated periods. Supply a reset executable
+that replaces **only** the designated disposable cluster with the same
+stopped snapshot and starts it cold. The runner checks the local Unix
+socket and port, configuration, locator and changed postmaster start.
+Ensure the reset executable's cluster identity and snapshot are
+verified in the operator runbook. It runs under the caller's already
+held project lock and must not acquire it a second time.
+
+```bash
+python3 c8_run.py NEW_OUTPUT_DIR --reset /absolute/path/to/reset-disposable-cluster \
+    --conninfo 'host=/absolute/path/to/socket port=5432 dbname=postgres'
+python3 matrix_tools.py cost NEW_OUTPUT_DIR/paired.json
+```
+
+Run this only after the independent C review and authorization to
+execute the matrix. The runner releases ten shared client barriers per
+period only after both clients complete the previous 1000 operations.
+It checks both native page lists against the separate expected sequence,
+counts native acquisitions/releases, validates each B trace by producer,
+and refuses overflow, missing evidence or clock/barrier inversion.
+Each `native.json` stores client start/release timestamps, all barrier
+times, duration and drain time, independent of segment export time.
+`paired.json` is produced only after all six periods complete and
+validate. Phase dispatch and result collection remain in the measured
+window in both A and B, as does the per-operation native evidence.

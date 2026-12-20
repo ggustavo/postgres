@@ -61,6 +61,29 @@ static void StoreIndexTuple(IndexOnlyScanState *node, TupleTableSlot *slot,
  *		Retrieve a tuple from the IndexOnlyScan node's index.
  * ----------------------------------------------------------------
  */
+static bool
+exp37_index_only_visible(IndexScanDesc scan, ItemPointer tid, Buffer *vmbuffer)
+{
+	bool visible;
+	uint64 previous_scan = exp37_current_scan;
+	uint64 previous_cycle = exp37_current_cycle;
+
+	exp37_current_scan = scan->exp37_scan;
+	exp37_current_cycle = scan->exp37_cycle;
+	PG_TRY();
+	{
+		visible = VM_ALL_VISIBLE(scan->heapRelation, ItemPointerGetBlockNumber(tid),
+								 vmbuffer);
+	}
+	PG_FINALLY();
+	{
+		exp37_current_scan = previous_scan;
+		exp37_current_cycle = previous_cycle;
+	}
+	PG_END_TRY();
+	return visible;
+}
+
 static TupleTableSlot *
 IndexOnlyNext(IndexOnlyScanState *node)
 {
@@ -165,9 +188,10 @@ IndexOnlyNext(IndexOnlyScanState *node)
 		 * It's worth going through this complexity to avoid needing to lock
 		 * the VM buffer, which could cause significant contention.
 		 */
-		if (!VM_ALL_VISIBLE(scandesc->heapRelation,
-							ItemPointerGetBlockNumber(tid),
-							&node->ioss_VMBuffer))
+		if (!(exp37_record_hook && scandesc->exp37_scan ?
+			  exp37_index_only_visible(scandesc, tid, &node->ioss_VMBuffer) :
+			  VM_ALL_VISIBLE(scandesc->heapRelation, ItemPointerGetBlockNumber(tid),
+							 &node->ioss_VMBuffer)))
 		{
 			/*
 			 * Rats, we have to visit the heap to check visibility.

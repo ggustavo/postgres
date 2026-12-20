@@ -20,3 +20,5 @@ CREATE FUNCTION exp37_trace_mark(phase integer, prior_producer integer DEFAULT 0
 AS 'MODULE_PATHNAME', 'exp37_trace_mark' LANGUAGE C STRICT;
 CREATE FUNCTION exp37_trace_paths(target regclass, temporary_target regclass) RETURNS jsonb
 AS 'MODULE_PATHNAME', 'exp37_trace_paths' LANGUAGE C STRICT;
+CREATE FUNCTION exp37_trace_sync_seed(target regclass, start_block integer) RETURNS integer
+AS 'MODULE_PATHNAME', 'exp37_trace_sync_seed' LANGUAGE C STRICT;

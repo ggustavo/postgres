@@ -288,6 +288,11 @@ heap_scan_stream_read_next_parallel(ReadStream *stream,
 {
 	HeapScanDesc scan = (HeapScanDesc) callback_private_data;
 
+	ParallelBlockTableScanDesc parallel =
+		(ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
+	ParallelBlockTableScanWorker worker = scan->rs_parallelworkerdata;
+	bool new_chunk = !scan->rs_inited || worker->phsw_chunk_remaining == 0;
+
 	Assert(ScanDirectionIsForward(scan->rs_dir));
 	Assert(scan->rs_base.rs_parallel);
 
@@ -318,6 +323,17 @@ heap_scan_stream_read_next_parallel(ReadStream *stream,
 							((ParallelBlockTableScanDesc) scan->rs_base.rs_parallel)->phs_startblock,
 							scan->rs_prefetch_block, 1,
 							scan->rs_parallelworkerdata->phsw_chunk_remaining);
+	if (exp37_record_hook && new_chunk && scan->rs_prefetch_block != InvalidBlockNumber)
+	{
+		BlockNumber total = parallel->phs_numblock == InvalidBlockNumber ?
+			parallel->phs_nblocks : parallel->phs_numblock;
+		uint64 offset = worker->phsw_nallocated;
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle, offset,
+			scan->rs_prefetch_block, Min((uint64) worker->phsw_chunk_size, total - offset),
+			parallel->phs_nblocks};
+
+		Exp37Record(EXP37_RANGE, 0, fields, lengthof(fields));
+	}
 	return scan->rs_prefetch_block;
 }
 
@@ -1447,6 +1463,12 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	/*
 	 * reinitialize scan descriptor
 	 */
+	if (exp37_record_hook && scan->exp37_cycle_started)
+	{
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle};
+
+		Exp37Record(EXP37_END, 0, fields, lengthof(fields));
+	}
 	initscan(scan, key, true);
 	if (exp37_record_hook && scan->exp37_scan)
 	{
@@ -1478,6 +1500,13 @@ heap_endscan(TableScanDesc sscan)
 	 */
 	if (scan->rs_read_stream)
 		read_stream_end(scan->rs_read_stream);
+
+	if (exp37_record_hook && scan->exp37_cycle_started)
+	{
+		uint64 fields[] = {scan->exp37_scan, scan->exp37_cycle};
+
+		Exp37Record(EXP37_END, 0, fields, lengthof(fields));
+	}
 
 	/*
 	 * decrement relation reference count and free scan descriptor storage

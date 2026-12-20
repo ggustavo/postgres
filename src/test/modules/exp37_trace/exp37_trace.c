@@ -3,6 +3,7 @@
 
 #include "fmgr.h"
 #include "access/table.h"
+#include "access/syncscan.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "portability/instr_time.h"
@@ -153,7 +154,9 @@ static const char *const trace_widths[] = {
 	[EXP37_PREFETCH] = "44414",
 	[EXP37_EDGE] = "48",
 	[EXP37_QUERY] = "4441",
-	[EXP37_BITMAP] = "44144"
+	[EXP37_BITMAP] = "44144",
+	[EXP37_RANGE] = "888444",
+	[EXP37_STREAM_ABORT] = "881444"
 };
 
 static uint64
@@ -253,7 +256,7 @@ trace_allocate_slot(void)
 	memcpy(dst, "PGTRC002", 8);
 	dst += 8;
 	write_word(&dst, 2, 2);
-	write_word(&dst, 1, 2);
+	write_word(&dst, 2, 2);
 	write_word(&dst, 0x01020304, 4);
 	write_word(&dst, TRACE_HEADER_BYTES, 4);
 	memcpy(dst, trace->capture_id.data, UUID_LEN);
@@ -459,6 +462,7 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 	int dirty_calls = 0;
 	uint64 start_ns = 0;
 	uint64 last_release_ns = 0;
+	BlockNumber observed[1000];
 
 	trace_admin();
 	dirty = strcmp(pattern, "C1b") == 0;
@@ -484,6 +488,8 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 		if (iterations == 1000 && i == 0)
 			start_ns = trace_now();
 		buffer = ReadBuffer(rel, block);
+		if (iterations == 1000)
+			observed[i] = BufferGetBlockNumber(buffer);
 
 		acquired++;
 		if (dirty && i == 2)
@@ -511,11 +517,20 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 		released++;
 	}
 	table_close(rel, AccessShareLock);
-	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
-									  CStringGetDatum(psprintf(
-										  "{\"calls\":%d,\"pins\":%d,\"unpins\":%d,\"dirty\":%d,"
-										  "\"start_ns\":" UINT64_FORMAT ",\"last_release_ns\":" UINT64_FORMAT "}",
-										  iterations, acquired, released, dirty_calls, start_ns, last_release_ns))));
+	{
+		StringInfoData result;
+
+		initStringInfo(&result);
+		appendStringInfo(&result, "{\"calls\":%d,\"pins\":%d,\"unpins\":%d,\"dirty\":%d,"
+						 "\"start_ns\":" UINT64_FORMAT ",\"last_release_ns\":" UINT64_FORMAT
+						 ",\"blocks\":[",
+						 iterations, acquired, released, dirty_calls, start_ns, last_release_ns);
+		if (iterations == 1000)
+			for (int i = 0; i < iterations; i++)
+				appendStringInfo(&result, "%s%u", i ? "," : "", observed[i]);
+		appendStringInfoString(&result, "]}");
+		PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(result.data)));
+	}
 }
 
 PG_FUNCTION_INFO_V1(exp37_trace_stream);
@@ -722,4 +737,27 @@ exp37_trace_paths(PG_FUNCTION_ARGS)
 										  "{\"fast_hit\":1,\"fallback\":1,\"extended_block\":%u,"
 										  "\"local_reads\":1,\"hint_calls\":2,\"flush_calls\":1}",
 										  extended))));
+}
+
+
+/* Seed the native synchronized scan hint outside the capture window. */
+PG_FUNCTION_INFO_V1(exp37_trace_sync_seed);
+Datum
+exp37_trace_sync_seed(PG_FUNCTION_ARGS)
+{
+	Relation rel;
+	int32 block = PG_GETARG_INT32(1);
+	BlockNumber size;
+
+	trace_admin();
+	if (exp37_record_hook)
+		elog(ERROR, "EXP-37 sync seed requires a backend outside the capture");
+	rel = table_open(PG_GETARG_OID(0), AccessShareLock);
+	size = RelationGetNumberOfBlocks(rel);
+	if (block <= 0 || block >= size)
+		elog(ERROR, "EXP-37 sync seed must be an interior block");
+	ss_report_location(rel, block);
+	block = ss_get_location(rel, size);
+	table_close(rel, AccessShareLock);
+	PG_RETURN_INT32(block);
 }

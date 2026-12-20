@@ -47,6 +47,8 @@ LAYOUTS = {
     21: ("EDGE", "48", "from_producer from_sequence"),
     22: ("QUERY", "4441", "db transaction parent_context backend_type"),
     23: ("BITMAP", "44144", "node cycle phase exact_pages lossy_chunks"),
+    24: ("RANGE", "888444", "stream cycle offset first length relation_blocks"),
+    25: ("STREAM_ABORT", "881444", "stream cycle reason queued forwarded ios"),
 }
 WIDTH_FORMAT = {"1": "B", "2": "H", "4": "I", "8": "Q"}
 
@@ -83,7 +85,7 @@ def segment(path, capture, producer, ordinal):
         require(len(raw) == HEADER.size, f"{path.name}: truncated header")
         magic, major, minor, marker, size, uid, proc, number = HEADER.unpack(raw)
         require((magic, major, minor, marker, size) ==
-                (b"PGTRC002", 2, 1, ENDIAN, HEADER.size),
+                (b"PGTRC002", 2, 2, ENDIAN, HEADER.size),
                 f"{path.name}: unsupported segment header")
         require((uid, proc, number) == (capture.bytes, producer, ordinal),
                 f"{path.name}: unexpected capture, producer, or ordinal")

@@ -30,7 +30,9 @@ typedef enum Exp37Kind
 	EXP37_PREFETCH,
 	EXP37_EDGE,
 	EXP37_QUERY,
-	EXP37_BITMAP
+	EXP37_BITMAP,
+	EXP37_RANGE,
+	EXP37_STREAM_ABORT
 } Exp37Kind;
 
 /* The hook serializes integer words explicitly as little-endian u64. */

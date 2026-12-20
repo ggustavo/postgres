@@ -1864,6 +1864,8 @@ typedef struct BitmapHeapScanState
 	ParallelBitmapHeapState *pstate;
 	SharedBitmapHeapInstrumentation *sinstrument;
 	bool		recheck;
+	uint32		exp37_serial_cycle;
+	bool		exp37_cycle_open;
 } BitmapHeapScanState;
 
 /* ----------------

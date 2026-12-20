@@ -98,3 +98,10 @@ and contains no future outcomes or inferred generation. All three remain
 development output pending the complete attribution and certification
 checks. In particular, client-driven maintenance may still have shared
 demand scope until its call sites are identified.
+
+Wire revision 2.2 adds RANGE and STREAM_ABORT. A RANGE contains logical
+offset, first physical block and valid allocation length along with the
+relation size for modulo expansion. The abort record reports the last
+available native queue/forward/I/O counts at unwinding; native cleanup
+must still be verified independently. Bitmap terminal phases distinguish
+exhaustion, rescan, cancellation and ordinary end, as described in MATRIX.md.

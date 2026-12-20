@@ -36,6 +36,7 @@
 #include "postgres.h"
 
 #include "storage/exp37_trace.h"
+#include "utils/injection_point.h"
 
 #include "access/relscan.h"
 #include "access/tableam.h"
@@ -115,11 +116,21 @@ exp37_bitmap_observe(BitmapHeapScanState *node, unsigned phase, bool has_bitmap)
 	if (has_bitmap)
 		Exp37BitmapSize(node->tbm, &exact, &lossy);
 	fields[0] = node->ss.ps.plan->plan_node_id;
-	fields[1] = node->pstate ? node->pstate->trace_cycle : 0;
+	fields[1] = node->pstate ? node->pstate->trace_cycle : node->exp37_serial_cycle;
 	fields[2] = phase;
 	fields[3] = exact;
 	fields[4] = lossy;
 	return Exp37Record(EXP37_BITMAP, 0, fields, lengthof(fields));
+}
+
+static void
+exp37_bitmap_close(BitmapHeapScanState *node, unsigned phase)
+{
+	if (node->exp37_cycle_open)
+	{
+		exp37_bitmap_observe(node, phase, false);
+		node->exp37_cycle_open = false;
+	}
 }
 
 static void
@@ -129,7 +140,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 	ParallelBitmapHeapState *pstate = node->pstate;
 	dsa_area   *dsa = node->ss.ps.state->es_query_dsa;
 
-	exp37_bitmap_observe(node, 1, false);
+	node->exp37_cycle_open = exp37_bitmap_observe(node, 1, false) != 0;
 
 	if (!pstate)
 	{
@@ -155,6 +166,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 		 */
 		pstate->tbmiterator = tbm_prepare_shared_iterate(node->tbm);
 
+		INJECTION_POINT("exp37-bitmap-before-publication", NULL);
 		pstate->trace_publication = exp37_bitmap_observe(node, 3, true);
 		pstate->trace_producer = pstate->trace_publication ? exp37_producer : 0;
 
@@ -211,7 +223,7 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
  * ----------------------------------------------------------------
  */
 static TupleTableSlot *
-BitmapHeapNext(BitmapHeapScanState *node)
+BitmapHeapNextImpl(BitmapHeapScanState *node)
 {
 	ExprContext *econtext = node->ss.ps.ps_ExprContext;
 	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
@@ -257,6 +269,29 @@ BitmapHeapNext(BitmapHeapScanState *node)
 	 * if we get here it means we are at the end of the scan..
 	 */
 	return ExecClearTuple(slot);
+}
+
+static TupleTableSlot *
+BitmapHeapNext(BitmapHeapScanState *node)
+{
+	TupleTableSlot *slot;
+
+	if (!exp37_record_hook)
+		return BitmapHeapNextImpl(node);
+
+	PG_TRY();
+	{
+		slot = BitmapHeapNextImpl(node);
+		if (TupIsNull(slot))
+			exp37_bitmap_close(node, 5);
+	}
+	PG_CATCH();
+	{
+		exp37_bitmap_close(node, geterrcode() == ERRCODE_QUERY_CANCELED ? 7 : 9);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return slot;
 }
 
 /*
@@ -317,6 +352,10 @@ ExecReScanBitmapHeapScan(BitmapHeapScanState *node)
 
 	TableScanDesc scan = node->ss.ss_currentScanDesc;
 
+	exp37_bitmap_close(node, 6);
+	if (!node->pstate && node->initialized)
+		node->exp37_serial_cycle++;
+
 	if (scan)
 	{
 		/*
@@ -355,6 +394,8 @@ void
 ExecEndBitmapHeapScan(BitmapHeapScanState *node)
 {
 	TableScanDesc scanDesc;
+
+	exp37_bitmap_close(node, 8);
 
 	/*
 	 * When ending a parallel worker, copy the statistics gathered by the

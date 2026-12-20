@@ -1170,8 +1170,8 @@ read_stream_begin_smgr_relation(int flags,
  * runs out of data, InvalidBuffer is returned.  The caller may decide to end
  * the stream early at any time by calling read_stream_end().
  */
-Buffer
-read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
+static Buffer
+read_stream_next_buffer_impl(ReadStream *stream, void **per_buffer_data)
 {
 	Buffer		buffer;
 	int16		oldest_buffer_index;
@@ -1570,6 +1570,34 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 
 	trace_stream_finish(stream, trace_id);
 	return buffer;
+}
+
+Buffer
+read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
+{
+	Buffer result;
+
+	if (!exp37_record_hook)
+		return read_stream_next_buffer_impl(stream, per_buffer_data);
+
+	PG_TRY();
+	{
+		result = read_stream_next_buffer_impl(stream, per_buffer_data);
+	}
+	PG_CATCH();
+	{
+		if (stream->trace_stream != 0)
+		{
+			uint64 fields[] = {stream->trace_stream, stream->trace_cycle,
+				geterrcode() == ERRCODE_QUERY_CANCELED ? 1 : 2,
+				stream->pinned_buffers, stream->forwarded_buffers, stream->ios_in_progress};
+
+			Exp37Record(EXP37_STREAM_ABORT, 0, fields, lengthof(fields));
+		}
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return result;
 }
 
 /*

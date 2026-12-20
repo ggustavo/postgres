@@ -1,0 +1,36 @@
+{
+  "serial": {
+    "rows_in_order": [[1025, 8192], [1, 1024]],
+    "offered_blocks_in_order": [[1024, 8191], [0, 1023]],
+    "delivered_blocks_in_order": [[1024, 8191], [0, 1023]],
+    "direction_code": 2,
+    "end_sentinel": 4294967295
+  },
+  "parallel_seq": {
+    "logical_offsets_exactly_once": [[0, 8191]],
+    "physical_block_formula": "(scan_begin.start + logical_offset) % 8192",
+    "expected_sum": 33558528,
+    "participants": ["leader", "worker"]
+  },
+  "index_rescan": {
+    "outer_values_in_order": [1025, 4097, 1025],
+    "heap_tid_blocks_in_order_by_cycle": [[1024, 1025, 1026], [4096, 4097, 4098], [1024, 1025, 1026]],
+    "index_only_loops": 3,
+    "vm_fork": 2
+  },
+  "bitmap": {
+    "1": {"row_count": 1024, "sum": 524800, "exact_blocks": [[0, 1023]], "lossy": 0},
+    "2": {"row_count": 0, "sum": null, "exact_blocks": [], "lossy": 0},
+    "serial_cycle_keys": [1, 2, 1],
+    "parallel_participants": ["leader", "worker"],
+    "publication_phase": 3,
+    "participant_iterator_phase": 4,
+    "terminal_iterator_stage": 3
+  },
+  "cancel": {
+    "sqlstate": "57014",
+    "termination_reason": 1,
+    "pending_ios_minimum": 1,
+    "balance_slots_delta": 0
+  }
+}
