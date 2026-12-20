@@ -2268,7 +2268,7 @@ StartReadBuffersTraced(ReadBuffersOperation *operation, Buffer *buffers,
 		if (trace->active_request)
 			Exp37Finish(geterrcode() == ERRCODE_QUERY_CANCELED ? EXP37_DISCARD : EXP37_ERROR,
 						trace->active_request, 1);
-		else
+		else if (geterrcode() != ERRCODE_QUERY_CANCELED)
 		{
 			uint64 fields[] = {0, 3};
 
@@ -3513,10 +3513,13 @@ ExtendBufferedRelCommon(BufferManagerRelation bmr,
 		for (uint32 i = 0; i < extend_by; ++i)
 		{
 			bool intermediate = extend_upto != InvalidBlockNumber && first_block + i != extend_upto - 1;
+			bool is_temp = bmr.relpersistence == RELPERSISTENCE_TEMP;
 			uint64 request = Exp37BeginRequest(BMR_GET_SMGR(bmr)->smgr_rlocator,
 											   fork, first_block + i, bmr.relpersistence,
-											   intermediate ? 257 : 256, 0, IOContextForStrategy(strategy),
-											   GetAccessStrategyBufferCount(strategy), Exp37RingId(strategy),
+											   intermediate ? 257 : 256, 0,
+											   is_temp ? IOCONTEXT_NORMAL : IOContextForStrategy(strategy),
+											   is_temp ? 0 : GetAccessStrategyBufferCount(strategy),
+											   is_temp ? 0 : Exp37RingId(strategy),
 											   &origin, i);
 
 			if (request)

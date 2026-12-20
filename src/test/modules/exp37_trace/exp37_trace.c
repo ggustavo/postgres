@@ -294,6 +294,32 @@ static const char *const trace_widths[] = {
 	[EXP37_PIN_DELIVER] = "888"
 };
 
+static bool
+trace_allowed_while_draining(Exp37Kind kind, const uint64 *fields, uint8 count)
+{
+	switch (kind)
+	{
+		case EXP37_CONSUME:
+		case EXP37_DISCARD:
+		case EXP37_ERROR:
+		case EXP37_UNPIN:
+		case EXP37_PIN_DELIVER:
+		case EXP37_AIO_PAGE:
+		case EXP37_STREAM_ABORT:
+		case EXP37_END:
+			return true;
+		case EXP37_BITMAP:
+			/* Closing phases only: 5=EOF, 6=rescan, 7=cancel, 8=end, 9=error. */
+			return count >= 3 && fields[2] >= 5 && fields[2] <= 9;
+		case EXP37_TRANSACTION:
+			/* Closing actions only for a transaction already started before stop. */
+			return exp37_transaction_recorded && count >= 2 &&
+				fields[1] != 1 && fields[1] != 5;
+		default:
+			return false;
+	}
+}
+
 static uint64
 trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 {
@@ -304,11 +330,11 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	char *dst;
 
 	if (producer->overflow || phase < TRACE_OPEN || phase == TRACE_FINALIZED ||
-		(phase == TRACE_DRAINING && kind == EXP37_REQUEST))
+		(phase == TRACE_DRAINING && !trace_allowed_while_draining(kind, fields, count)))
 		return 0;
 
-	if (kind != EXP37_CONTEXT && !exp37_transaction_recorded && exp37_transaction &&
-		GetCurrentTransactionNestLevel() > 0)
+	if (phase == TRACE_OPEN && kind != EXP37_CONTEXT && !exp37_transaction_recorded &&
+		exp37_transaction && GetCurrentTransactionNestLevel() > 0)
 	{
 		uint64 transaction[] = {exp37_transaction, 1, 1, TopSubTransactionId,
 			InvalidSubTransactionId, GetTopTransactionIdIfAny()};
@@ -735,6 +761,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 	uint32 enrolled;
 	uint32 generations;
 	uint32 generation_losses;
+	bool sealed[TRACE_SLOTS] = {false};
 	bool final;
 	uint32 phase;
 
@@ -753,8 +780,12 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 	refused_workers = trace->refused_workers;
 	memcpy(launches, trace->launches, sizeof(launches));
 	final = true;
-	for (uint32 i = 0; i < enrolled; ++i)
-		final = final && pg_atomic_read_u32(&trace->slots[i].sealed);
+	for (uint32 i = 0; i < trace->expected; ++i)
+	{
+		sealed[i] = pg_atomic_read_u32(&trace->slots[i].sealed) != 0;
+		if (i < enrolled)
+			final = final && sealed[i];
+	}
 	for (uint32 i = 0; i < launch_count; ++i)
 		final = final && launches[i].exited;
 	if (final && phase != TRACE_FINALIZED)
@@ -803,16 +834,16 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 	for (uint32 i = 0; i < trace->expected; ++i)
 	{
 		TraceSlot *slot = &trace->slots[i];
-		bool sealed = pg_atomic_read_u32(&slot->sealed) != 0;
+		bool is_sealed = sealed[i];
 
 		if (i > 0)
 			appendStringInfoChar(&buf, ',');
 		appendStringInfo(&buf, "{\"id\":%u,\"sealed\":%s", i + 1,
-						 sealed ? "true" : "false");
+						 is_sealed ? "true" : "false");
 		if (i < enrolled)
 			appendStringInfo(&buf, ",\"pid\":%d,\"launch\":%u,\"joined_ns\":" UINT64_FORMAT,
 							 slot->pid, slot->launch, slot->joined_ns);
-		if (sealed)
+		if (is_sealed)
 		{
 			pg_read_barrier();
 			appendStringInfo(&buf, ",\"proc_number\":%d,\"temp_backend\":%d,\"db\":%u,"
@@ -1086,6 +1117,8 @@ exp37_trace_paths(PG_FUNCTION_ARGS)
 	Buffer buffer;
 	Buffer recent;
 	BlockNumber extended;
+	BlockNumber extended_multi_last;
+	const uint32 extended_multi_blocks = 40;
 
 	trace_admin();
 	rel = table_open(PG_GETARG_OID(0), AccessExclusiveLock);
@@ -1122,6 +1155,12 @@ exp37_trace_paths(PG_FUNCTION_ARGS)
 	buffer = ReadBufferExtended(rel, MAIN_FORKNUM, extended, RBM_ZERO_AND_LOCK, NULL);
 	UnlockReleaseBuffer(buffer);
 
+	/* Exceed RESOWNER_ARRAY_SIZE (32) to exercise hash bind and DISCARD/4. */
+	extended_multi_last = extended + extended_multi_blocks;
+	buffer = ExtendBufferedRelTo(BMR_REL(rel), MAIN_FORKNUM, NULL, 0,
+								 extended_multi_last + 1, RBM_ZERO_AND_LOCK);
+	UnlockReleaseBuffer(buffer);
+
 	buffer = ReadBuffer(local, 0);
 	ReleaseBuffer(buffer);
 	table_close(local, AccessShareLock);
@@ -1129,8 +1168,9 @@ exp37_trace_paths(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
 									  CStringGetDatum(psprintf(
 										  "{\"fast_hit\":1,\"fallback\":1,\"extended_block\":%u,"
+										  "\"extended_multi_blocks\":%u,\"extended_multi_last\":%u,"
 										  "\"local_reads\":1,\"hint_calls\":2,\"flush_calls\":1}",
-										  extended))));
+										  extended, extended_multi_blocks, extended_multi_last))));
 }
 
 

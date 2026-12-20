@@ -159,7 +159,7 @@ def verify_expected_inventory(manifest, status, sources):
     actual = []
     for launch in status["launches"]:
         query = queries[launch["leader"]].get(launch["context"])
-        require(launch["node"] >= 0 and launch["cycle"] >= 0 and query is not None,
+        require(launch["node"] >= 0 and launch["cycle"] >= 1 and query is not None,
                 f"launch {launch['id']} lacks native query/node provenance")
         match = dict(launch, query=query)
         identity = tuple(match[key] for key in keys)
@@ -347,9 +347,10 @@ def aio_dependencies(events):
         require(event.fields["handle_generation"] > 0,
                 f"{event.key}: condition-variable wait published no native AIO reference")
         source = submitted.get(aio_identity(event))
-        require(source is not None and source.producer != event.producer and
-                source.time_ns <= event.time_ns,
-                f"{event.key}: foreign wait has no observed submission")
+        require(source is not None and (
+                    (source.producer != event.producer and source.time_ns <= event.time_ns) or
+                    (source.producer == event.producer and source.sequence < event.sequence)),
+                f"{event.key}: wait has no observed prior submission")
         origin = events.get((source.producer, source.fields["request"]))
         target = events.get((event.producer, event.fields["request"]))
         require(origin is not None and target is not None and origin.kind == target.kind == "REQUEST" and
@@ -452,7 +453,7 @@ def order_events(by_producer, reverse_ties=False):
             dependencies.add((event.producer, event.sequence - 1))
         if event.kind == "EDGE":
             dependencies.add((event.fields["from_producer"], event.fields["from_sequence"]))
-        if key in aio_edges:
+        if key in aio_edges and aio_edges[key][0] != event.producer:
             dependencies.add(aio_edges[key])
         for source in dependencies:
             require(source in events and source != key, f"{key}: invalid causal edge")
@@ -629,14 +630,19 @@ def validate(events, oracle=None):
 
 def page_generations(events):
     """Infer only epochs comparable with each request under recorded causality."""
+    aio_edges = aio_dependencies({event.key: event for event in events})
     local = defaultdict(dict)
     ancestry = {}
     lifecycle = defaultdict(list)
     requests = []
     for event in events:
         clock = local[event.producer].copy()
+        sources = []
         if event.kind == "EDGE":
-            source_id = (event.fields["from_producer"], event.fields["from_sequence"])
+            sources.append((event.fields["from_producer"], event.fields["from_sequence"]))
+        if event.key in aio_edges and aio_edges[event.key][0] != event.producer:
+            sources.append(aio_edges[event.key])
+        for source_id in sources:
             for producer, sequence in ancestry[source_id].items():
                 clock[producer] = max(clock.get(producer, 0), sequence)
         clock[event.producer] = event.sequence

@@ -1560,8 +1560,12 @@ read_stream_next_buffer_impl(ReadStream *stream, void **per_buffer_data)
 		 * it doesn't need code for that.
 		 */
 		if (stream->oldest_buffer_index < stream->io_combine_limit - 1)
+		{
 			stream->buffers[stream->queue_size + stream->oldest_buffer_index] =
 				InvalidBuffer;
+			if (stream->trace_ids)
+				stream->trace_ids[stream->queue_size + stream->oldest_buffer_index] = 0;
+		}
 
 		stream->fast_path = true;
 	}

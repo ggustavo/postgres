@@ -240,6 +240,26 @@ resource_trace_release(ResourceOwner owner, Datum stored, const ResourceOwnerDes
 	}
 }
 
+/*
+ * Hash function for value+kind combination.
+ */
+static inline uint32
+hash_resource_elem(Datum value, const ResourceOwnerDesc *kind)
+{
+	/*
+	 * Most resource kinds store a pointer in 'value', and pointers are unique
+	 * all on their own.  But some resources store plain integers (Files and
+	 * Buffers as of this writing), so we want to incorporate the 'kind' in
+	 * the hash too, otherwise those resources will collide a lot.  But
+	 * because there are only a few resource kinds like that - and only a few
+	 * resource kinds to begin with - we don't need to work too hard to mix
+	 * 'kind' into the hash.  Just add it with hash_combine(), it perturbs the
+	 * result enough for our purposes.
+	 */
+	return hash_combine64(murmurhash64(resource_value(value, kind)),
+						  (uint64) (uintptr_t) kind);
+}
+
 bool
 ResourceOwnerBindBufferTrace(ResourceOwner owner, int32 buffer, unsigned token)
 {
@@ -259,28 +279,34 @@ ResourceOwnerBindBufferTrace(ResourceOwner owner, int32 buffer, unsigned token)
 			return true;
 		}
 	}
-	/* A moved or absent entry cannot be safely guessed in the hash. */
-	return false;
-}
+	/* Bind deterministically in hash only when one unmarked entry matches. */
+	if (owner->nhash > 0)
+	{
+		uint32		mask = owner->capacity - 1;
+		uint32		idx = hash_resource_elem(value, &buffer_resowner_desc) & mask;
+		ResourceElem *match = NULL;
 
-/*
- * Hash function for value+kind combination.
- */
-static inline uint32
-hash_resource_elem(Datum value, const ResourceOwnerDesc *kind)
-{
-	/*
-	 * Most resource kinds store a pointer in 'value', and pointers are unique
-	 * all on their own.  But some resources store plain integers (Files and
-	 * Buffers as of this writing), so we want to incorporate the 'kind' in
-	 * the hash too, otherwise those resources will collide a lot.  But
-	 * because there are only a few resource kinds like that - and only a few
-	 * resource kinds to begin with - we don't need to work too hard to mix
-	 * 'kind' into the hash.  Just add it with hash_combine(), it perturbs the
-	 * result enough for our purposes.
-	 */
-	return hash_combine64(murmurhash64(resource_value(value, kind)),
-						  (uint64) (uintptr_t) kind);
+		for (uint32 i = 0; i < owner->capacity; i++)
+		{
+			ResourceElem *entry = &owner->hash[idx];
+
+			if (entry->kind == &buffer_resowner_desc &&
+				resource_value(entry->item, entry->kind) == value &&
+				entry->item == value)
+			{
+				if (match != NULL)
+					return false;
+				match = entry;
+			}
+			idx = (idx + 1) & mask;
+		}
+		if (match != NULL)
+		{
+			match->item = value ^ ((uint64) token << 32);
+			return true;
+		}
+	}
+	return false;
 }
 
 /*

@@ -1476,9 +1476,6 @@ ParallelWorkerMain(Datum main_arg)
 											  BGWORKER_BYPASS_ALLOWCONN |
 											  BGWORKER_BYPASS_ROLELOGINCHECK);
 
-	if (exp37_launch && exp37_parallel_join_hook)
-		exp37_parallel_join_hook(exp37_launch, fps->parallel_leader_pid, ParallelWorkerNumber);
-
 	/*
 	 * Set the client encoding to the database encoding, since that is what
 	 * the leader will expect.  (We're cheating a bit by not calling
@@ -1559,6 +1556,10 @@ ParallelWorkerMain(Datum main_arg)
 	 */
 	gucspace = shm_toc_lookup(toc, PARALLEL_KEY_GUC, false);
 	RestoreGUCState(gucspace);
+
+	/* Enroll after GUC restore so provenance matches the leader settings. */
+	if (exp37_launch && exp37_parallel_join_hook)
+		exp37_parallel_join_hook(exp37_launch, fps->parallel_leader_pid, ParallelWorkerNumber);
 
 	/*
 	 * Restore current user ID and security context.  No verification happens

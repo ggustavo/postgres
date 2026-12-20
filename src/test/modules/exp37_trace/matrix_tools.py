@@ -75,7 +75,8 @@ def c6_mutations(original, output):
     with recorded.open("ab") as file:
         for number, content in ((6, payload), (7, terminal)):
             file.write(FRAME.pack(number, 0, FRAME.size + len(content), sequence,
-                                  timestamp, request.context))
+                                  timestamp, request.context, request.transaction,
+                                  request.subtransaction))
             file.write(content)
             sequence += 1
     counts = Counter(event.kind for event in originals)

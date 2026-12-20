@@ -35,7 +35,7 @@ at the same time. This branch is for review and functional work.
    order), `role`, `pid`, `db` (OID) and `settings` queried on that
    connection. Each `worker_plan` row carries `leader` (producer ID),
    `query` (one-based QUERY ordinal on that leader), `node` (Gather or
-   Gather Merge plan node ID), `cycle` (zero-based DSM generation),
+   Gather Merge plan node ID), `cycle` (one-based DSM generation),
    `number` (native worker ordinal) and expected `settings`. Use an empty
    worker plan for serial captures. Both use the keys in `SETTINGS`.
    The reader checks these expectations before promotion and on reread.
