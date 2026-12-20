@@ -165,7 +165,7 @@ def period(args, output, mode, baseline, prior_starts):
                 require(producer == index, "unexpected producer ID")
                 pid, db = conn.execute("SELECT pg_backend_pid(), oid FROM pg_database "
                                        "WHERE datname = current_database()").fetchone()
-                settings = {name: query(conn, "SELECT current_setting(%s)", (name,))
+                settings = {name: query(conn, "SELECT setting FROM pg_settings WHERE name = %s", (name,))
                             for name in SETTINGS}
                 inventory[producer] = {"id": producer, "role": f"client-{index}", "pid": pid,
                                        "db": db, "settings": settings}
