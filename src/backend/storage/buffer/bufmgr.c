@@ -709,6 +709,12 @@ GetPrivateRefCount(Buffer buffer)
 	return ref->data.refcount;
 }
 
+int
+Exp37ProbeBufferPins(Buffer buffer)
+{
+	return GetPrivateRefCount(buffer);
+}
+
 /*
  * Release resources used to track the reference count of a buffer which we no
  * longer have pinned and don't want to pin again immediately.

@@ -67,6 +67,7 @@ extern uint64 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork,
 							   const Exp37Batch *batch, unsigned position);
 extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
 extern void Exp37LocalUnpin(Buffer buffer, bool aborting);
+extern int Exp37ProbeBufferPins(Buffer buffer);
 extern void Exp37Finish(Exp37Kind kind, uint64 request, unsigned reason);
 extern uint64 Exp37NewOrdinal(void);
 struct BufferAccessStrategyData;

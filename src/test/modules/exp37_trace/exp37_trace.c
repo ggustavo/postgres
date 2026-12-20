@@ -581,7 +581,7 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 					 evidence.first_forwarded_id, evidence.first_repassed_id);
 	read_stream_reset(stream);
 	Exp37StreamDepth(stream, &queued, &forwarded);
-	if (queued || forwarded || (probe && BufferIsPinned(probe_buffer)))
+	if (queued || forwarded || (probe && Exp37ProbeBufferPins(probe_buffer) > 0))
 		elog(ERROR, "EXP-37 C2 reset left a pin or queue entry");
 	appendStringInfo(&output, ",\"queued_after\":%d,\"forwarded_after\":%d}",
 					 queued, forwarded);
