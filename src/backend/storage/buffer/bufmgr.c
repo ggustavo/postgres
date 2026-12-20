@@ -1720,6 +1720,21 @@ PinBufferForBlock(Relation rel,
  *
  * smgr is required, rel is optional unless using P_NEW.
  */
+static pg_noinline void
+wait_read_buffers_traced(ReadBuffersOperation *operation, volatile bool *attributed_error)
+{
+	PG_TRY();
+	{
+		WaitReadBuffers(operation);
+	}
+	PG_CATCH();
+	{
+		*attributed_error = operation->exp37_attributed_error;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+}
+
 static pg_always_inline Buffer
 read_buffer_impl(Relation rel, SMgrRelation smgr, char smgr_persistence,
 				  ForkNumber forkNum,
@@ -1817,18 +1832,7 @@ read_buffer_impl(Relation rel, SMgrRelation smgr, char smgr_persistence,
 
 		Exp37Pin(buffer, request, false);
 		if (need_wait)
-		{
-			PG_TRY();
-			{
-				WaitReadBuffers(&operation);
-			}
-			PG_CATCH();
-			{
-				*attributed_error = operation.exp37_attributed_error;
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
-		}
+			wait_read_buffers_traced(&operation, attributed_error);
 	}
 	else if (StartReadBuffer(&operation, &buffer, blockNum, flags))
 		WaitReadBuffers(&operation);
