@@ -17,6 +17,8 @@
 
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include <time.h>
 #include <unistd.h>
 
@@ -2267,6 +2269,12 @@ StartTransaction(void)
 	 * done with start processing, set current transaction state to "in
 	 * progress"
 	 */
+	if (exp37_record_hook)
+	{
+		exp37_transaction++;
+		exp37_transaction_recorded = false;
+	}
+
 	s->state = TRANS_INPROGRESS;
 
 	/* Schedule transaction timeout */

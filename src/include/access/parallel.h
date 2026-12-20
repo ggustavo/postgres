@@ -38,6 +38,8 @@ typedef struct ParallelContext
 	int			nworkers;		/* Maximum number of workers to launch */
 	int			nworkers_to_launch; /* Actual number of workers to launch */
 	int			nworkers_launched;
+	int			exp37_node;
+	uint32		exp37_cycle;
 	char	   *library_name;
 	char	   *function_name;
 	ErrorContextCallback *error_context_stack;

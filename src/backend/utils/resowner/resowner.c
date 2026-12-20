@@ -114,6 +114,7 @@ StaticAssertDecl(RESOWNER_HASH_MAX_ITEMS(RESOWNER_HASH_INIT_SIZE) >= RESOWNER_AR
  */
 struct ResourceOwnerData
 {
+	uint64 exp37_id;
 	ResourceOwner parent;		/* NULL if no parent (toplevel owner) */
 	ResourceOwner firstchild;	/* head of linked list of children */
 	ResourceOwner nextchild;	/* next child of same parent */
@@ -228,15 +229,25 @@ resource_value(Datum stored, const ResourceOwnerDesc *kind)
 	return kind == &buffer_resowner_desc ? Int32GetDatum(DatumGetInt32(stored)) : stored;
 }
 
+uint64
+ResourceOwnerTraceId(ResourceOwner owner)
+{
+	if (!owner)
+		return 0;
+	if (!owner->exp37_id)
+		owner->exp37_id = Exp37NewOrdinal();
+	return owner->exp37_id;
+}
+
 static inline void
-resource_trace_release(Datum stored, const ResourceOwnerDesc *kind, bool cleanup)
+resource_trace_release(ResourceOwner owner, Datum stored, const ResourceOwnerDesc *kind, bool cleanup)
 {
 	if (kind == &buffer_resowner_desc && exp37_record_hook)
 	{
 		unsigned token = (stored ^ resource_value(stored, kind)) >> 32;
 
 		if (token)
-			Exp37ReleasePin(token, DatumGetInt32(stored), cleanup);
+			Exp37ReleasePin(token, DatumGetInt32(stored), ResourceOwnerTraceId(owner), cleanup);
 	}
 }
 
@@ -455,7 +466,7 @@ ResourceOwnerReleaseAll(ResourceOwner owner, ResourceReleasePhase phase,
 		else
 			owner->nhash = nitems;
 
-		resource_trace_release(value, kind, true);
+		resource_trace_release(owner, value, kind, true);
 		kind->ReleaseResource(resource_value(value, kind));
 	}
 }
@@ -634,7 +645,7 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 		if (resource_value(owner->arr[i].item, kind) == value &&
 			owner->arr[i].kind == kind)
 		{
-			resource_trace_release(owner->arr[i].item, kind, false);
+			resource_trace_release(owner, owner->arr[i].item, kind, false);
 			owner->arr[i] = owner->arr[owner->narr - 1];
 			owner->narr--;
 
@@ -657,7 +668,7 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 			if (resource_value(owner->hash[idx].item, kind) == value &&
 				owner->hash[idx].kind == kind)
 			{
-				resource_trace_release(owner->hash[idx].item, kind, false);
+				resource_trace_release(owner, owner->hash[idx].item, kind, false);
 				owner->hash[idx].item = (Datum) 0;
 				owner->hash[idx].kind = NULL;
 				owner->nhash--;
@@ -898,7 +909,7 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->narr--;
 			i--;
 
-			resource_trace_release(value, kind, true);
+			resource_trace_release(owner, value, kind, true);
 			kind->ReleaseResource(resource_value(value, kind));
 		}
 	}
@@ -914,7 +925,7 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->hash[i].kind = NULL;
 			owner->nhash--;
 
-			resource_trace_release(value, kind, true);
+			resource_trace_release(owner, value, kind, true);
 			kind->ReleaseResource(resource_value(value, kind));
 		}
 	}

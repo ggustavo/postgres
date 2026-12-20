@@ -18130,6 +18130,7 @@ ATExecSetTableSpace(Oid tableOid, Oid newTableSpace, LOCKMODE lockmode)
 	Relation	rel;
 	Oid			reltoastrelid;
 	RelFileNumber newrelfilenumber;
+	RelFileLocatorBackend oldlocator;
 	RelFileLocator newrlocator;
 	List	   *reltoastidxids = NIL;
 	ListCell   *lc;
@@ -18165,6 +18166,8 @@ ATExecSetTableSpace(Oid tableOid, Oid newTableSpace, LOCKMODE lockmode)
 	newrelfilenumber = GetNewRelFileNumber(newTableSpace, NULL,
 										   rel->rd_rel->relpersistence);
 
+	oldlocator = (RelFileLocatorBackend) {rel->rd_locator, rel->rd_backend};
+
 	/* Open old and new relation */
 	newrlocator = rel->rd_locator;
 	newrlocator.relNumber = newrelfilenumber;
@@ -18193,7 +18196,7 @@ ATExecSetTableSpace(Oid tableOid, Oid newTableSpace, LOCKMODE lockmode)
 
 	InvokeObjectPostAlterHook(RelationRelationId, RelationGetRelid(rel), 0);
 
-	RelationAssumeNewRelfilelocator(rel);
+	RelationAssumeObservedRelfilelocator(rel, oldlocator, newrlocator);
 
 	relation_close(rel, NoLock);
 

@@ -127,6 +127,9 @@ extern Relation RelationBuildLocalRelation(const char *relname,
  */
 extern void RelationSetNewRelfilenumber(Relation relation, char persistence);
 extern void RelationAssumeNewRelfilelocator(Relation relation);
+extern void RelationAssumeObservedRelfilelocator(Relation relation,
+												 RelFileLocatorBackend oldlocator,
+												 RelFileLocator newlocator);
 
 /*
  * Routines for flushing/rebuilding relcache entries in various scenarios

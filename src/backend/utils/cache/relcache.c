@@ -3807,6 +3807,8 @@ RelationBuildLocalRelation(const char *relname,
 }
 
 
+static void RelationAssumeNewRelfilelocatorInternal(Relation relation);
+
 /*
  * RelationSetNewRelfilenumber
  *
@@ -3831,6 +3833,7 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	Form_pg_class classform;
 	MultiXactId minmulti = InvalidMultiXactId;
 	TransactionId freezeXid = InvalidTransactionId;
+	RelFileLocatorBackend oldlocator = {relation->rd_locator, relation->rd_backend};
 	RelFileLocator newrlocator;
 
 	if (!IsBinaryUpgrade)
@@ -4012,7 +4015,7 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	 */
 	CommandCounterIncrement();
 
-	RelationAssumeNewRelfilelocator(relation);
+	RelationAssumeObservedRelfilelocator(relation, oldlocator, newrlocator);
 }
 
 /*
@@ -4029,6 +4032,26 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
  */
 void
 RelationAssumeNewRelfilelocator(Relation relation)
+{
+	/* Other callers need an explicit old/new pair at their own catalog write. */
+	Exp37PhysicalChange(EXP37_PHYSICAL_UNOBSERVED_DDL,
+							(RelFileLocatorBackend) {relation->rd_locator, relation->rd_backend},
+							MAIN_FORKNUM, 0);
+	RelationAssumeNewRelfilelocatorInternal(relation);
+}
+
+void
+RelationAssumeObservedRelfilelocator(Relation relation,
+									 RelFileLocatorBackend oldlocator,
+									 RelFileLocator newlocator)
+{
+	Exp37LocatorSwap(RelationGetRelid(relation), oldlocator,
+					 (RelFileLocatorBackend) {newlocator, relation->rd_backend});
+	RelationAssumeNewRelfilelocatorInternal(relation);
+}
+
+static void
+RelationAssumeNewRelfilelocatorInternal(Relation relation)
 {
 	relation->rd_newRelfilelocatorSubid = GetCurrentSubTransactionId();
 	if (relation->rd_firstRelfilelocatorSubid == InvalidSubTransactionId)

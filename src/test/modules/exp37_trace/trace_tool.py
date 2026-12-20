@@ -18,7 +18,7 @@ import sys
 import uuid
 
 HEADER = struct.Struct("<8sHHII16sII")
-FRAME = struct.Struct("<HHIQQI")
+FRAME = struct.Struct("<HHIQQIQI")
 ENDIAN = 0x01020304
 LEGACY_FIELDS = "QIIIBBBB"
 LAYOUTS = {
@@ -27,32 +27,43 @@ LAYOUTS = {
     3: ("RELATION", "14441444", "action spc db rel fork prior current extra"),
     4: ("STRATEGY", "814", "ring_id strategy capacity"),
     5: ("FLOW", "88444418888", "stream cycle node spc db rel present rows loops correlation tuples"),
-    6: ("REQUEST", "444141241481888448",
+    6: ("REQUEST", "4441412414818884484",
         "spc db rel fork block persistence mode read_flags strategy ring ring_id scope "
-        "stream cycle ordinal length position generation"),
+        "stream cycle ordinal length position generation temp_backend"),
     7: ("CONSUME", "81", "request reason"),
     8: ("DISCARD", "81", "request reason"),
     9: ("ERROR", "81", "request reason"),
-    10: ("PIN", "81", "request stream_owned"),
-    11: ("UNPIN", "88", "pin request"),
-    12: ("DIRTY", "4441481", "spc db rel fork block generation temporary"),
-    13: ("HINT", "4441481", "spc db rel fork block generation temporary"),
-    14: ("FLUSH", "4441481", "spc db rel fork block generation temporary"),
+    10: ("PIN", "818", "request stream_owned owner"),
+    11: ("UNPIN", "888", "pin request owner"),
+    12: ("DIRTY", "4441484", "spc db rel fork block generation temp_backend"),
+    13: ("HINT", "4441484", "spc db rel fork block generation temp_backend"),
+    14: ("FLUSH", "4441484", "spc db rel fork block generation temp_backend"),
     15: ("SCAN_BEGIN", "88444444411", "stream cycle node spc db rel scan_flags start size direction parallel"),
     16: ("PROGRESS", "881414", "stream cycle stage block direction detail"),
     17: ("RESCAN", "88", "stream cycle"),
     18: ("END", "88", "stream cycle"),
     19: ("FORWARD", "88884484", "request stream cycle ordinal length position ring_id block"),
-    20: ("PREFETCH", "4441481", "spc db rel fork block generation temporary"),
+    20: ("PREFETCH", "4441484", "spc db rel fork block generation temp_backend"),
     21: ("EDGE", "48", "from_producer from_sequence"),
     22: ("QUERY", "4441", "db transaction parent_context backend_type"),
     23: ("BITMAP", "44144", "node cycle phase exact_pages lossy_chunks"),
     24: ("RANGE", "888444", "stream cycle offset first length relation_blocks"),
     25: ("STREAM_ABORT", "881444", "stream cycle reason queued forwarded ios"),
     26: ("AIO_PAGE", "8884441", "request attempt handle_generation io_owner handle position status"),
+    27: ("AIO_SUBMIT", "8884444", "request attempt handle_generation io_owner handle position buffer"),
+    28: ("AIO_WAIT", "8844", "request handle_generation handle buffer"),
+    29: ("TRANSACTION", "811444", "transaction action depth subtransaction parent xid"),
+    30: ("LOCATOR_SWAP", "444444444", "oid old_spc old_db old_rel old_backend "
+                                      "new_spc new_db new_rel new_backend"),
+    31: ("STORAGE_DELETE", "44444411", "spc db rel temp_backend nesting scheduled_depth "
+                                        "at_commit selected"),
+    32: ("PIN_DELIVER", "888", "pin request owner"),
 }
 WIDTH_FORMAT = {"1": "B", "2": "H", "4": "I", "8": "Q"}
 
+SETTINGS = ("server_version", "io_method", "io_combine_limit", "effective_io_concurrency",
+            "synchronize_seqscans", "timing_clock_source", "max_parallel_workers",
+            "max_parallel_workers_per_gather")
 TERMINAL = {"CONSUME", "DISCARD", "ERROR"}
 PAGE_FIELDS = ("spc", "db", "rel", "fork", "block")
 
@@ -69,6 +80,8 @@ class Event:
     kind: str
     context: int
     fields: dict
+    transaction: int = 0
+    subtransaction: int = 0
 
     @property
     def key(self):
@@ -86,13 +99,13 @@ def segment(path, capture, producer, ordinal):
         require(len(raw) == HEADER.size, f"{path.name}: truncated header")
         magic, major, minor, marker, size, uid, proc, number = HEADER.unpack(raw)
         require((magic, major, minor, marker, size) ==
-                (b"PGTRC002", 2, 3, ENDIAN, HEADER.size),
+                (b"PGTRC002", 2, 4, ENDIAN, HEADER.size),
                 f"{path.name}: unsupported segment header")
         require((uid, proc, number) == (capture.bytes, producer, ordinal),
                 f"{path.name}: unexpected capture, producer, or ordinal")
         while raw := source.read(FRAME.size):
             require(len(raw) == FRAME.size, f"{path.name}: truncated frame")
-            kind, flags, length, sequence, ns, context = FRAME.unpack(raw)
+            kind, flags, length, sequence, ns, context, transaction, subtransaction = FRAME.unpack(raw)
             require(kind in LAYOUTS and flags == 0, f"unsupported event {kind}/{flags}")
             name, widths, keys = LAYOUTS[kind]
             keys = keys.split()
@@ -109,7 +122,54 @@ def segment(path, capture, producer, ordinal):
                 require(all(value is None or math.isfinite(value) for value in
                             (fields[field] for field in ("rows", "loops", "correlation", "tuples"))),
                         "nonfinite index estimate")
-            yield Event(producer, sequence, ns, name, context, fields)
+            yield Event(producer, sequence, ns, name, context, fields, transaction, subtransaction)
+
+
+def valid_settings(settings):
+    return set(settings) == set(SETTINGS) and all(isinstance(value, str) and value
+                                                   for value in settings.values())
+
+
+def slot_backend(status, producer):
+    return status["producers"][producer - 1]["temp_backend"]
+
+
+def verify_expected_inventory(manifest, status, sources):
+    # The descriptor is written by the driver using control queries and the
+    # directed plan, independently of the exporter and native launch ledger.
+    clients = manifest["clients"]
+    launches = manifest["worker_plan"]
+    slots = status["producers"]
+    count = status["expected_clients"]
+    require([item["id"] for item in clients] == list(range(1, count + 1)),
+            "missing or repeated predeclared client identity")
+    require(len({item["role"] for item in clients}) == count and all(
+        isinstance(item["role"], str) and item["role"] for item in clients),
+        "client roles are missing or repeated")
+    for expected, observed in zip(clients, slots[:count], strict=True):
+        require(all(expected[key] == observed[key] for key in ("pid", "settings", "db")),
+                f"client {observed['id']} differs from its predeclared connection")
+    keys = ("leader", "query", "node", "cycle", "number")
+    planned = {tuple(item[key] for key in keys): item["settings"] for item in launches}
+    require(len(planned) == len(launches) and all(valid_settings(v) for v in planned.values()),
+            "worker launch identities or settings are missing or repeated")
+    queries = {producer: {event.context: ordinal for ordinal, event in enumerate(
+        (event for event in events if event.kind == "QUERY"), 1)}
+        for producer, events in sources.items()}
+    actual = []
+    for launch in status["launches"]:
+        query = queries[launch["leader"]].get(launch["context"])
+        require(launch["node"] >= 0 and launch["cycle"] >= 0 and query is not None,
+                f"launch {launch['id']} lacks native query/node provenance")
+        match = dict(launch, query=query)
+        identity = tuple(match[key] for key in keys)
+        actual.append(identity)
+        require(planned.get(identity) == slots[launch["producer"] - 1]["settings"],
+                f"launch {launch['id']} differs from the declared worker configuration")
+        require(slots[launch["leader"] - 1]["db"] == slots[launch["producer"] - 1]["db"],
+                f"launch {launch['id']} entered the wrong database")
+    require(Counter(planned.keys()) == Counter(actual),
+            "parallel launches differ from predeclared node/cycle/worker identities")
 
 
 def verify_inventory(status, capture):
@@ -127,11 +187,7 @@ def verify_inventory(status, capture):
     require(0 < status["opened_ns"] <= status["stopped_ns"], "invalid capture boundaries")
     require(status["block_size"] > 0 and status["shared_buffers"] > 0 and
             0 < status["reserved_bytes"] <= 256 * 1024 * 1024, "invalid native configuration")
-    settings = ("server_version", "io_method", "io_combine_limit", "effective_io_concurrency",
-                "synchronize_seqscans", "timing_clock_source", "max_parallel_workers",
-                "max_parallel_workers_per_gather")
-    require(all(isinstance(status["coordinator_settings"].get(key), str) and
-                status["coordinator_settings"][key] for key in settings),
+    require(valid_settings(status["coordinator_settings"]),
             "incomplete native coordinator settings")
     slots = status["producers"]
     require([slot["id"] for slot in slots] == list(range(1, count + 1)),
@@ -144,6 +200,14 @@ def verify_inventory(status, capture):
                 f"producer {slot['id']} has nonzero independent resource balances")
         require(0 < slot["joined_ns"] <= slot["sealed_ns"] and slot["pid"] > 0,
                 f"producer {slot['id']} has invalid boundaries or PID")
+    for slot in slots:
+        require(slot["proc_number"] >= 0 and slot["temp_backend"] >= 0 and
+                slot["db"] > 0 and slot["backend_type"] > 0 and slot["session_start"] > 0 and
+                slot["settings_complete"] is True and slot["settings_stable"] is True and
+                valid_settings(slot["settings"]),
+                f"producer {slot['id']} lacks native provenance")
+    require(len({(slot["pid"], slot["session_start"]) for slot in slots}) == count,
+            "session identities are not unique")
     launches = status["launches"]
     require(len(launches) == count - clients, "worker count differs from planned inventory")
     require([item["id"] for item in launches] == list(range(1, len(launches) + 1)),
@@ -163,9 +227,12 @@ def verify_inventory(status, capture):
 
 def capture_dictionary(sources):
     return {
+        "transactions": [{"producer": event.producer, "sequence": event.sequence, **event.fields}
+                         for events in sources.values() for event in events
+                         if event.kind == "TRANSACTION"],
         "queries": [{"producer": event.producer, "context": event.context, **event.fields}
                     for events in sources.values() for event in events if event.kind == "QUERY"],
-        "locators": sorted({tuple(event.fields[key] for key in ("spc", "db", "rel"))
+        "locators": sorted({tuple(event.fields[key] for key in ("spc", "db", "rel", "temp_backend"))
                             for events in sources.values() for event in events
                             if event.kind == "REQUEST"}),
     }
@@ -225,12 +292,18 @@ def read_capture(manifest_path):
             generation = fields["generation"]
             require(1 <= generation < len(status["generations"]) + 2,
                     f"{event.key}: unknown physical generation")
+            backend = fields["temp_backend"]
+            expected_backend = slot_backend(status, producer)
+            if event.kind == "REQUEST":
+                require((backend != 0xffffffff) == (fields["scope"] == 2),
+                        f"{event.key}: temporary scope differs from native locator")
+            require(backend in (0xffffffff, expected_backend),
+                    f"{event.key}: foreign or unidentified temporary backend")
             if generation > 1:
                 epoch = status["generations"][generation - 2]
                 require(epoch["action"] in (1, 2) and fields["block"] >= epoch["first"] and
                         all(fields[key] == epoch[key] for key in PAGE_FIELDS[:-1]) and
-                        epoch["temporary"] == (fields.get("scope") == 2 if
-                                               event.kind == "REQUEST" else bool(fields["temporary"])),
+                        (epoch["proc_number"] & 0xffffffff) == backend,
                         f"{event.key}: physical generation does not cover the page")
         last = 0
         for index, event in enumerate(events, 1):
@@ -243,12 +316,132 @@ def read_capture(manifest_path):
     dictionary = capture_dictionary(by_producer)
     # JSON arrays deserialize as lists.
     dictionary["locators"] = [list(item) for item in dictionary["locators"]]
-    require(manifest["dictionary"] == dictionary, "query or locator dictionary differs")
+    require(manifest["dictionary"] == dictionary, "transaction, query or locator dictionary differs")
+    verify_expected_inventory(manifest, status, by_producer)
+    for producer, events in by_producer.items():
+        for event in events:
+            if event.kind == "AIO_SUBMIT":
+                require(event.fields["io_owner"] == slots[producer - 1]["proc_number"],
+                        f"{event.key}: native AIO owner differs from the producer")
+    validate_transactions(by_producer, status)
     return manifest, by_producer
+
+
+def aio_identity(event):
+    return tuple(event.fields[key] for key in ("handle", "handle_generation", "buffer"))
+
+
+def aio_dependencies(events):
+    submitted = {}
+    for event in events.values():
+        if event.kind != "AIO_SUBMIT":
+            continue
+        identity = aio_identity(event)
+        require(identity not in submitted and event.fields["handle_generation"] > 0,
+                f"{event.key}: duplicate or invalid native AIO position")
+        submitted[identity] = event
+    dependencies = {}
+    for event in events.values():
+        if event.kind != "AIO_WAIT":
+            continue
+        source = submitted.get(aio_identity(event))
+        require(source is not None and source.producer != event.producer and
+                source.time_ns <= event.time_ns,
+                f"{event.key}: foreign wait has no observed submission")
+        origin = events.get((source.producer, source.fields["request"]))
+        target = events.get((event.producer, event.fields["request"]))
+        require(origin is not None and target is not None and origin.kind == target.kind == "REQUEST" and
+                origin.fields["scope"] != 2 and target.fields["scope"] != 2 and
+                all(origin.fields[key] == target.fields[key] for key in (*PAGE_FIELDS, "generation")),
+                f"{event.key}: foreign wait disagrees with the submitted page")
+        dependencies[event.key] = source.key
+    return dependencies
+
+
+def validate_transactions(sources, status):
+    for producer, events in sources.items():
+        transactions = {}
+        swaps = []
+        deletes = defaultdict(set)
+        epochs = defaultdict(set)
+        # Physical registry records the native backend/transaction even when
+        # the operation has no matching logical DDL record.
+        for epoch in status["generations"]:
+            if epoch["producer"] == producer and epoch["fork"] == 0:
+                locator = tuple(epoch[key] for key in ("spc", "db", "rel", "proc_number"))
+                epochs[epoch["transaction"], locator].add(epoch["action"])
+        for event in events:
+            txn = event.transaction
+            fields = event.fields
+            if event.kind == "TRANSACTION":
+                require(txn != 0 and txn == fields["transaction"],
+                        f"{event.key}: transaction event lacks its native ID")
+                action = fields["action"]
+                sub = fields["subtransaction"]
+                if action == 1:
+                    require(txn not in transactions and sub == 1,
+                            f"{event.key}: duplicate transaction root")
+                    transactions[txn] = {1: [0, 0]}
+                    continue
+                tree = transactions.get(txn, {})
+                if action == 5:
+                    parent = fields["parent"]
+                    require(sub not in tree and parent in tree and tree[parent][1] == 0,
+                            f"{event.key}: unknown subtransaction parent")
+                    tree[sub] = [parent, 0]
+                else:
+                    require(action in (2, 3, 4, 6, 7) and sub in tree and tree[sub][1] == 0 and
+                            fields["parent"] == tree[sub][0], f"{event.key}: invalid transaction end")
+                    tree[sub][1] = action
+            elif event.kind in ("LOCATOR_SWAP", "STORAGE_DELETE"):
+                require(event.subtransaction in transactions.get(txn, {}),
+                        f"{event.key}: DDL has no observed transaction and subtransaction")
+                if event.kind == "LOCATOR_SWAP":
+                    swaps.append(event)
+                else:
+                    backend = fields["temp_backend"]
+                    if backend == 0xffffffff:
+                        backend = -1
+                    locator = (fields["spc"], fields["db"], fields["rel"], backend)
+                    tree = transactions[txn]
+                    action = tree[event.subtransaction][1]
+                    require(action in (2, 3, 7) and
+                            fields["selected"] == int(bool(fields["at_commit"]) == (action == 2)),
+                            f"{event.key}: delete decision differs from native xact outcome")
+                    deletes[txn, locator].add((event.subtransaction, fields["at_commit"],
+                                               fields["selected"]))
+        seen = set()
+        for swap in swaps:
+            tree = transactions[swap.transaction]
+            sub = swap.subtransaction
+            disposition = 0
+            while sub:
+                parent, action = tree[sub]
+                if action in (2, 3, 7):
+                    disposition = action
+                    break
+                sub = parent
+            old, new = (tuple(swap.fields[f"{side}_{key}"] for key in ("spc", "db", "rel")) +
+                        (swap.fields[f"{side}_backend"]
+                         if swap.fields[f"{side}_backend"] != 0xffffffff else -1,)
+                        for side in ("old", "new"))
+            key = swap.transaction, swap.fields["oid"]
+            require(key not in seen and old != new and disposition in (2, 3, 7),
+                    f"{swap.key}: ambiguous repeated swap or missing transaction decision")
+            seen.add(key)
+            old_actions = deletes[swap.transaction, old]
+            new_actions = deletes[swap.transaction, new]
+            commit = disposition == 2
+            require((sub, 1, int(commit)) in old_actions and
+                    (sub, 0, int(not commit)) in new_actions and
+                    1 in epochs[swap.transaction, new] and
+                    epochs[swap.transaction, old if commit else new].intersection((3, 4)),
+                    f"{swap.key}: logical swap lacks matching physical creation/removal evidence")
 
 
 def order_events(by_producer, reverse_ties=False):
     events = {event.key: event for items in by_producer.values() for event in items}
+    aio_edges = aio_dependencies(events)
     predecessors = dict.fromkeys(events, 0)
     successors = defaultdict(list)
     for key, event in events.items():
@@ -257,6 +450,8 @@ def order_events(by_producer, reverse_ties=False):
             dependencies.add((event.producer, event.sequence - 1))
         if event.kind == "EDGE":
             dependencies.add((event.fields["from_producer"], event.fields["from_sequence"]))
+        if key in aio_edges:
+            dependencies.add(aio_edges[key])
         for source in dependencies:
             require(source in events and source != key, f"{key}: invalid causal edge")
             if event.kind == "EDGE":
@@ -290,7 +485,9 @@ def validate(events, oracle=None):
     outcomes = {}
     pins = {}
     forwards = defaultdict(list)
+    delivered_pins = set()
     aio_attempts = {}
+    submissions = {}
     aio_positions = set()
     fatal_positions = set()
     current_phase = {}
@@ -321,10 +518,24 @@ def validate(events, oracle=None):
         elif event.kind == "PIN":
             require(request in requests, f"{event.key}: pin has no request")
             require(fields["stream_owned"] in (0, 1), f"{event.key}: invalid pin owner")
-            pins[event.key] = request
+            require(fields["owner"] > 0, f"{event.key}: pin lacks a native owner")
+            pins[event.key] = request, fields["owner"]
+        elif event.kind == "PIN_DELIVER":
+            pin = (event.producer, fields["pin"])
+            require(pins.get(pin) == (request, fields["owner"]) and pin not in delivered_pins and
+                    request not in outcomes, f"{event.key}: invalid native pin delivery")
+            delivered_pins.add(pin)
         elif event.kind == "UNPIN":
             pin = (event.producer, fields["pin"])
-            require(pins.pop(pin, None) == request, f"{event.key}: unmatched pin")
+            require(pins.pop(pin, None) == (request, fields["owner"]), f"{event.key}: unmatched pin")
+        elif event.kind in ("AIO_SUBMIT", "AIO_WAIT"):
+            require(request in requests and request not in outcomes,
+                    f"{event.key}: AIO refers to a missing or closed request")
+            if event.kind == "AIO_SUBMIT":
+                identity = (event.producer, fields["attempt"], fields["position"])
+                require(fields["attempt"] > 0 and identity not in submissions,
+                        f"{event.key}: invalid or repeated submitted position")
+                submissions[identity] = event
         elif event.kind == "AIO_PAGE":
             require(request in requests and request not in outcomes and
                     fields["attempt"] > 0 and fields["handle_generation"] > 0 and
@@ -335,6 +546,10 @@ def validate(events, oracle=None):
             require(aio_attempts.setdefault(attempt, physical) == physical,
                     f"{event.key}: one attempt names different native handles")
             position = attempt + (fields["position"],)
+            submitted = submissions.get(position)
+            require(submitted is not None and all(fields[k] == submitted.fields[k] for k in
+                    ("request", "io_owner", "handle", "handle_generation")),
+                    f"{event.key}: completion differs from submitted position")
             require(position not in aio_positions, f"{event.key}: duplicate AIO position")
             aio_positions.add(position)
             if fields["status"] in (4, 5):
@@ -346,7 +561,13 @@ def validate(events, oracle=None):
                         ("stream", "cycle", "ordinal", "length", "position", "ring_id", "block")),
                     f"{event.key}: repass context differs from original request")
             forwards[request].append(event)
+    require(all(event.kind != "DISCARD" or event.fields["reason"] != 4 or
+                requests[key].fields["mode"] == 257 for key, event in outcomes.items()),
+            "intermediate extension discard is unrelated to extension")
     require(requests.keys() == outcomes.keys(), "request with no outcome")
+    require(all(outcomes[key].kind == "DISCARD" and outcomes[key].fields["reason"] == 4
+                for key, request in requests.items() if request.fields["mode"] == 257),
+            "an internal extension buffer was presented as delivered")
     require(not pins, "unreleased observed pin")
     require(all(outcomes[key].kind == "ERROR" and outcomes[key].fields["reason"] == 2
                 for key in fatal_positions), "fatal AIO position has no matching error")
@@ -432,7 +653,7 @@ def page_generations(events):
     for request, locator in requests:
         affected = (
             event for event in lifecycle[locator]
-            if event.fields["action"] not in (4, 6, 7) and
+            if request.fields["scope"] != 2 and event.fields["action"] not in (4, 6, 7) and
             event.fields["fork"] in (request.fields["fork"], 255) and
             (event.fields["action"] != 2 or
              event.fields["current"] < event.fields["prior"] and
@@ -456,7 +677,7 @@ def page_generations(events):
                           f"{event.producer}.{event.sequence}")
         # Local temporary files have a producer-specific namespace.
         if generation is not None and request.fields["scope"] == 2:
-            generation = f"local.{request.producer}.{generation}"
+            generation = f"local.{request.fields['temp_backend']}.{generation}"
         yield request.key, (generation, incomparable)
 
 def export(events, outcomes, output):
@@ -472,7 +693,8 @@ def export(events, outcomes, output):
         for event in events:
             if event.kind == "REQUEST":
                 native = event.fields["generation"]
-                identity = f"local.{event.producer}.{native}" if event.fields["scope"] == 2 else native
+                identity = (f"local.{event.fields['temp_backend']}.{native}"
+                            if event.fields["scope"] == 2 else native)
                 req.writerow((event.producer, event.sequence, event.time_ns,
                               *(event.fields[key] for key in PAGE_FIELDS), identity, event.fields["scope"],
                               *(event.fields[key] for key in
@@ -486,7 +708,8 @@ def export(events, outcomes, output):
         demand.writerow(("producer", "request", "time_ns", *PAGE_FIELDS,
                          "scope", "stream", "cycle", "ordinal", "position"))
         for event in events:
-            if event.kind == "REQUEST" and event.fields["scope"] == 1:
+            if (event.kind == "REQUEST" and event.fields["scope"] == 1 and
+                    event.fields["mode"] != 257):
                 demand.writerow((event.producer, event.sequence, event.time_ns,
                                  *(event.fields[key] for key in PAGE_FIELDS),
                                  *(event.fields[key] for key in

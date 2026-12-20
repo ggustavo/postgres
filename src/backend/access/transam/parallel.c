@@ -190,6 +190,7 @@ CreateParallelContext(const char *library_name, const char *function_name,
 
 	/* Initialize a new ParallelContext. */
 	pcxt = palloc0_object(ParallelContext);
+	pcxt->exp37_node = -1;
 	pcxt->subid = GetCurrentSubTransactionId();
 	pcxt->nworkers = nworkers;
 	pcxt->nworkers_to_launch = nworkers;
@@ -596,6 +597,8 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 	BecomeLockGroupLeader();
 
 	/* If we do have workers, we'd better have a DSM segment. */
+	pcxt->exp37_cycle++;
+
 	Assert(pcxt->seg != NULL);
 
 	/* We might be running in a short-lived memory context. */
@@ -626,7 +629,7 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 	 */
 	for (i = 0; i < pcxt->nworkers_to_launch; ++i)
 	{
-		uint32 launch = exp37_parallel_reserve_hook ? exp37_parallel_reserve_hook(i) : 0;
+		uint32 launch = exp37_parallel_reserve_hook ? exp37_parallel_reserve_hook(i, pcxt->exp37_node, pcxt->exp37_cycle) : 0;
 
 		pcxt->worker[i].exp37_launch = launch;
 		memcpy(worker.bgw_extra + sizeof(int), &launch, sizeof(launch));

@@ -242,12 +242,15 @@ trace_stream_prepare(ReadStream *stream)
 }
 
 static void
-trace_stream_finish(ReadStream *stream, uint64 id)
+trace_stream_finish(ReadStream *stream, Buffer buffer, uint64 id)
 {
 	if (stream->trace_draining)
 		Exp37Finish(EXP37_DISCARD, id, 1);
 	else
+	{
+		Exp37DeliverPin(buffer, id);
 		Exp37Finish(EXP37_CONSUME, id, 0);
+	}
 }
 
 /*
@@ -1275,7 +1278,7 @@ read_stream_next_buffer_impl(ReadStream *stream, void **per_buffer_data)
 			{
 				/* Fast return. */
 				read_stream_count_prefetch(stream);
-				trace_stream_finish(stream, trace_id);
+				trace_stream_finish(stream, buffer, trace_id);
 				return buffer;
 			}
 
@@ -1309,7 +1312,7 @@ read_stream_next_buffer_impl(ReadStream *stream, void **per_buffer_data)
 		}
 
 		stream->fast_path = false;
-		trace_stream_finish(stream, trace_id);
+		trace_stream_finish(stream, buffer, trace_id);
 		return buffer;
 	}
 #endif
@@ -1564,7 +1567,7 @@ read_stream_next_buffer_impl(ReadStream *stream, void **per_buffer_data)
 	}
 #endif
 
-	trace_stream_finish(stream, trace_id);
+	trace_stream_finish(stream, buffer, trace_id);
 	return buffer;
 }
 

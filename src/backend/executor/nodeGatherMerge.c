@@ -220,6 +220,7 @@ ExecGatherMerge(PlanState *pstate)
 
 			/* Try to launch workers. */
 			pcxt = node->pei->pcxt;
+			pcxt->exp37_node = node->ps.plan->plan_node_id;
 			LaunchParallelWorkers(pcxt);
 			/* We save # workers launched for the benefit of EXPLAIN */
 			node->nworkers_launched = pcxt->nworkers_launched;

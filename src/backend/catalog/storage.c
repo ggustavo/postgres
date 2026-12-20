@@ -698,6 +698,15 @@ smgrDoPendingDeletes(bool isCommit)
 				prev->next = next;
 			else
 				pendingDeletes = next;
+			if (exp37_record_hook)
+			{
+				uint64 fields[] = {pending->rlocator.spcOid, pending->rlocator.dbOid,
+					pending->rlocator.relNumber, (uint32) pending->procNumber,
+					nestLevel, pending->nestLevel, pending->atCommit,
+					pending->atCommit == isCommit};
+
+				Exp37Record(EXP37_STORAGE_DELETE, 0, fields, lengthof(fields));
+			}
 			/* do deletion if called for */
 			if (pending->atCommit == isCommit)
 			{

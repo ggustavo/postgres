@@ -15,7 +15,7 @@ import uuid
 
 import psycopg
 
-from trace_tool import assemble, order_events, read_capture, require, validate
+from trace_tool import SETTINGS, assemble, order_events, read_capture, require, validate
 
 ORDERS = ("AB", "BA", "AB")
 PARTICIPANTS = 2
@@ -112,7 +112,7 @@ def check_samples(starts, samples):
     return previous
 
 
-def dump_capture(conn, output, capture, target, locator, samples, inventory):
+def dump_capture(conn, output, locator, samples, inventory):
     status = query(conn, "SELECT exp37_trace_status()")
     status_path = output / "status.json"
     status_path.write_text(json.dumps(status, indent=2))
@@ -121,15 +121,13 @@ def dump_capture(conn, output, capture, target, locator, samples, inventory):
     for slot in status["producers"]:
         require(slot["sealed"] and not slot["overflow"], "C8 producer is incomplete")
         producer = slot["id"]
-        require(slot["pid"] == inventory[producer], "C8 server backend differs from enrollment")
+        require(slot["pid"] == inventory[producer]["pid"], "C8 server backend differs from enrollment")
         with (output / f"producer-{producer}.trace").open("xb") as file:
             for offset in range(0, slot["bytes"], 65536):
                 chunk = query(conn, "SELECT exp37_trace_segment(%s, %s, 65536)", (producer, offset))
                 require(len(chunk) == min(65536, slot["bytes"] - offset), "short segment chunk")
                 file.write(chunk)
     descriptor = output / "descriptor.json"
-    descriptor.write_text(json.dumps({"capture_id": str(capture), "case": "C8",
-                                     "target": target, "coverage": "development"}, indent=2))
     manifest = output / "manifest.json"
     assemble(descriptor, status_path, manifest)
     _, producers = read_capture(manifest)
@@ -165,7 +163,17 @@ def period(args, output, mode, baseline, prior_starts):
             for index, conn in enumerate(clients, 1):
                 producer = query(conn, "SELECT exp37_trace_join()")
                 require(producer == index, "unexpected producer ID")
-                inventory[producer] = query(conn, "SELECT pg_backend_pid()")
+                pid, db = conn.execute("SELECT pg_backend_pid(), oid FROM pg_database "
+                                       "WHERE datname = current_database()").fetchone()
+                settings = {name: query(conn, "SELECT current_setting(%s)", (name,))
+                            for name in SETTINGS}
+                inventory[producer] = {"id": producer, "role": f"client-{index}", "pid": pid,
+                                       "db": db, "settings": settings}
+            (output / "descriptor.json").write_text(json.dumps({
+                "capture_id": str(capture), "case": "C8", "target": args.target,
+                "coverage": "development", "clients": list(inventory.values()),
+                "worker_plan": [],
+            }, indent=2))
             query(control, "SELECT exp37_trace_open()")
         starts, samples, last_release = run_clients(clients, args.target, args.timeout)
         drain_start = monotonic_ns()
@@ -182,7 +190,7 @@ def period(args, output, mode, baseline, prior_starts):
             "finish_to_drain_start_ns": drain_start - last_release,
         }, indent=2))
         if mode == "B":
-            dump_capture(control, output, capture, args.target, locator, samples, inventory)
+            dump_capture(control, output, locator, samples, inventory)
     return duration, (config, locator)
 
 

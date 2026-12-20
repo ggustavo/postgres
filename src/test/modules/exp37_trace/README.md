@@ -30,7 +30,15 @@ at the same time. This branch is for review and functional work.
    in status. Write each as `producer-ID.trace` outside Git. Retain rejected
    captures for diagnosis. Use an independent descriptor containing the
    capture ID, builds, fixture, server configuration, seed, phases, clock,
-   initial cache state, and coverage.
+   initial cache state, and coverage. Write the client and worker plan
+   before opening the capture. Each `clients` row carries `id` (enrollment
+   order), `role`, `pid`, `db` (OID) and `settings` queried on that
+   connection. Each `worker_plan` row carries `leader` (producer ID),
+   `query` (one-based QUERY ordinal on that leader), `node` (Gather or
+   Gather Merge plan node ID), `cycle` (zero-based DSM generation),
+   `number` (native worker ordinal) and expected `settings`. Use an empty
+   worker plan for serial captures. Both use the keys in `SETTINGS`.
+   The reader checks these expectations before promotion and on reread.
 6. Run `python3 trace_tool.py assemble descriptor.json status.json manifest.json`
    with the capture files next to the manifest. The command checks the
    sealed inventory, bytes, checksums, recorded counts and semantics before
@@ -43,7 +51,8 @@ The candidate currently accepts only `"coverage": "development"`; the
 tool does not certify a v2 trace for policy comparison. The layout table
 lives in `trace_tool.py` and in the C serializer. Frames are little-endian.
 The 44-byte header identifies the capture, producer and segment ordinal.
-Frames use a 28-byte envelope and the per-type widths in both tables.
+Version 2.4 frames use a 40-byte envelope, including local transaction and
+subtransaction IDs, plus the per-type widths in both tables.
 An unobserved field is never reconstructed from future database activity.
 Relation generation in export is a conservative offline interpretation of
 observed lifecycle events and their causal order. An empty generation means
@@ -130,3 +139,18 @@ tag. Ordinary forget and owner cleanup emit the observed token selected
 by the native owner. Cases with ambiguous reference provenance fail
 closed. Directed evidence still has to show repass, ownership at
 handoff, and cancellation using actual execution.
+
+Native participant provenance includes the process number, temporary file
+owner, database, backend type, session start and settings checked at
+admission and seal. A setting changed and restored between those boundaries
+is outside that check. Transaction records carry native outcomes and
+parentage. A locator swap requires both sides of the storage decision and
+physical evidence, and unknown relcache substitutions invalidate capture.
+
+A foreign AIO edge exists only for the same native wait-reference handle
+and generation, buffer position and page generation observed by the
+submitter. The waiter has its own request. Zeroing, failure and retry remain
+properties of the submitted positions. Intermediate buffers in
+`ExtendBufferedRelTo` are discarded (mode 257, reason 4) and excluded from
+shared demand. An observed ReadStream delivery carries the native pin
+identifier and ResourceOwner ordinal without acquiring a second pin.

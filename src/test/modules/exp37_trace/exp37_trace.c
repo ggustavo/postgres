@@ -3,6 +3,7 @@
 
 #include "fmgr.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "access/syncscan.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -30,7 +31,7 @@ PG_MODULE_MAGIC;
 #define TRACE_LAUNCHES 32
 #define TRACE_GENERATIONS 1024
 #define TRACE_HEADER_BYTES 44
-#define TRACE_RECORD_BYTES 28
+#define TRACE_RECORD_BYTES 40
 
 typedef enum TracePhase
 {
@@ -48,6 +49,14 @@ typedef struct TraceSlot
 	uint64 sequence;
 	bool overflow;
 	int pid;
+	int proc_number;
+	int temp_backend;
+	Oid db;
+	BackendType backend_type;
+	TimestampTz session_start;
+	char settings[8][64];
+	bool settings_stable;
+	bool settings_complete;
 	uint32 launch;
 	int seal_code;
 	uint64 joined_ns;
@@ -62,6 +71,9 @@ typedef struct TraceLaunch
 {
 	uint32 leader;
 	int worker_number;
+	int node;
+	uint32 cycle;
+	uint32 context;
 	uint32 producer;
 	bool registered;
 	bool exited;
@@ -73,6 +85,9 @@ typedef struct TraceGeneration
 	ForkNumber fork;
 	BlockNumber first;
 	Exp37PhysicalAction action;
+	uint32 producer;
+	uint64 transaction;
+	uint32 subtransaction;
 } TraceGeneration;
 
 typedef struct TraceShared
@@ -96,10 +111,16 @@ typedef struct TraceShared
 	char bytes[TRACE_SLOTS][TRACE_SLOT_BYTES];
 } TraceShared;
 
+static const char *const trace_settings[] = {
+	"server_version", "io_method", "io_combine_limit", "effective_io_concurrency",
+	"synchronize_seqscans", "timing_clock_source", "max_parallel_workers",
+	"max_parallel_workers_per_gather"
+};
+
 static TraceShared *trace;
 static TraceSlot *producer;
 static int producer_index = -1;
-static uint32 trace_reserve_parallel(int worker_number);
+static uint32 trace_reserve_parallel(int worker_number, int node, uint32 cycle);
 static void trace_join_parallel(uint32 launch, int leader_pid, int worker_number);
 static void trace_parallel_result(uint32 launch, bool registered, bool exited);
 
@@ -172,12 +193,15 @@ trace_physical_change(Exp37PhysicalAction action, RelFileLocatorBackend locator,
 		count = pg_atomic_read_u32(&trace->generation_count);
 		if (count < lengthof(trace->generations))
 		{
-			trace->generations[count] = (TraceGeneration) {locator, fork, first, action};
+			trace->generations[count] = (TraceGeneration) {locator, fork, first, action,
+				producer ? exp37_producer : 0, producer ? exp37_transaction : 0,
+				GetCurrentSubTransactionId()};
 			pg_write_barrier();
 			pg_atomic_write_u32(&trace->generation_count, count + 1);
 		}
 		if ((count >= lengthof(trace->generations) ||
 			 action == EXP37_PHYSICAL_DROP_WARNING ||
+			 action == EXP37_PHYSICAL_UNOBSERVED_DDL ||
 			 (!producer && action != EXP37_PHYSICAL_DROP_FINAL)) &&
 			trace->generation_losses < PG_UINT32_MAX)
 			trace->generation_losses++;
@@ -241,27 +265,33 @@ static const char *const trace_widths[] = {
 	[EXP37_RELATION] = "14441444",
 	[EXP37_STRATEGY] = "814",
 	[EXP37_FLOW] = "88444418888",
-	[EXP37_REQUEST] = "444141241481888448",
+	[EXP37_REQUEST] = "4441412414818884484",
 	[EXP37_CONSUME] = "81",
 	[EXP37_DISCARD] = "81",
 	[EXP37_ERROR] = "81",
-	[EXP37_PIN] = "81",
-	[EXP37_UNPIN] = "88",
-	[EXP37_DIRTY] = "4441481",
-	[EXP37_HINT] = "4441481",
-	[EXP37_FLUSH] = "4441481",
+	[EXP37_PIN] = "818",
+	[EXP37_UNPIN] = "888",
+	[EXP37_DIRTY] = "4441484",
+	[EXP37_HINT] = "4441484",
+	[EXP37_FLUSH] = "4441484",
 	[EXP37_SCAN_BEGIN] = "88444444411",
 	[EXP37_PROGRESS] = "881414",
 	[EXP37_RESCAN] = "88",
 	[EXP37_END] = "88",
 	[EXP37_FORWARD] = "88884484",
-	[EXP37_PREFETCH] = "4441481",
+	[EXP37_PREFETCH] = "4441484",
 	[EXP37_EDGE] = "48",
 	[EXP37_QUERY] = "4441",
 	[EXP37_BITMAP] = "44144",
 	[EXP37_RANGE] = "888444",
 	[EXP37_STREAM_ABORT] = "881444",
-	[EXP37_AIO_PAGE] = "8884441"
+	[EXP37_AIO_PAGE] = "8884441",
+	[EXP37_AIO_SUBMIT] = "8884444",
+	[EXP37_AIO_WAIT] = "8844",
+	[EXP37_TRANSACTION] = "811444",
+	[EXP37_LOCATOR_SWAP] = "444444444",
+	[EXP37_STORAGE_DELETE] = "44444411",
+	[EXP37_PIN_DELIVER] = "888"
 };
 
 static uint64
@@ -276,6 +306,18 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	if (producer->overflow || phase < TRACE_OPEN || phase == TRACE_FINALIZED ||
 		(phase == TRACE_DRAINING && kind == EXP37_REQUEST))
 		return 0;
+
+	if (kind != EXP37_CONTEXT && !exp37_transaction_recorded && exp37_transaction &&
+		GetCurrentTransactionNestLevel() > 0)
+	{
+		uint64 transaction[] = {exp37_transaction, 1, 1, TopSubTransactionId,
+			InvalidSubTransactionId, GetTopTransactionIdIfAny()};
+
+		exp37_transaction_recorded = true;
+		trace_record(EXP37_TRANSACTION, 0, transaction, lengthof(transaction));
+		if (producer->overflow)
+			return 0;
+	}
 
 	if (kind <= 0 || kind >= lengthof(trace_widths) ||
 		(widths = trace_widths[kind]) == NULL || strlen(widths) != count)
@@ -300,6 +342,8 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	write_word(&dst, sequence, 8);
 	write_word(&dst, trace_now() - trace->origin, 8);
 	write_word(&dst, context, 4);
+	write_word(&dst, exp37_transaction, 8);
+	write_word(&dst, GetCurrentSubTransactionId(), 4);
 	for (int i = 0; i < count; ++i)
 		write_word(&dst, fields[i], widths[i] - '0');
 	producer->used += length;
@@ -313,6 +357,10 @@ trace_seal(int code, Datum arg)
 		return;
 
 	exp37_record_hook = NULL;
+	producer->settings_stable = true;
+	for (int i = 0; i < lengthof(trace_settings); ++i)
+		if (strcmp(producer->settings[i], GetConfigOption(trace_settings[i], false, false)) != 0)
+			producer->settings_stable = false;
 	producer->seal_code = code;
 	producer->sealed_ns = trace_now();
 	producer->end_pins = Exp37NativePinBalance();
@@ -360,13 +408,18 @@ trace_allocate_slot(void)
 	producer_index = trace->enrolled;
 	producer = &trace->slots[producer_index];
 	producer->pid = MyProcPid;
+	producer->proc_number = MyProcNumber;
+	producer->temp_backend = ProcNumberForTempRelations();
+	producer->db = MyDatabaseId;
+	producer->backend_type = MyBackendType;
+	producer->session_start = MyStartTimestamp;
 	producer->joined_ns = trace_now();
 	producer->used = TRACE_HEADER_BYTES;
 	dst = trace->bytes[producer_index];
 	memcpy(dst, "PGTRC002", 8);
 	dst += 8;
 	write_word(&dst, 2, 2);
-	write_word(&dst, 3, 2);
+	write_word(&dst, 4, 2);
 	write_word(&dst, 0x01020304, 4);
 	write_word(&dst, TRACE_HEADER_BYTES, 4);
 	memcpy(dst, trace->capture_id.data, UUID_LEN);
@@ -377,12 +430,94 @@ trace_allocate_slot(void)
 }
 
 static void
+trace_xact(XactEvent event, void *arg)
+{
+	unsigned action;
+	uint64 fields[6];
+
+	if (!exp37_record_hook || !exp37_transaction_recorded)
+		return;
+	switch (event)
+	{
+		case XACT_EVENT_COMMIT:
+		case XACT_EVENT_PARALLEL_COMMIT:
+			action = 2;
+			break;
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+			action = 3;
+			break;
+		case XACT_EVENT_PREPARE:
+			action = 4;
+			break;
+		default:
+			return;
+	}
+
+	fields[0] = exp37_transaction;
+	fields[1] = action;
+	fields[2] = 1;
+	fields[3] = TopSubTransactionId;
+	fields[4] = InvalidSubTransactionId;
+	fields[5] = GetTopTransactionIdIfAny();
+
+	Exp37Record(EXP37_TRANSACTION, 0, fields, lengthof(fields));
+}
+
+static void
+trace_subxact(SubXactEvent event, SubTransactionId sub, SubTransactionId parent, void *arg)
+{
+	unsigned action;
+	uint64 fields[6];
+
+	if (!exp37_record_hook)
+		return;
+	switch (event)
+	{
+		case SUBXACT_EVENT_START_SUB:
+			action = 5;
+			break;
+		case SUBXACT_EVENT_COMMIT_SUB:
+			action = 6;
+			break;
+		case SUBXACT_EVENT_ABORT_SUB:
+			action = 7;
+			break;
+		default:
+			return;
+	}
+
+	fields[0] = exp37_transaction;
+	fields[1] = action;
+	fields[2] = GetCurrentTransactionNestLevel();
+	fields[3] = sub;
+	fields[4] = parent;
+	fields[5] = GetCurrentTransactionIdIfAny();
+
+	Exp37Record(EXP37_TRANSACTION, 0, fields, lengthof(fields));
+}
+
+static void
 trace_activate_slot(void)
 {
+	StaticAssertStmt(lengthof(trace_settings) == lengthof(producer->settings),
+					 "settings storage differs from the provenance fields");
+	producer->settings_complete = true;
+	for (int i = 0; i < lengthof(trace_settings); ++i)
+	{
+		const char *value = GetConfigOption(trace_settings[i], false, false);
+
+		if (strlcpy(producer->settings[i], value, sizeof(producer->settings[i])) >=
+			sizeof(producer->settings[i]))
+			producer->settings_complete = false;
+	}
 	producer->start_pins = Exp37NativePinBalance();
 	producer->start_streams = Exp37StreamSlotsUsed();
 	on_shmem_exit(trace_seal, 0);
 	exp37_producer = producer_index + 1;
+	exp37_transaction = GetCurrentTransactionNestLevel() > 0 ? 1 : 0;
+	RegisterXactCallback(trace_xact, NULL);
+	RegisterSubXactCallback(trace_subxact, NULL);
 	exp37_record_hook = trace_record;
 }
 
@@ -416,7 +551,7 @@ trace_refuse_worker(void)
 }
 
 static uint32
-trace_reserve_parallel(int worker_number)
+trace_reserve_parallel(int worker_number, int node, uint32 cycle)
 {
 	uint32 launch = 0;
 
@@ -430,6 +565,9 @@ trace_reserve_parallel(int worker_number)
 
 		entry->leader = producer_index + 1;
 		entry->worker_number = worker_number;
+		entry->node = node;
+		entry->cycle = cycle;
+		entry->context = exp37_context;
 		launch = trace->launch_count;
 	}
 	else if (pg_atomic_read_u32(&trace->phase) >= TRACE_OPEN)
@@ -638,10 +776,12 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 		TraceLaunch *entry = &launches[i];
 
 		appendStringInfo(&buf, "%s{\"id\":%u,\"leader\":%u,\"number\":%d,"
-						 "\"registered\":%s,\"exited\":%s,\"producer\":%u}",
+						 "\"registered\":%s,\"exited\":%s,\"producer\":%u,"
+						 "\"node\":%d,\"cycle\":%u,\"context\":%u}",
 						 i ? "," : "", i + 1, entry->leader, entry->worker_number,
 						 entry->registered ? "true" : "false",
-						 entry->exited ? "true" : "false", entry->producer);
+						 entry->exited ? "true" : "false", entry->producer,
+						 entry->node, entry->cycle, entry->context);
 	}
 	appendStringInfo(&buf, "],\"generation_losses\":%u,\"generations\":[", generation_losses);
 	for (uint32 i = 0; i < generations; ++i)
@@ -651,11 +791,13 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 
 		appendStringInfo(&buf, "%s{\"id\":%u,\"action\":%d,\"spc\":%u,\"db\":%u,"
 						 "\"rel\":%u,\"fork\":%d,\"first\":%u,\"temporary\":%s,"
-						 "\"proc_number\":%d}",
+						 "\"proc_number\":%d,\"producer\":%u,\"transaction\":" UINT64_FORMAT
+						 ",\"subtransaction\":%u}",
 						 i ? "," : "", i + 2, entry->action, rel.spcOid, rel.dbOid,
 						 rel.relNumber, entry->fork, entry->first,
 						 RelFileLocatorBackendIsTemp(entry->locator) ? "true" : "false",
-						 entry->locator.backend);
+						 entry->locator.backend, entry->producer, entry->transaction,
+						 entry->subtransaction);
 	}
 	trace_status_settings(&buf);
 	for (uint32 i = 0; i < trace->expected; ++i)
@@ -673,6 +815,18 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 		if (sealed)
 		{
 			pg_read_barrier();
+			appendStringInfo(&buf, ",\"proc_number\":%d,\"temp_backend\":%d,\"db\":%u,"
+							 "\"backend_type\":%d,\"session_start\":" INT64_FORMAT ",\"settings\":{",
+							 slot->proc_number, slot->temp_backend, slot->db,
+							 slot->backend_type, slot->session_start);
+			for (int setting = 0; setting < lengthof(trace_settings); ++setting)
+			{
+				appendStringInfo(&buf, "%s\"%s\":", setting ? "," : "", trace_settings[setting]);
+				escape_json(&buf, slot->settings[setting]);
+			}
+			appendStringInfo(&buf, "},\"settings_complete\":%s,\"settings_stable\":%s",
+							 slot->settings_complete ? "true" : "false",
+							 slot->settings_stable ? "true" : "false");
 			appendStringInfo(&buf, ",\"bytes\":%u,\"events\":" UINT64_FORMAT
 							 ",\"overflow\":%s,\"seal_code\":%d,\"sealed_ns\":" UINT64_FORMAT
 							 ",\"start_pins\":" UINT64_FORMAT ",\"end_pins\":" UINT64_FORMAT

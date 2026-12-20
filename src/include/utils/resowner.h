@@ -146,6 +146,7 @@ extern void ResourceOwnerNewParent(ResourceOwner owner,
 								   ResourceOwner newparent);
 
 extern void ResourceOwnerEnlarge(ResourceOwner owner);
+extern uint64 ResourceOwnerTraceId(ResourceOwner owner);
 extern bool ResourceOwnerBindBufferTrace(ResourceOwner owner, int32 buffer, unsigned token);
 extern void ResourceOwnerRemember(ResourceOwner owner, Datum value, const ResourceOwnerDesc *kind);
 extern void ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *kind);

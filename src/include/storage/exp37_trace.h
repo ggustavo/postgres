@@ -34,7 +34,13 @@ typedef enum Exp37Kind
 	EXP37_BITMAP,
 	EXP37_RANGE,
 	EXP37_STREAM_ABORT,
-	EXP37_AIO_PAGE
+	EXP37_AIO_PAGE,
+	EXP37_AIO_SUBMIT,
+	EXP37_AIO_WAIT,
+	EXP37_TRANSACTION,
+	EXP37_LOCATOR_SWAP,
+	EXP37_STORAGE_DELETE,
+	EXP37_PIN_DELIVER
 } Exp37Kind;
 
 /* The hook serializes integer words explicitly as little-endian u64. */
@@ -44,6 +50,8 @@ extern PGDLLIMPORT Exp37RecordHook exp37_record_hook;
 extern PGDLLIMPORT uint32 exp37_context;
 extern PGDLLIMPORT uint32 exp37_producer;
 extern PGDLLIMPORT uint32 exp37_parent_context;
+extern PGDLLIMPORT uint64 exp37_transaction;
+extern PGDLLIMPORT bool exp37_transaction_recorded;
 
 /* Optional provenance passed by ReadStream for one physical admission. */
 typedef struct Exp37Origin
@@ -66,12 +74,13 @@ typedef struct Exp37Batch
 	bool		direct;
 } Exp37Batch;
 
-extern uint64 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork,
+extern uint64 Exp37BeginRequest(RelFileLocatorBackend physical, ForkNumber fork,
 							   BlockNumber block, char persistence, unsigned mode, unsigned read_flags,
 							   int strategy, int ring_capacity, uint64 ring_id,
 							   const Exp37Batch *batch, unsigned position);
 extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
-extern void Exp37ReleasePin(unsigned slot, Buffer buffer, bool cleanup);
+extern void Exp37ReleasePin(unsigned slot, Buffer buffer, uint64 owner, bool cleanup);
+extern void Exp37DeliverPin(Buffer buffer, uint64 request);
 extern int Exp37ProbeBufferPins(Buffer buffer);
 extern uint64 Exp37NativePinBalance(void);
 extern void Exp37Finish(Exp37Kind kind, uint64 request, unsigned reason);
@@ -95,7 +104,8 @@ typedef enum Exp37PhysicalAction
 	EXP37_PHYSICAL_DROP,
 	EXP37_PHYSICAL_DROP_DEFERRED,
 	EXP37_PHYSICAL_DROP_WARNING,
-	EXP37_PHYSICAL_DROP_FINAL
+	EXP37_PHYSICAL_DROP_FINAL,
+	EXP37_PHYSICAL_UNOBSERVED_DDL
 } Exp37PhysicalAction;
 
 typedef uint64 (*Exp37GenerationHook) (RelFileLocatorBackend locator,
@@ -124,7 +134,7 @@ Exp37ScopedPageEvent(Exp37Kind kind, RelFileLocatorBackend locator, ForkNumber f
 		uint64 generation = exp37_generation_hook ?
 			exp37_generation_hook(locator, fork, block) : 0;
 		uint64 fields[] = {rel.spcOid, rel.dbOid, rel.relNumber, fork, block, generation,
-			RelFileLocatorBackendIsTemp(locator)};
+			(uint32) locator.backend};
 
 		Exp37Record(kind, 0, fields, lengthof(fields));
 	}
@@ -151,6 +161,22 @@ Exp37RelationEvent(unsigned action, RelFileLocator locator, unsigned fork,
 	}
 }
 
+static inline void
+Exp37LocatorSwap(Oid oid, RelFileLocatorBackend old, RelFileLocatorBackend new)
+{
+	/* Publish unobserved changes even when the DDL backend did not join. */
+	if (!exp37_record_hook)
+		Exp37PhysicalChange(EXP37_PHYSICAL_UNOBSERVED_DDL, old, MAIN_FORKNUM, 0);
+	else
+	{
+		uint64 fields[] = {oid, old.locator.spcOid, old.locator.dbOid,
+			old.locator.relNumber, (uint32) old.backend, new.locator.spcOid,
+			new.locator.dbOid, new.locator.relNumber, (uint32) new.backend};
+
+		Exp37Record(EXP37_LOCATOR_SWAP, 0, fields, lengthof(fields));
+	}
+}
+
 /* Examination helpers for the directed module, isolated from production trees. */
 struct ReadStream;
 struct IndexScanDescData;
@@ -159,7 +185,7 @@ extern void Exp37IndexPlan(struct IndexScanDescData *scan, const struct Plan *pl
 extern void Exp37StreamBind(struct ReadStream *stream, uint64 scan, uint64 cycle);
 extern PGDLLIMPORT uint64 exp37_current_scan;
 extern PGDLLIMPORT uint64 exp37_current_cycle;
-typedef uint32 (*Exp37ParallelReserveHook) (int worker_number);
+typedef uint32 (*Exp37ParallelReserveHook) (int worker_number, int node, uint32 cycle);
 typedef void (*Exp37ParallelJoinHook) (uint32 launch, int leader_pid, int worker_number);
 typedef void (*Exp37ParallelResultHook) (uint32 launch, bool registered, bool exited);
 extern PGDLLIMPORT Exp37ParallelReserveHook exp37_parallel_reserve_hook;
