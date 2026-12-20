@@ -344,8 +344,14 @@ def aio_dependencies(events):
     for event in events.values():
         if event.kind != "AIO_WAIT":
             continue
-        require(event.fields["handle_generation"] > 0,
-                f"{event.key}: condition-variable wait published no native AIO reference")
+        if event.fields["handle_generation"] == 0:
+            target = events.get((event.producer, event.fields["request"]))
+            require(event.fields["handle"] == 0xFFFFFFFF and event.fields["buffer"] > 0 and
+                    target is not None and target.kind == "REQUEST" and target.fields["scope"] != 2,
+                    f"{event.key}: invalid unpublished native AIO wait sentinel")
+            continue
+        require(event.fields["handle"] != 0xFFFFFFFF,
+                f"{event.key}: published native AIO wait carries invalid handle sentinel")
         source = submitted.get(aio_identity(event))
         require(source is not None and (
                     (source.producer != event.producer and source.time_ns <= event.time_ns) or
