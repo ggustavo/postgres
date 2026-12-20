@@ -17,6 +17,8 @@
 #include "storage/spin.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/guc.h"
+#include "utils/json.h"
 #include "utils/uuid.h"
 #include "utils/rel.h"
 #include "varatt.h"
@@ -566,6 +568,24 @@ exp37_trace_segment(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(result);
 }
 
+static void
+trace_status_settings(StringInfo result)
+{
+	static const char *const settings[] = {
+		"server_version", "io_method", "io_combine_limit", "effective_io_concurrency",
+		"synchronize_seqscans", "timing_clock_source", "max_parallel_workers",
+		"max_parallel_workers_per_gather"
+	};
+
+	appendStringInfoString(result, "],\"coordinator_settings\":{");
+	for (int i = 0; i < lengthof(settings); ++i)
+	{
+		appendStringInfo(result, "%s\"%s\":", i ? "," : "", settings[i]);
+		escape_json(result, GetConfigOption(settings[i], false, false));
+	}
+	appendStringInfoString(result, "},\"producers\":[");
+}
+
 PG_FUNCTION_INFO_V1(exp37_trace_status);
 Datum
 exp37_trace_status(PG_FUNCTION_ARGS)
@@ -637,7 +657,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 						 RelFileLocatorBackendIsTemp(entry->locator) ? "true" : "false",
 						 entry->locator.backend);
 	}
-	appendStringInfoString(&buf, "],\"producers\":[");
+	trace_status_settings(&buf);
 	for (uint32 i = 0; i < trace->expected; ++i)
 	{
 		TraceSlot *slot = &trace->slots[i];

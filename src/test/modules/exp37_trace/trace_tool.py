@@ -127,6 +127,12 @@ def verify_inventory(status, capture):
     require(0 < status["opened_ns"] <= status["stopped_ns"], "invalid capture boundaries")
     require(status["block_size"] > 0 and status["shared_buffers"] > 0 and
             0 < status["reserved_bytes"] <= 256 * 1024 * 1024, "invalid native configuration")
+    settings = ("server_version", "io_method", "io_combine_limit", "effective_io_concurrency",
+                "synchronize_seqscans", "timing_clock_source", "max_parallel_workers",
+                "max_parallel_workers_per_gather")
+    require(all(isinstance(status["coordinator_settings"].get(key), str) and
+                status["coordinator_settings"][key] for key in settings),
+            "incomplete native coordinator settings")
     slots = status["producers"]
     require([slot["id"] for slot in slots] == list(range(1, count + 1)),
             "producer inventory differs from declared slots")
@@ -153,6 +159,16 @@ def verify_inventory(status, capture):
                 slot["launch"] == item["id"] and slot["joined_ns"] >= status["opened_ns"],
                 f"launch {item['id']} did not enter and exit with its declared producer")
     return slots
+
+
+def capture_dictionary(sources):
+    return {
+        "queries": [{"producer": event.producer, "context": event.context, **event.fields}
+                    for events in sources.values() for event in events if event.kind == "QUERY"],
+        "locators": sorted({tuple(event.fields[key] for key in ("spc", "db", "rel"))
+                            for events in sources.values() for event in events
+                            if event.kind == "REQUEST"}),
+    }
 
 
 def read_capture(manifest_path):
@@ -224,6 +240,10 @@ def read_capture(manifest_path):
     for producer in expected:
         ordinals = sorted(item["ordinal"] for item in entries if item["producer"] == producer)
         require(ordinals == list(range(len(ordinals))), f"producer {producer}: segment gap")
+    dictionary = capture_dictionary(by_producer)
+    # JSON arrays deserialize as lists.
+    dictionary["locators"] = [list(item) for item in dictionary["locators"]]
+    require(manifest["dictionary"] == dictionary, "query or locator dictionary differs")
     return manifest, by_producer
 
 
@@ -538,19 +558,24 @@ def assemble(descriptor, status_path, output):
     manifest["format"] = "PGTRC002"
     manifest["segments"] = []
     manifest["reserved_bytes"] = status["reserved_bytes"]
+    observed = {}
     for entry in status["producers"]:
         producer = entry["id"]
         require(entry["sealed"] and not entry["overflow"], f"producer {producer} incomplete")
         path = output.parent / f"producer-{producer}.trace"
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
-        counts = Counter(event.kind for event in segment(path, capture, producer, 0))
+        events = list(segment(path, capture, producer, 0))
+        observed[producer] = events
+        counts = Counter(event.kind for event in events)
         manifest["segments"].append({
             "producer": producer, "ordinal": 0, "file": path.name,
             "sealed": entry["sealed"], "overflow": entry["overflow"],
             "bytes": entry["bytes"], "events": entry["events"], "counts": dict(counts),
             "sha256": digest,
         })
+    manifest["dictionary"] = capture_dictionary(observed)
+    del observed
     with tempfile.NamedTemporaryFile(mode="w", dir=output.parent, delete=False) as staged:
         json.dump(manifest, staged, indent=2)
         path = Path(staged.name)
