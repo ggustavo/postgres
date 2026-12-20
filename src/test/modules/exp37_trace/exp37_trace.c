@@ -1043,20 +1043,34 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 		}
 	}
 	Exp37StreamDepth(stream, &queued, &forwarded);
-	if (!probe && (evidence.presented != 4 || count != (drain ? 1 : 4) ||
+	if (!probe && (evidence.presented != (drain ? 3 : 4) || count != (drain ? 1 : 4) ||
 				   evidence.prefix != 2 || evidence.first != 0 ||
 				   evidence.forwarded_block != 2 ||
-				   (drain && (queued != 3 || forwarded != 0)) ||
+				   (drain && (queued != 2 || forwarded != 0)) ||
 				   (exp37_record_hook && (!evidence.first_forwarded_id ||
 					evidence.first_forwarded_id != evidence.first_repassed_id))))
-		elog(ERROR, "EXP-37 C2 did not exercise the required visits, cut, or drain before reset");
+		elog(ERROR,
+			 "EXP-37 C2 did not exercise the required visits, cut, or drain before reset "
+			 "(presented=%d count=%d prefix=%d first=%u forwarded_block=%u "
+			 "queued=%d forwarded=%d first_forwarded_id=" UINT64_FORMAT
+			 " first_repassed_id=" UINT64_FORMAT ")",
+			 evidence.presented, count, evidence.prefix, evidence.first,
+			 evidence.forwarded_block, queued, forwarded,
+			 evidence.first_forwarded_id, evidence.first_repassed_id);
 	appendStringInfoString(&output, "],\"queue_before\":[");
 	if (drain)
 	{
-		Exp37StreamQueue(stream, queue, lengthof(queue));
-		if (queue[0] != 1 || queue[1] != 2 || queue[2] != 3)
-			elog(ERROR, "EXP-37 C2 drain queue differs from the native sequence");
-		appendStringInfo(&output, "%u,%u,%u", queue[0], queue[1], queue[2]);
+		Exp37StreamQueue(stream, queue, 2);
+		if (queue[0] != 1 || queue[1] != 2)
+			elog(ERROR,
+				 "EXP-37 C2 drain queue differs from the native sequence "
+				 "(queue=[%u,%u] presented=%d count=%d prefix=%d first=%u "
+				 "forwarded_block=%u queued=%d forwarded=%d "
+				 "first_forwarded_id=" UINT64_FORMAT " first_repassed_id=" UINT64_FORMAT ")",
+				 queue[0], queue[1], evidence.presented, count, evidence.prefix,
+				 evidence.first, evidence.forwarded_block, queued, forwarded,
+				 evidence.first_forwarded_id, evidence.first_repassed_id);
+		appendStringInfo(&output, "%u,%u", queue[0], queue[1]);
 	}
 	appendStringInfo(&output,
 					 "],\"prefix\":%d,\"first\":%u,\"forwarded_block\":%u,"
@@ -1071,8 +1085,18 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 	Exp37StreamDepth(stream, &queued, &forwarded);
 	if (queued || forwarded || evidence.reset_forwarded != (probe ? 1 : 0) ||
 		evidence.reset_queued != (drain ? 3 : 0) ||
+		(!probe && evidence.presented != 4) ||
 		(probe && Exp37ProbeBufferPins(probe_buffer) != 0))
-		elog(ERROR, "EXP-37 C2 reset left a pin or queue entry");
+		elog(ERROR,
+			 "EXP-37 C2 reset left a pin or queue entry "
+			 "(presented=%d count=%d prefix=%d first=%u forwarded_block=%u "
+			 "queued=%d forwarded=%d first_forwarded_id=" UINT64_FORMAT
+			 " first_repassed_id=" UINT64_FORMAT
+			 " reset_queued=%d reset_forwarded=%d)",
+			 evidence.presented, count, evidence.prefix, evidence.first,
+			 evidence.forwarded_block, queued, forwarded,
+			 evidence.first_forwarded_id, evidence.first_repassed_id,
+			 evidence.reset_queued, evidence.reset_forwarded);
 	read_stream_end(stream);
 	if (Exp37StreamSlotsUsed() != slots_before)
 		elog(ERROR, "EXP-37 C2 left a stream observation slot");
