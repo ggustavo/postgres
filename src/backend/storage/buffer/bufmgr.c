@@ -877,7 +877,10 @@ static void UnpinBufferNoOwner(BufferDesc *buf);
 static void BufferSync(int flags);
 static int	SyncOneBuffer(int buf_id, bool skip_recently_used,
 						  WritebackContext *wb_context);
-static void WaitIO(BufferDesc *buf);
+static void WaitIO(BufferDesc *buf, uint64 trace_request);
+static StartBufferIOResult StartSharedBufferIOImpl(BufferDesc *buf, bool forInput,
+												   bool wait, PgAioWaitRef *io_wref,
+												   uint64 trace_request);
 static void AbortBufferIO(Buffer buffer);
 static void shared_buffer_write_error_callback(void *arg);
 static void local_buffer_write_error_callback(void *arg);
@@ -2338,6 +2341,20 @@ TrackBufferHit(IOObject io_object, IOContext io_context,
  * Helper for WaitReadBuffers() that processes the results of a readv
  * operation, raising an error if necessary.
  */
+static void
+exp37_aio_wait(uint64 request, Buffer buffer, PgAioWaitRef *ref)
+{
+	if (request && exp37_record_hook)
+	{
+		bool known = ref && pgaio_wref_valid(ref);
+		uint64 fields[] = {request,
+			known ? ((uint64) ref->generation_upper << 32) | ref->generation_lower : 0,
+			known ? pgaio_wref_get_id(ref) : PG_UINT32_MAX, buffer};
+
+		Exp37Record(EXP37_AIO_WAIT, 0, fields, lengthof(fields));
+	}
+}
+
 /* Match the completed attempt to the operation before reporting any error. */
 static void
 exp37_readv_result(ReadBuffersOperation *operation)
@@ -2726,8 +2743,13 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	 * yet set its wait reference. In this case, we have no choice but to wait
 	 * for either the wait reference to be valid or the IO to be done.
 	 */
-	status = StartBufferIO(buffers[nblocks_done], true, true,
-						   &operation->io_wref);
+	if (operation->exp37_request_ids && !BufferIsLocal(buffers[nblocks_done]))
+		status = StartSharedBufferIOImpl(GetBufferDescriptor(buffers[nblocks_done] - 1),
+										true, true, &operation->io_wref,
+										operation->exp37_request_ids[nblocks_done]);
+	else
+		status = StartBufferIO(buffers[nblocks_done], true, true,
+							   &operation->io_wref);
 	if (status != BUFFER_IO_READY_FOR_IO)
 	{
 		pgaio_io_release(ioh);
@@ -2763,15 +2785,9 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 		Assert(pgaio_wref_valid(&operation->io_wref));
 		operation->foreign_io = true;
 
-		if (operation->exp37_request_ids && exp37_record_hook)
-		{
-			PgAioWaitRef *ref = &operation->io_wref;
-			uint64 fields[] = {operation->exp37_request_ids[nblocks_done],
-				((uint64) ref->generation_upper << 32) | ref->generation_lower,
-				pgaio_wref_get_id(ref), buffers[nblocks_done]};
-
-			Exp37Record(EXP37_AIO_WAIT, 0, fields, lengthof(fields));
-		}
+		if (operation->exp37_request_ids)
+			exp37_aio_wait(operation->exp37_request_ids[nblocks_done], buffers[nblocks_done],
+						   &operation->io_wref);
 		return true;
 	}
 
@@ -3126,7 +3142,7 @@ retry:
 		/* safety check: should definitely not be our *own* pin */
 		if (GetPrivateRefCount(BufferDescriptorGetBuffer(buf)) > 0)
 			elog(ERROR, "buffer is pinned in InvalidateBuffer");
-		WaitIO(buf);
+		WaitIO(buf, 0);
 		goto retry;
 	}
 
@@ -7973,7 +7989,7 @@ BufferSetHintBits16(uint16 *ptr, uint16 val, Buffer buffer)
  * WaitIO -- Block until the IO_IN_PROGRESS flag on 'buf' is cleared.
  */
 static void
-WaitIO(BufferDesc *buf)
+WaitIO(BufferDesc *buf, uint64 trace_request)
 {
 	ConditionVariable *cv = BufferDescriptorGetIOCV(buf);
 
@@ -8015,6 +8031,7 @@ WaitIO(BufferDesc *buf)
 		 */
 		if (pgaio_wref_valid(&iow))
 		{
+			exp37_aio_wait(trace_request, BufferDescriptorGetBuffer(buf), &iow);
 			pgaio_wref_wait(&iow);
 
 			/*
@@ -8030,6 +8047,7 @@ WaitIO(BufferDesc *buf)
 		}
 
 		/* wait on BufferDesc->cv, e.g. for concurrent synchronous IO */
+		exp37_aio_wait(trace_request, BufferDescriptorGetBuffer(buf), NULL);
 		ConditionVariableSleep(cv, WAIT_EVENT_BUFFER_IO);
 	}
 	ConditionVariableCancelSleep();
@@ -8077,6 +8095,13 @@ WaitIO(BufferDesc *buf)
 StartBufferIOResult
 StartSharedBufferIO(BufferDesc *buf, bool forInput, bool wait, PgAioWaitRef *io_wref)
 {
+	return StartSharedBufferIOImpl(buf, forInput, wait, io_wref, 0);
+}
+
+static StartBufferIOResult
+StartSharedBufferIOImpl(BufferDesc *buf, bool forInput, bool wait,
+						PgAioWaitRef *io_wref, uint64 trace_request)
+{
 	uint64		buf_state;
 
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -8121,7 +8146,7 @@ StartSharedBufferIO(BufferDesc *buf, bool forInput, bool wait, PgAioWaitRef *io_
 			 */
 			pgaio_submit_staged();
 
-			WaitIO(buf);
+			WaitIO(buf, trace_request);
 		}
 	}
 

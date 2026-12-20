@@ -344,6 +344,8 @@ def aio_dependencies(events):
     for event in events.values():
         if event.kind != "AIO_WAIT":
             continue
+        require(event.fields["handle_generation"] > 0,
+                f"{event.key}: condition-variable wait published no native AIO reference")
         source = submitted.get(aio_identity(event))
         require(source is not None and source.producer != event.producer and
                 source.time_ns <= event.time_ns,
