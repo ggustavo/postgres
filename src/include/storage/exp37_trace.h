@@ -133,7 +133,7 @@ Exp37ScopedPageEvent(Exp37Kind kind, RelFileLocatorBackend locator, ForkNumber f
 static inline void
 Exp37PageEvent(Exp37Kind kind, RelFileLocator rel, ForkNumber fork, BlockNumber block)
 {
-	RelFileLocatorBackend locator = {.locator = rel, .procNumber = INVALID_PROC_NUMBER};
+	RelFileLocatorBackend locator = {.locator = rel, .backend = INVALID_PROC_NUMBER};
 
 	Exp37ScopedPageEvent(kind, locator, fork, block);
 }

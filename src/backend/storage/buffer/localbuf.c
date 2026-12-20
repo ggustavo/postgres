@@ -520,7 +520,7 @@ MarkLocalBufferDirty(Buffer buffer)
 	if (exp37_record_hook)
 	{
 		RelFileLocatorBackend locator = {.locator = BufTagGetRelFileLocator(&bufHdr->tag),
-			.procNumber = MyProcNumber};
+			.backend = MyProcNumber};
 
 		Exp37ScopedPageEvent(EXP37_DIRTY, locator, BufTagGetForkNum(&bufHdr->tag),
 							 bufHdr->tag.blockNum);

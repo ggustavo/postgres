@@ -270,6 +270,9 @@ def validate(events, oracle=None):
     outcomes = {}
     pins = {}
     forwards = defaultdict(list)
+    aio_attempts = {}
+    aio_positions = set()
+    fatal_positions = set()
     current_phase = {}
     phases = {}
     for event in events:
@@ -307,6 +310,15 @@ def validate(events, oracle=None):
                     fields["attempt"] > 0 and fields["handle_generation"] > 0 and
                     1 <= fields["status"] <= 5,
                     f"{event.key}: AIO position is not linked to a live request")
+            attempt = (event.producer, fields["attempt"])
+            physical = tuple(fields[key] for key in ("io_owner", "handle", "handle_generation"))
+            require(aio_attempts.setdefault(attempt, physical) == physical,
+                    f"{event.key}: one attempt names different native handles")
+            position = attempt + (fields["position"],)
+            require(position not in aio_positions, f"{event.key}: duplicate AIO position")
+            aio_positions.add(position)
+            if fields["status"] in (4, 5):
+                fatal_positions.add(request)
         elif event.kind == "FORWARD":
             require(request in requests and request not in outcomes,
                     f"{event.key}: orphaned or completed forwarded request")
@@ -316,6 +328,9 @@ def validate(events, oracle=None):
             forwards[request].append(event)
     require(requests.keys() == outcomes.keys(), "request with no outcome")
     require(not pins, "unreleased observed pin")
+    require(all(outcomes[key].kind == "ERROR" and outcomes[key].fields["reason"] == 2
+                for key in fatal_positions), "fatal AIO position has no matching error")
+
     if oracle is not None:
         for record in oracle:
             proc = record["producer"]

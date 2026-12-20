@@ -1981,7 +1981,7 @@ mdunlinkfiletag(const FileTag *ftag, char *path)
 	int			result;
 	int			save_errno;
 	RelFileLocatorBackend locator = {.locator = ftag->rlocator,
-		.procNumber = INVALID_PROC_NUMBER};
+		.backend = INVALID_PROC_NUMBER};
 
 	/* Compute the path. */
 	p = relpathperm(ftag->rlocator, MAIN_FORKNUM);

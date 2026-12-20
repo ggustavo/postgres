@@ -635,7 +635,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 						 i ? "," : "", i + 2, entry->action, rel.spcOid, rel.dbOid,
 						 rel.relNumber, entry->fork, entry->first,
 						 RelFileLocatorBackendIsTemp(entry->locator) ? "true" : "false",
-						 entry->locator.procNumber);
+						 entry->locator.backend);
 	}
 	appendStringInfoString(&buf, "],\"producers\":[");
 	for (uint32 i = 0; i < trace->expected; ++i)

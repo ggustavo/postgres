@@ -105,3 +105,28 @@ relation size for modulo expansion. The abort record reports the last
 available native queue/forward/I/O counts at unwinding; native cleanup
 must still be verified independently. Bitmap terminal phases distinguish
 exhaustion, rescan, cancellation and ordinary end, as described in MATRIX.md.
+
+Wire revision 2.3 records native page generations and detailed exceptional
+readv positions. The frozen status is required to export segments. It
+contains native capture boundaries, admitted producers, parallel launch
+results and native pin and stream-slot counts at admission and seal. A
+worker process that never reaches admission remains a launch entry
+without a segment and invalidates the capture. The format remains a
+development format pending review and matrix validation.
+
+The physical generation registry is append-only during a capture.
+New files affect a whole fork. Truncation marks only blocks at and beyond
+the new size. A confirmed deferred drop tombstones the fork before its
+eventual unlink. A warning or out-of-scope mutation makes the capture
+incomplete. A temporary page is in the associated session namespace.
+The native position result of a read attempt distinguishes short-read
+retry, zero, ignored checksum, fatal I/O and fatal verification; the
+request remains unchanged across retries.
+
+ResourceOwner tokens are stored in the upper word of native buffer
+entries. The canonical buffer Datum is used for hashing, lookup, debug
+printing and native release. Hash migration and compaction retain the
+tag. Ordinary forget and owner cleanup emit the observed token selected
+by the native owner. Cases with ambiguous reference provenance fail
+closed. Directed evidence still has to show repass, ownership at
+handoff, and cancellation using actual execution.

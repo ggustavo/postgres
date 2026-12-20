@@ -241,7 +241,7 @@ Exp37BeginRequest(RelFileLocator locator, ForkNumber fork, BlockNumber block,
 		(AmAutoVacuumWorkerProcess() || AmStartupProcess() ? 3 :
 		 (AmRegularBackendProcess() || IsParallelWorker() ? 1 : 0));
 	RelFileLocatorBackend physical = {.locator = locator,
-		.procNumber = scope == 2 ? MyProcNumber : INVALID_PROC_NUMBER};
+		.backend = scope == 2 ? MyProcNumber : INVALID_PROC_NUMBER};
 	uint64 generation = exp37_generation_hook ? exp37_generation_hook(physical, fork, block) : 0;
 	uint64 fields[] = {locator.spcOid, locator.dbOid, locator.relNumber,
 		fork, block, persistence, mode, read_flags, strategy, ring_capacity, ring_id, scope,
