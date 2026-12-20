@@ -226,7 +226,7 @@ Exp37NewOrdinal(void)
 
 uint64
 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork, BlockNumber block,
-				  char persistence, unsigned mode, int strategy, int ring_capacity, uint64 ring_id,
+				  char persistence, unsigned mode, unsigned read_flags, int strategy, int ring_capacity, uint64 ring_id,
 				  const Exp37Batch *batch, unsigned position)
 {
 	Exp37Origin origin = batch && batch->origins ? batch->origins[position] :
@@ -237,7 +237,7 @@ Exp37BeginRequest(RelFileLocator locator, ForkNumber fork, BlockNumber block,
 		(AmAutoVacuumWorkerProcess() || AmStartupProcess() ? 3 :
 		 (AmRegularBackendProcess() || IsParallelWorker() ? 1 : 0));
 	uint64 fields[] = {locator.spcOid, locator.dbOid, locator.relNumber,
-		fork, block, persistence, mode, strategy, ring_capacity, ring_id, scope,
+		fork, block, persistence, mode, read_flags, strategy, ring_capacity, ring_id, scope,
 		batch ? batch->stream : exp37_current_scan, batch ? batch->cycle : exp37_current_cycle,
 		origin.ordinal, origin.length, origin.position};
 
@@ -1002,6 +1002,15 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 		{
 			PinLocalBuffer(bufHdr, true);
 
+			if (exp37_record_hook)
+			{
+				uint64 request = Exp37BeginRequest(rlocator, forkNum, blockNum,
+												   RELPERSISTENCE_TEMP, RBM_NORMAL, 0,
+												   IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+				if (request)
+					Exp37Pin(recent_buffer, request, false);
+				Exp37Finish(EXP37_CONSUME, request, 0);
+			}
 			pgBufferUsage.local_blks_hit++;
 
 			return true;
@@ -1026,7 +1035,7 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 				if (exp37_record_hook)
 				{
 					uint64 request = Exp37BeginRequest(rlocator, forkNum, blockNum,
-													   RELPERSISTENCE_PERMANENT, RBM_NORMAL,
+													   0, RBM_NORMAL, 0,
 													   IOCONTEXT_NORMAL, 0, 0, NULL, 0);
 					if (request)
 						Exp37Pin(recent_buffer, request, false);
@@ -1784,7 +1793,7 @@ read_buffer_traced(Relation rel, SMgrRelation smgr, char smgr_persistence,
 
 	request = Exp37BeginRequest(smgr->smgr_rlocator.locator, forkNum, blockNum,
 								rel ? rel->rd_rel->relpersistence : smgr_persistence,
-								mode, IOContextForStrategy(strategy),
+								mode, 0, IOContextForStrategy(strategy),
 								GetAccessStrategyBufferCount(strategy), Exp37RingId(strategy), NULL, 0);
 	PG_TRY();
 	{
@@ -1859,12 +1868,20 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			if (!trace->ids[i])
 				trace->ids[i] = Exp37BeginRequest(operation->smgr->smgr_rlocator.locator,
 												  operation->forknum, blockNum + i,
-												  operation->persistence, flags, io_context,
+												  operation->persistence, RBM_NORMAL, flags, io_context,
 												  GetAccessStrategyBufferCount(operation->strategy),
 												  Exp37RingId(operation->strategy),
 												  trace, i);
 			else
-				Exp37Finish(EXP37_FORWARD, trace->ids[i], 0);
+			{
+				Exp37Origin origin = trace->origins ? trace->origins[i] :
+					(Exp37Origin) {trace->ordinal, trace->length, trace->offset + i};
+				uint64 fields[] = {trace->ids[i], trace->stream, trace->cycle,
+					origin.ordinal, origin.length, origin.position,
+					Exp37RingId(operation->strategy), blockNum + i};
+
+				Exp37Record(EXP37_FORWARD, 0, fields, lengthof(fields));
+			}
 			trace->active_request = trace->ids[i];
 		}
 
@@ -3295,7 +3312,7 @@ ExtendBufferedRelCommon(BufferManagerRelation bmr,
 		{
 			uint64 request = Exp37BeginRequest(BMR_GET_SMGR(bmr)->smgr_rlocator.locator,
 											   fork, first_block + i, bmr.relpersistence,
-											   256, IOContextForStrategy(strategy),
+											   256, 0, IOContextForStrategy(strategy),
 											   GetAccessStrategyBufferCount(strategy), Exp37RingId(strategy),
 											   &origin, i);
 
@@ -3773,7 +3790,7 @@ ReleaseAndReadBuffer(Buffer buffer,
 				{
 					uint64 request = Exp37BeginRequest(relation->rd_locator, forkNum,
 													   blockNum, relation->rd_rel->relpersistence,
-													   RBM_NORMAL, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+													   RBM_NORMAL, 0, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
 					Exp37Finish(EXP37_CONSUME, request, 0);
 				}
 				return buffer;
@@ -3792,7 +3809,7 @@ ReleaseAndReadBuffer(Buffer buffer,
 				{
 					uint64 request = Exp37BeginRequest(relation->rd_locator, forkNum,
 													   blockNum, relation->rd_rel->relpersistence,
-													   RBM_NORMAL, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+													   RBM_NORMAL, 0, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
 					Exp37Finish(EXP37_CONSUME, request, 0);
 				}
 				return buffer;

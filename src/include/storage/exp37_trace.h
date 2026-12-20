@@ -62,7 +62,7 @@ typedef struct Exp37Batch
 } Exp37Batch;
 
 extern uint64 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork,
-							   BlockNumber block, char persistence, unsigned mode,
+							   BlockNumber block, char persistence, unsigned mode, unsigned read_flags,
 							   int strategy, int ring_capacity, uint64 ring_id,
 							   const Exp37Batch *batch, unsigned position);
 extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
@@ -121,10 +121,17 @@ typedef struct Exp37StreamEvidence
 {
 	int			presented;
 	int			forwarded;
+	int			prefix;
+	BlockNumber first;
+	BlockNumber forwarded_block;
+	int			reset_queued;
+	int			reset_forwarded;
 	uint64		first_forwarded_id;
 	uint64		first_repassed_id;
 } Exp37StreamEvidence;
 extern void Exp37StreamMeasure(struct ReadStream *stream, Exp37StreamEvidence *evidence);
+extern int Exp37StreamSlotsUsed(void);
+extern void Exp37StreamQueue(struct ReadStream *stream, BlockNumber *blocks, int capacity);
 extern void Exp37StreamDepth(struct ReadStream *stream, int *queued, int *forwarded);
 extern void Exp37StreamSetForwarded(struct ReadStream *stream, Buffer buffer, uint64 id);
 

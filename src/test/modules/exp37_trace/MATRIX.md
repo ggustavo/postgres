@@ -56,3 +56,33 @@ trace integrity. The mandatory C1/C2 cases come before the rest. For C4,
 pin the actual fixture plans before running; the preparation above is
 not a frozen SQL plan or a guarantee that the needed worker paths will
 be chosen.
+
+## Review revision controls
+
+- Collect and join all intended parallel operations before reading final status.
+  Reject a missing slot, an unsealed segment or any refused worker. Include
+  both a worker over capacity with a registered leader and a worker arriving
+  during drain in the enrollment control. Use a separate disposable capture
+  for each refusal, since the counter invalidates the whole capture.
+- C2 oracle records use `case: C2-full` or `case: C2-drain`, alongside the
+  producer, scope filter, native block list and counts. Require the module's
+  native prefix length 2 from block 0, forwarded block 2, IDs before and
+  after repass equal, and native queue [1,2,3] in the drain case. In a
+  separate copy of the trace switch the outcomes of 0 and 1 without
+  changing counts, regenerate physical metadata, and demand semantic refusal.
+  The forwarded-only probe reports native resets of zero queued and one
+  forwarded reference. Check the original forwarded pin drops from 1 to 0.
+- After forced cancellation in its own disposable capture, on the same
+  surviving session ask `exp37_trace_stream('trace_heap', 'balance')`.
+  Compare the slot count with the pre-query baseline and repeat to exercise
+  slot reuse. Closing a session alone does not prove cleanup on abort.
+- C1b and C5 oracle records declare `case`, the WINDOW `phase`, the producer
+  and a `dirty_page` with `spc,db,rel,fork,block`. The requested read scope
+  and the dirty page filter are independent. C5 records use `C5-read` and
+  `C5-write` for the two producers.
+- Keep every native `start_ns` and `last_release_ns` from C8, in both A
+  and B. Record the coordinator's common release of the start barrier on
+  the same monotonic clock. Compare client starts with this release and
+  with each previous completion, then compute latest final release minus
+  common barrier release. Report drain separately. The native timestamps
+  alone only bound the work inside each phase.

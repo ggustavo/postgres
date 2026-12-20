@@ -738,9 +738,30 @@ index_fetch_heap(IndexScanDesc scan, TupleTableSlot *slot)
 	bool		all_dead = false;
 	bool		found;
 
-	found = table_index_fetch_tuple(scan->xs_heapfetch, &scan->xs_heaptid,
+	if (!exp37_record_hook || !scan->exp37_scan)
+		found = table_index_fetch_tuple(scan->xs_heapfetch, &scan->xs_heaptid,
 									scan->xs_snapshot, slot,
 									&scan->xs_heap_continue, &all_dead);
+	else
+	{
+		uint64 previous_scan = exp37_current_scan;
+		uint64 previous_cycle = exp37_current_cycle;
+
+		exp37_current_scan = scan->exp37_scan;
+		exp37_current_cycle = scan->exp37_cycle;
+		PG_TRY();
+		{
+			found = table_index_fetch_tuple(scan->xs_heapfetch, &scan->xs_heaptid,
+									scan->xs_snapshot, slot,
+									&scan->xs_heap_continue, &all_dead);
+		}
+		PG_FINALLY();
+		{
+			exp37_current_scan = previous_scan;
+			exp37_current_cycle = previous_cycle;
+		}
+		PG_END_TRY();
+	}
 
 	if (found)
 		pgstat_count_heap_fetch(scan->indexRelation);

@@ -81,3 +81,20 @@ routes, serial bitmap cycle identity, treatment of VACUUM issued by a regular
 client, and the cost/coverage of hooks under concurrency. The development
 manifest deliberately survives as a distinct mode from any future certified
 manifest. It is never an input claiming policy equivalence.
+
+The review revision writes wire version 2.1. Earlier 2.0 development
+segments need their original reader. REQUEST carries RBM mode separately
+from batch read flags; persistence 0 is unknown (shared recent hit).
+FORWARD records the originating stream, cycle, ordinal, length, position
+and ring observed upon re-entry. Segment status includes the capture UUID
+and a count of refused parallel enrollments outside the segments.
+Read final status after all expected workers have finished and producers
+are sealed. Status obtained while launches can still arrive is provisional.
+
+The descriptive `requests.csv` retains scope and causal generation
+inference; `generation-diagnostics.csv` flags unordered lifecycle events
+separately. `shared-demand.csv` omits local and classified auxiliary reads
+and contains no future outcomes or inferred generation. All three remain
+development output pending the complete attribution and certification
+checks. In particular, client-driven maintenance may still have shared
+demand scope until its call sites are identified.

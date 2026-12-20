@@ -81,6 +81,7 @@
 #include "storage/smgr.h"
 #include "storage/read_stream.h"
 #include "utils/memdebug.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/spccache.h"
 
@@ -161,6 +162,8 @@ struct ReadStream
 	bool		fast_path;
 
 	/* Observation-only state, independent of the live buffer queue. */
+	MemoryContext trace_context;
+	MemoryContextCallback trace_cleanup;
 	uint64	   *trace_ids;
 	uint64		trace_stream;
 	uint64		trace_cycle;
@@ -183,6 +186,24 @@ static Exp37Origin exp37_stream_origins[EXP37_STREAMS][EXP37_QUEUE_IDS];
 static ReadStream *exp37_stream_users[EXP37_STREAMS];
 
 static void
+trace_stream_release_slot(void *arg)
+{
+	ReadStream **slot = arg;
+
+	*slot = NULL;
+}
+
+int
+Exp37StreamSlotsUsed(void)
+{
+	int used = 0;
+
+	for (int i = 0; i < EXP37_STREAMS; ++i)
+		used += exp37_stream_users[i] != NULL;
+	return used;
+}
+
+static void
 trace_stream_prepare(ReadStream *stream)
 {
 	if (!exp37_record_hook || stream->trace_ids || stream->trace_unavailable)
@@ -193,6 +214,13 @@ trace_stream_prepare(ReadStream *stream)
 		{
 			if (exp37_stream_users[i] == NULL)
 			{
+				stream->trace_context =
+					AllocSetContextCreate(GetMemoryChunkContext(stream),
+										  "EXP-37 stream slot", ALLOCSET_SMALL_SIZES);
+				stream->trace_cleanup.func = trace_stream_release_slot;
+				stream->trace_cleanup.arg = &exp37_stream_users[i];
+				MemoryContextRegisterResetCallback(stream->trace_context,
+												   &stream->trace_cleanup);
 				exp37_stream_users[i] = stream;
 				stream->trace_ids = exp37_stream_ids[i];
 				stream->trace_origins = exp37_stream_origins[i];
@@ -610,6 +638,13 @@ read_stream_start_pending_read(ReadStream *stream)
 	{
 		stream->trace_evidence->presented += nblocks + forwarded - stream->forwarded_buffers;
 		stream->trace_evidence->forwarded += forwarded;
+		if (forwarded && stream->trace_evidence->prefix == 0)
+		{
+			stream->trace_evidence->prefix = nblocks;
+			stream->trace_evidence->first = BufferGetBlockNumber(stream->buffers[buffer_index]);
+			stream->trace_evidence->forwarded_block =
+				BufferGetBlockNumber(stream->buffers[buffer_index + nblocks]);
+		}
 		if (forwarded && stream->trace_ids && !stream->trace_evidence->first_forwarded_id)
 			stream->trace_evidence->first_forwarded_id = stream->trace_ids[buffer_index + nblocks];
 	}
@@ -1622,7 +1657,11 @@ read_stream_reset(ReadStream *stream)
 	stream->trace_draining = true;
 	/* Unpin anything that wasn't consumed. */
 	while ((buffer = read_stream_next_buffer(stream, NULL)) != InvalidBuffer)
+	{
 		ReleaseBuffer(buffer);
+		if (stream->trace_evidence)
+			stream->trace_evidence->reset_queued++;
+	}
 
 	/* Unpin any unused forwarded buffers. */
 	index = stream->next_buffer_index;
@@ -1639,6 +1678,8 @@ read_stream_reset(ReadStream *stream)
 				stream->trace_ids[stream->queue_size + index] = 0;
 		}
 		ReleaseBuffer(buffer);
+		if (stream->trace_evidence)
+			stream->trace_evidence->reset_forwarded++;
 
 		stream->buffers[index] = InvalidBuffer;
 		if (index < stream->io_combine_limit - 1)
@@ -1671,15 +1712,21 @@ void
 read_stream_end(ReadStream *stream)
 {
 	read_stream_reset(stream);
-	if (stream->trace_ids)
-	{
-		for (int i = 0; i < EXP37_STREAMS; ++i)
-		{
-			if (exp37_stream_users[i] == stream)
-				exp37_stream_users[i] = NULL;
-		}
-	}
+	if (stream->trace_context)
+		MemoryContextDelete(stream->trace_context);
 	pfree(stream);
+}
+
+void
+Exp37StreamQueue(ReadStream *stream, BlockNumber *blocks, int capacity)
+{
+	Assert(capacity >= stream->pinned_buffers);
+	for (int i = 0; i < Min(capacity, stream->pinned_buffers); ++i)
+	{
+		int index = (stream->oldest_buffer_index + i) % stream->queue_size;
+
+		blocks[i] = BufferGetBlockNumber(stream->buffers[index]);
+	}
 }
 
 void

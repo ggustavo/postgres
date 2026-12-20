@@ -27,8 +27,8 @@ LAYOUTS = {
     3: ("RELATION", "14441444", "action spc db rel fork prior current extra"),
     4: ("STRATEGY", "814", "ring_id strategy capacity"),
     5: ("FLOW", "88444418888", "stream cycle node spc db rel present rows loops correlation tuples"),
-    6: ("REQUEST", "4441412148188844",
-        "spc db rel fork block persistence mode strategy ring ring_id scope "
+    6: ("REQUEST", "44414124148188844",
+        "spc db rel fork block persistence mode read_flags strategy ring ring_id scope "
         "stream cycle ordinal length position"),
     7: ("CONSUME", "81", "request reason"),
     8: ("DISCARD", "81", "request reason"),
@@ -42,7 +42,7 @@ LAYOUTS = {
     16: ("PROGRESS", "881414", "stream cycle stage block direction detail"),
     17: ("RESCAN", "88", "stream cycle"),
     18: ("END", "88", "stream cycle"),
-    19: ("FORWARD", "81", "request reason"),
+    19: ("FORWARD", "88884484", "request stream cycle ordinal length position ring_id block"),
     20: ("PREFETCH", "44414", "spc db rel fork block"),
     21: ("EDGE", "48", "from_producer from_sequence"),
     22: ("QUERY", "4441", "db transaction parent_context backend_type"),
@@ -83,7 +83,7 @@ def segment(path, capture, producer, ordinal):
         require(len(raw) == HEADER.size, f"{path.name}: truncated header")
         magic, major, minor, marker, size, uid, proc, number = HEADER.unpack(raw)
         require((magic, major, minor, marker, size) ==
-                (b"PGTRC002", 2, 0, ENDIAN, HEADER.size),
+                (b"PGTRC002", 2, 1, ENDIAN, HEADER.size),
                 f"{path.name}: unsupported segment header")
         require((uid, proc, number) == (capture.bytes, producer, ordinal),
                 f"{path.name}: unexpected capture, producer, or ordinal")
@@ -112,6 +112,8 @@ def segment(path, capture, producer, ordinal):
 def read_capture(manifest_path):
     manifest = json.loads(manifest_path.read_text())
     require(manifest["format"] == "PGTRC002", "unsupported manifest format")
+    require(type(manifest.get("refused_workers")) is int and manifest["refused_workers"] == 0,
+            "worker admission loss or missing worker inventory")
     capture = uuid.UUID(manifest["capture_id"])
     expected = manifest["expected_producers"]
     require(expected and len(set(expected)) == len(expected), "invalid producer inventory")
@@ -191,8 +193,14 @@ def validate(events, oracle=None):
     origins = set()
     outcomes = {}
     pins = {}
+    forwards = defaultdict(list)
+    current_phase = {}
+    phases = {}
     for event in events:
         fields = event.fields
+        if event.kind == "WINDOW":
+            current_phase[event.producer] = fields["phase"]
+        phases[event.key] = current_phase.get(event.producer)
         request = (event.producer, fields.get("request"))
         if event.kind == "REQUEST":
             origin = (event.producer, *(fields[k] for k in
@@ -202,6 +210,9 @@ def validate(events, oracle=None):
                     f"{event.key}: invalid request origin")
             require(fields["fork"] <= 3 and fields["block"] < 0xFFFFFFFF,
                     f"{event.key}: invalid page identity")
+            require(fields["scope"] in (0, 1, 2, 3), f"{event.key}: invalid scope")
+            require(bool(fields["ring"]) == bool(fields["ring_id"]),
+                    f"{event.key}: inconsistent ring identity")
             origins.add(origin)
             requests[event.key] = event
         elif event.kind in TERMINAL:
@@ -218,25 +229,61 @@ def validate(events, oracle=None):
         elif event.kind == "FORWARD":
             require(request in requests and request not in outcomes,
                     f"{event.key}: orphaned or completed forwarded request")
+            require(all(fields[key] == requests[request].fields[key] for key in
+                        ("stream", "cycle", "ordinal", "length", "position", "ring_id", "block")),
+                    f"{event.key}: repass context differs from original request")
+            forwards[request].append(event)
     require(requests.keys() == outcomes.keys(), "request with no outcome")
     require(not pins, "unreleased observed pin")
     if oracle is not None:
         for record in oracle:
             proc = record["producer"]
             match = record.get("filter", {})
+            case = record.get("case")
+            phase = record.get("phase")
+            scoped = [event for event in events if event.producer == proc and
+                      (phase is None or phases[event.key] == phase)]
             selected = []
-            for event in events:
-                if event.producer != proc:
-                    continue
+            for event in scoped:
                 request_id = event.fields.get("request")
-                source = (requests.get((proc, request_id)) if request_id else event)
+                source = requests.get((proc, request_id)) if request_id else event
                 if source is not None and all(source.fields.get(k) == v for k, v in match.items()):
                     selected.append(event)
-            actual = [event.fields["block"] for event in selected if event.kind == "REQUEST"]
-            require(actual == record["blocks"], f"producer {proc}: unexpected requests")
+            visits = [event for event in selected if event.kind == "REQUEST"]
+            require([event.fields["block"] for event in visits] == record["blocks"],
+                    f"producer {proc}: unexpected requests")
             for kind, count in record["counts"].items():
                 require(sum(event.kind == kind for event in selected) == count,
                         f"producer {proc}: independently counted {kind} differs")
+            if case in ("C2-full", "C2-drain"):
+                require(len(visits) == 4 and [e.fields["block"] for e in visits] == list(range(4)),
+                        f"{case}: expected four native visits in order")
+                head, second, forwarded, _ = visits
+                require(head.fields["stream"] != 0 and all(
+                    all(event.fields[key] == head.fields[key] for key in
+                        ("stream", "cycle", "ring_id", "ring"))
+                    and event.context == head.context for event in visits),
+                    f"{case}: requests cross flow, cycle, context or ring")
+                require(all(event.fields["ordinal"] == head.fields["ordinal"] and
+                            event.fields["position"] == i and
+                            event.fields["length"] == head.fields["length"]
+                            for i, event in enumerate((head, second, forwarded))),
+                        f"{case}: split prefix and repass have different origins")
+                require([len(forwards[event.key]) for event in visits] == [0, 0, 1, 0],
+                        f"{case}: request 2 was not the sole repass")
+                expected = [("CONSUME", 0)] * 4 if case == "C2-full" else (
+                    [("CONSUME", 0)] + [("DISCARD", 1)] * 3)
+                require([(outcomes[event.key].kind, outcomes[event.key].fields["reason"])
+                         for event in visits] == expected, f"{case}: wrong outcome by origin")
+            if case in ("C1b", "C5-read", "C5-write"):
+                page = record.get("dirty_page")
+                require(phase is not None and isinstance(page, dict) and set(page) == set(PAGE_FIELDS),
+                        f"{case}: missing native phase or complete dirty page")
+                dirty = [event.fields for event in scoped if event.kind == "DIRTY" and
+                         all(event.fields[key] == page[key] for key in PAGE_FIELDS[:-1])]
+                expected = {"C1b": 2, "C5-read": 0, "C5-write": 1}[case]
+                require(len(dirty) == expected and all(fields == page for fields in dirty),
+                        f"{case}: dirty marks differ by producer, phase or block")
     return requests, outcomes
 
 
@@ -276,11 +323,16 @@ def page_generations(events):
         )
         generation = "initial"
         last = None
+        incomparable = False
         for event in affected:
             if before(request, event):
                 continue
-            if not before(event, request) or (last is not None and not before(last, event)):
+            if not before(event, request):
+                incomparable = True
+                continue
+            if last is not None and not before(last, event):
                 generation = None
+                incomparable = True
                 break
             last = event
             generation = (None if event.fields["action"] in (3, 5) else
@@ -288,7 +340,7 @@ def page_generations(events):
         # Local temporary files have a producer-specific namespace.
         if generation is not None and request.fields["scope"] == 2:
             generation = f"local.{request.producer}.{generation}"
-        yield request.key, generation
+        yield request.key, (generation, incomparable)
 
 def export(events, outcomes, output):
     generation = dict(page_generations(events))
@@ -298,18 +350,33 @@ def export(events, outcomes, output):
         req = csv.writer(reqfile)
         result = csv.writer(resultfile)
         req.writerow(("producer", "request", "time_ns", *PAGE_FIELDS, "generation",
-                      "stream", "cycle", "ordinal", "position", "outcome"))
+                      "scope", "stream", "cycle", "ordinal", "position", "outcome"))
         result.writerow(("producer", "request", "time_ns", "outcome", "reason"))
         for event in events:
             if event.kind == "REQUEST":
                 req.writerow((event.producer, event.sequence, event.time_ns,
-                              *(event.fields[key] for key in PAGE_FIELDS), generation[event.key],
+                              *(event.fields[key] for key in PAGE_FIELDS), generation[event.key][0], event.fields["scope"],
                               *(event.fields[key] for key in
                                 ("stream", "cycle", "ordinal", "position")),
                               outcomes[event.key].kind))
             elif event.kind in TERMINAL:
                 result.writerow((event.producer, event.fields["request"], event.time_ns,
                                  event.kind, event.fields["reason"]))
+    with (output / "shared-demand.csv").open("w", newline="") as file:
+        demand = csv.writer(file)
+        demand.writerow(("producer", "request", "time_ns", *PAGE_FIELDS,
+                         "scope", "stream", "cycle", "ordinal", "position"))
+        for event in events:
+            if event.kind == "REQUEST" and event.fields["scope"] == 1:
+                demand.writerow((event.producer, event.sequence, event.time_ns,
+                                 *(event.fields[key] for key in PAGE_FIELDS),
+                                 *(event.fields[key] for key in
+                                   ("scope", "stream", "cycle", "ordinal", "position"))))
+    with (output / "generation-diagnostics.csv").open("w", newline="") as file:
+        diagnostic = csv.writer(file)
+        diagnostic.writerow(("producer", "request", "unordered_lifecycle"))
+        for key, (_, incomparable) in generation.items():
+            diagnostic.writerow((*key, int(incomparable)))
     with (output / "events.jsonl").open("w") as file:
         for event in events:
             print(json.dumps(vars(event), separators=(",", ":")), file=file)
@@ -364,6 +431,10 @@ def assemble(descriptor, status_path, output):
     status = json.loads(status_path.read_text())
     require(manifest.get("coverage") == "development", "capture requires a coverage declaration")
     capture = uuid.UUID(manifest["capture_id"])
+    require(uuid.UUID(status["capture_id"]) == capture, "status belongs to another capture")
+    require(type(status["refused_workers"]) is int and status["refused_workers"] == 0,
+            "worker admission loss")
+    manifest["refused_workers"] = status["refused_workers"]
     require(1 <= status["expected"] <= 16, "invalid expected producer count")
     expected = list(range(1, status["expected"] + 1))
     require([entry["id"] for entry in status["producers"]] == expected,

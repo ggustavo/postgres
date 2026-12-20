@@ -50,6 +50,7 @@ typedef struct TraceShared
 	uint32 expected;
 	uint32 expected_clients;
 	uint32 enrolled;
+	uint32 refused_workers;
 	uint32 byte_limit;
 	uint64 origin;
 	pg_uuid_t capture_id;
@@ -135,7 +136,7 @@ static const char *const trace_widths[] = {
 	[EXP37_RELATION] = "14441444",
 	[EXP37_STRATEGY] = "814",
 	[EXP37_FLOW] = "88444418888",
-	[EXP37_REQUEST] = "4441412148188844",
+	[EXP37_REQUEST] = "44414124148188844",
 	[EXP37_CONSUME] = "81",
 	[EXP37_DISCARD] = "81",
 	[EXP37_ERROR] = "81",
@@ -148,7 +149,7 @@ static const char *const trace_widths[] = {
 	[EXP37_PROGRESS] = "881414",
 	[EXP37_RESCAN] = "88",
 	[EXP37_END] = "88",
-	[EXP37_FORWARD] = "81",
+	[EXP37_FORWARD] = "88884484",
 	[EXP37_PREFETCH] = "44414",
 	[EXP37_EDGE] = "48",
 	[EXP37_QUERY] = "4441",
@@ -252,7 +253,7 @@ trace_allocate_slot(void)
 	memcpy(dst, "PGTRC002", 8);
 	dst += 8;
 	write_word(&dst, 2, 2);
-	write_word(&dst, 0, 2);
+	write_word(&dst, 1, 2);
 	write_word(&dst, 0x01020304, 4);
 	write_word(&dst, TRACE_HEADER_BYTES, 4);
 	memcpy(dst, trace->capture_id.data, UUID_LEN);
@@ -300,14 +301,20 @@ trace_join_parallel(int leader_pid, int worker_number)
 	if (!trace || producer_index >= 0)
 		return;
 	SpinLockAcquire(&trace->enroll_lock);
-	if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN)
+	if (pg_atomic_read_u32(&trace->phase) >= TRACE_OPEN)
 	{
 		for (uint32 i = 0; i < trace->enrolled; ++i)
 			if (trace->slots[i].pid == leader_pid &&
 				!pg_atomic_read_u32(&trace->slots[i].sealed))
 				leader = i + 1;
-		if (leader && trace->enrolled < trace->expected)
-			trace_allocate_slot();
+		if (leader)
+		{
+			if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
+				trace->enrolled < trace->expected)
+				trace_allocate_slot();
+			else if (trace->refused_workers < PG_UINT32_MAX)
+				trace->refused_workers++;
+		}
 	}
 	SpinLockRelease(&trace->enroll_lock);
 	if (producer)
@@ -344,11 +351,15 @@ PG_FUNCTION_INFO_V1(exp37_trace_stop);
 Datum
 exp37_trace_stop(PG_FUNCTION_ARGS)
 {
-	uint32 expected = TRACE_OPEN;
-
 	trace_admin();
-	if (!pg_atomic_compare_exchange_u32(&trace->phase, &expected, TRACE_DRAINING))
+	SpinLockAcquire(&trace->enroll_lock);
+	if (pg_atomic_read_u32(&trace->phase) != TRACE_OPEN)
+	{
+		SpinLockRelease(&trace->enroll_lock);
 		elog(ERROR, "EXP-37 capture is not open");
+	}
+	pg_atomic_write_u32(&trace->phase, TRACE_DRAINING);
+	SpinLockRelease(&trace->enroll_lock);
 	PG_RETURN_VOID();
 }
 
@@ -398,13 +409,19 @@ Datum
 exp37_trace_status(PG_FUNCTION_ARGS)
 {
 	StringInfoData buf;
+	uint32 refused_workers;
 
 	trace_admin();
 	if (pg_atomic_read_u32(&trace->phase) != TRACE_DRAINING)
 		elog(ERROR, "EXP-37 capture has not stopped");
+	SpinLockAcquire(&trace->enroll_lock);
+	refused_workers = trace->refused_workers;
+	SpinLockRelease(&trace->enroll_lock);
 	initStringInfo(&buf);
-	appendStringInfo(&buf, "{\"reserved_bytes\":%zu,\"expected\":%u,\"producers\":[",
-					 sizeof(TraceShared), trace->expected);
+	appendStringInfo(&buf, "{\"capture_id\":\"%s\",\"reserved_bytes\":%zu,\"expected\":%u,"
+					 "\"refused_workers\":%u,\"producers\":[",
+					 DatumGetCString(DirectFunctionCall1(uuid_out, UUIDPGetDatum(&trace->capture_id))),
+					 sizeof(TraceShared), trace->expected, refused_workers);
 	for (uint32 i = 0; i < trace->expected; ++i)
 	{
 		TraceSlot *slot = &trace->slots[i];
@@ -440,6 +457,8 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 	int acquired = 0;
 	int released = 0;
 	int dirty_calls = 0;
+	uint64 start_ns = 0;
+	uint64 last_release_ns = 0;
 
 	trace_admin();
 	dirty = strcmp(pattern, "C1b") == 0;
@@ -460,7 +479,11 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 	{
 		BlockNumber block = iterations <= 3 ? (dirty && i == 1 ? 8 : 7) :
 			(i + 1000 * (client % 10) + 128 * (client / 10)) % 1024;
-		Buffer buffer = ReadBuffer(rel, block);
+		Buffer buffer;
+
+		if (iterations == 1000 && i == 0)
+			start_ns = trace_now();
+		buffer = ReadBuffer(rel, block);
 
 		acquired++;
 		if (dirty && i == 2)
@@ -483,13 +506,16 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 			LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 		}
 		ReleaseBuffer(buffer);
+		if (iterations == 1000 && i == iterations - 1)
+			last_release_ns = trace_now();
 		released++;
 	}
 	table_close(rel, AccessShareLock);
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
 									  CStringGetDatum(psprintf(
-										  "{\"calls\":%d,\"pins\":%d,\"unpins\":%d,\"dirty\":%d}",
-										  iterations, acquired, released, dirty_calls))));
+										  "{\"calls\":%d,\"pins\":%d,\"unpins\":%d,\"dirty\":%d,"
+										  "\"start_ns\":" UINT64_FORMAT ",\"last_release_ns\":" UINT64_FORMAT "}",
+										  iterations, acquired, released, dirty_calls, start_ns, last_release_ns))));
 }
 
 PG_FUNCTION_INFO_V1(exp37_trace_stream);
@@ -510,8 +536,13 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 	int count = 0;
 	int queued;
 	int forwarded;
+	int slots_before = Exp37StreamSlotsUsed();
+	BlockNumber queue[3];
 
 	trace_admin();
+	if (strcmp(pattern, "balance") == 0)
+		PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in,
+										 CStringGetDatum(psprintf("{\"slots\":%d}", slots_before))));
 	if (!probe && !drain && strcmp(pattern, "full") != 0)
 		elog(ERROR, "invalid EXP-37 stream pattern");
 
@@ -544,7 +575,10 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 		bool wait = StartReadBuffersTraced(&operation, buffers, 1, &length,
 										  READ_BUFFERS_SYNCHRONOUSLY, true, &batch);
 
-		if (length != 1 || !BufferIsValid(buffers[1]))
+		if (length != 1 || !BufferIsValid(buffers[1]) ||
+			BufferGetBlockNumber(buffers[0]) != 1 ||
+			BufferGetBlockNumber(buffers[1]) != 2 ||
+			Exp37ProbeBufferPins(buffers[1]) != 1)
 			elog(ERROR, "EXP-37 forwarded probe did not obtain the expected split");
 		if (wait)
 			WaitReadBuffers(&operation);
@@ -557,6 +591,8 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 	{
 		while ((buffer = read_stream_next_buffer(stream, NULL)) != InvalidBuffer)
 		{
+			if (BufferGetBlockNumber(buffer) != count)
+				elog(ERROR, "EXP-37 C2 delivered a block out of order");
 			if (count > 0)
 				appendStringInfoChar(&output, ',');
 			appendStringInfo(&output, "%u", BufferGetBlockNumber(buffer));
@@ -568,24 +604,42 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 	}
 	Exp37StreamDepth(stream, &queued, &forwarded);
 	if (!probe && (evidence.presented != 4 || count != (drain ? 1 : 4) ||
-					   (drain && (queued != 3 || forwarded != 0)) ||
-					   (!drain && exp37_record_hook && (!evidence.first_forwarded_id ||
-						evidence.first_forwarded_id != evidence.first_repassed_id))))
+				   evidence.prefix != 2 || evidence.first != 0 ||
+				   evidence.forwarded_block != 2 ||
+				   (drain && (queued != 3 || forwarded != 0)) ||
+				   (exp37_record_hook && (!evidence.first_forwarded_id ||
+					evidence.first_forwarded_id != evidence.first_repassed_id))))
 		elog(ERROR, "EXP-37 C2 did not exercise the required visits, cut, or drain before reset");
+	appendStringInfoString(&output, "],\"queue_before\":[");
+	if (drain)
+	{
+		Exp37StreamQueue(stream, queue, lengthof(queue));
+		if (queue[0] != 1 || queue[1] != 2 || queue[2] != 3)
+			elog(ERROR, "EXP-37 C2 drain queue differs from the native sequence");
+		appendStringInfo(&output, "%u,%u,%u", queue[0], queue[1], queue[2]);
+	}
 	appendStringInfo(&output,
-					 "],\"queued_before\":%d,\"forwarded_before\":%d,"
+					 "],\"prefix\":%d,\"first\":%u,\"forwarded_block\":%u,"
+					 "\"queued_before\":%d,\"forwarded_before\":%d,"
 					 "\"presented\":%d,\"forwarded\":%d,"
 					 "\"first_forwarded_id\":" UINT64_FORMAT
 					 ",\"first_repassed_id\":" UINT64_FORMAT,
+					 evidence.prefix, evidence.first, evidence.forwarded_block,
 					 queued, forwarded, evidence.presented, evidence.forwarded,
 					 evidence.first_forwarded_id, evidence.first_repassed_id);
 	read_stream_reset(stream);
 	Exp37StreamDepth(stream, &queued, &forwarded);
-	if (queued || forwarded || (probe && Exp37ProbeBufferPins(probe_buffer) > 0))
+	if (queued || forwarded || evidence.reset_forwarded != (probe ? 1 : 0) ||
+		evidence.reset_queued != (drain ? 3 : 0) ||
+		(probe && Exp37ProbeBufferPins(probe_buffer) != 0))
 		elog(ERROR, "EXP-37 C2 reset left a pin or queue entry");
-	appendStringInfo(&output, ",\"queued_after\":%d,\"forwarded_after\":%d}",
-					 queued, forwarded);
 	read_stream_end(stream);
+	if (Exp37StreamSlotsUsed() != slots_before)
+		elog(ERROR, "EXP-37 C2 left a stream observation slot");
+	appendStringInfo(&output, ",\"queued_after\":%d,\"forwarded_after\":%d,"
+					 "\"reset_queued\":%d,\"reset_forwarded\":%d,\"slots_after\":%d}",
+					 queued, forwarded, evidence.reset_queued, evidence.reset_forwarded,
+					 Exp37StreamSlotsUsed());
 	table_close(rel, AccessShareLock);
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(output.data)));
 }
