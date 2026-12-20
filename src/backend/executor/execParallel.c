@@ -1530,9 +1530,6 @@ ParallelQueryMain(dsm_segment *seg, shm_toc *toc)
 	dsa_area   *area;
 	ParallelWorkerContext pwcxt;
 
-	if (exp37_parallel_join_hook && MyProc->lockGroupLeader)
-		exp37_parallel_join_hook(MyProc->lockGroupLeader->pid, ParallelWorkerNumber);
-
 	/* Get fixed-size state. */
 	fpes = shm_toc_lookup(toc, PARALLEL_KEY_EXECUTOR_FIXED, false);
 	exp37_parent_context = fpes->trace_parent_context;

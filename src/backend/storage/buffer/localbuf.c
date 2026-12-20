@@ -517,6 +517,15 @@ MarkLocalBufferDirty(Buffer buffer)
 
 	bufHdr = GetLocalBufferDescriptor(bufid);
 
+	if (exp37_record_hook)
+	{
+		RelFileLocatorBackend locator = {.locator = BufTagGetRelFileLocator(&bufHdr->tag),
+			.procNumber = MyProcNumber};
+
+		Exp37ScopedPageEvent(EXP37_DIRTY, locator, BufTagGetForkNum(&bufHdr->tag),
+							 bufHdr->tag.blockNum);
+	}
+
 	buf_state = pg_atomic_read_u64(&bufHdr->state);
 
 	if (!(buf_state & BM_DIRTY))
@@ -867,7 +876,6 @@ void
 UnpinLocalBuffer(Buffer buffer)
 {
 	UnpinLocalBufferNoOwner(buffer);
-	Exp37LocalUnpin(buffer, false);
 	ResourceOwnerForgetBuffer(CurrentResourceOwner, buffer);
 }
 

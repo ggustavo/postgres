@@ -34,6 +34,7 @@
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "pgstat.h"
+#include "storage/exp37_trace.h"
 #include "storage/ipc.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
@@ -625,6 +626,10 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 	 */
 	for (i = 0; i < pcxt->nworkers_to_launch; ++i)
 	{
+		uint32 launch = exp37_parallel_reserve_hook ? exp37_parallel_reserve_hook(i) : 0;
+
+		pcxt->worker[i].exp37_launch = launch;
+		memcpy(worker.bgw_extra + sizeof(int), &launch, sizeof(launch));
 		memcpy(worker.bgw_extra, &i, sizeof(int));
 		if (!any_registrations_failed &&
 			RegisterDynamicBackgroundWorker(&worker,
@@ -632,6 +637,8 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 		{
 			shm_mq_set_handle(pcxt->worker[i].error_mqh,
 							  pcxt->worker[i].bgwhandle);
+			if (launch)
+				exp37_parallel_result_hook(launch, true, false);
 			pcxt->nworkers_launched++;
 		}
 		else
@@ -645,6 +652,8 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 			 * for those workers.  Otherwise, we'll wait for them to start,
 			 * but they never will.
 			 */
+			if (launch)
+				exp37_parallel_result_hook(launch, false, true);
 			any_registrations_failed = true;
 			pcxt->worker[i].bgwhandle = NULL;
 			shm_mq_detach(pcxt->worker[i].error_mqh);
@@ -951,6 +960,9 @@ WaitForParallelWorkersToExit(ParallelContext *pcxt)
 			ereport(FATAL,
 					(errcode(ERRCODE_ADMIN_SHUTDOWN),
 					 errmsg("postmaster exited during a parallel transaction")));
+
+		if (pcxt->worker[i].exp37_launch)
+			exp37_parallel_result_hook(pcxt->worker[i].exp37_launch, true, true);
 
 		/* Release memory. */
 		pfree(pcxt->worker[i].bgwhandle);
@@ -1316,6 +1328,7 @@ AtEOXact_Parallel(bool isCommit)
 void
 ParallelWorkerMain(Datum main_arg)
 {
+	uint32 exp37_launch;
 	dsm_segment *seg;
 	shm_toc    *toc;
 	FixedParallelState *fps;
@@ -1350,6 +1363,8 @@ ParallelWorkerMain(Datum main_arg)
 	/* Determine and set our parallel worker number. */
 	Assert(ParallelWorkerNumber == -1);
 	memcpy(&ParallelWorkerNumber, MyBgworkerEntry->bgw_extra, sizeof(int));
+
+	memcpy(&exp37_launch, MyBgworkerEntry->bgw_extra + sizeof(int), sizeof(exp37_launch));
 
 	/* Set up a memory context to work in, just for cleanliness. */
 	CurrentMemoryContext = AllocSetContextCreate(TopMemoryContext,
@@ -1457,6 +1472,9 @@ ParallelWorkerMain(Datum main_arg)
 											  fps->authenticated_user_id,
 											  BGWORKER_BYPASS_ALLOWCONN |
 											  BGWORKER_BYPASS_ROLELOGINCHECK);
+
+	if (exp37_launch && exp37_parallel_join_hook)
+		exp37_parallel_join_hook(exp37_launch, fps->parallel_leader_pid, ParallelWorkerNumber);
 
 	/*
 	 * Set the client encoding to the database encoding, since that is what

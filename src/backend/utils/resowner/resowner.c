@@ -45,6 +45,9 @@
  */
 #include "postgres.h"
 
+#include "storage/buf_internals.h"
+#include "storage/exp37_trace.h"
+
 #include "common/hashfn.h"
 #include "common/int.h"
 #include "lib/ilist.h"
@@ -216,6 +219,51 @@ static void ReleaseAuxProcessResourcesCallback(int code, Datum arg);
  *****************************************************************************/
 
 /*
+ * Buffer resources use the low 32 bits of Datum. Keep the observation token
+ * in the other word without enlarging the native owner arrays or hash.
+ */
+static inline Datum
+resource_value(Datum stored, const ResourceOwnerDesc *kind)
+{
+	return kind == &buffer_resowner_desc ? Int32GetDatum(DatumGetInt32(stored)) : stored;
+}
+
+static inline void
+resource_trace_release(Datum stored, const ResourceOwnerDesc *kind, bool cleanup)
+{
+	if (kind == &buffer_resowner_desc && exp37_record_hook)
+	{
+		unsigned token = (stored ^ resource_value(stored, kind)) >> 32;
+
+		if (token)
+			Exp37ReleasePin(token, DatumGetInt32(stored), cleanup);
+	}
+}
+
+bool
+ResourceOwnerBindBufferTrace(ResourceOwner owner, int32 buffer, unsigned token)
+{
+	Datum value = Int32GetDatum(buffer);
+
+	Assert(token > 0);
+	for (int i = owner->narr - 1; i >= 0; --i)
+	{
+		ResourceElem *entry = &owner->arr[i];
+
+		if (entry->kind == &buffer_resowner_desc &&
+			resource_value(entry->item, entry->kind) == value)
+		{
+			if (entry->item != value)
+				return false;
+			entry->item = value ^ ((uint64) token << 32);
+			return true;
+		}
+	}
+	/* A moved or absent entry cannot be safely guessed in the hash. */
+	return false;
+}
+
+/*
  * Hash function for value+kind combination.
  */
 static inline uint32
@@ -231,7 +279,7 @@ hash_resource_elem(Datum value, const ResourceOwnerDesc *kind)
 	 * 'kind' into the hash.  Just add it with hash_combine(), it perturbs the
 	 * result enough for our purposes.
 	 */
-	return hash_combine64(murmurhash64((uint64) value),
+	return hash_combine64(murmurhash64(resource_value(value, kind)),
 						  (uint64) (uintptr_t) kind);
 }
 
@@ -390,7 +438,7 @@ ResourceOwnerReleaseAll(ResourceOwner owner, ResourceReleasePhase phase,
 			char	   *res_str;
 
 			res_str = kind->DebugPrint ?
-				kind->DebugPrint(value)
+				kind->DebugPrint(resource_value(value, kind))
 				: psprintf("%s %p", kind->name, DatumGetPointer(value));
 			elog(WARNING, "resource was not closed: %s", res_str);
 			pfree(res_str);
@@ -407,7 +455,8 @@ ResourceOwnerReleaseAll(ResourceOwner owner, ResourceReleasePhase phase,
 		else
 			owner->nhash = nitems;
 
-		kind->ReleaseResource(value);
+		resource_trace_release(value, kind, true);
+		kind->ReleaseResource(resource_value(value, kind));
 	}
 }
 
@@ -582,9 +631,10 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 	/* Search through all items in the array first. */
 	for (int i = owner->narr - 1; i >= 0; i--)
 	{
-		if (owner->arr[i].item == value &&
+		if (resource_value(owner->arr[i].item, kind) == value &&
 			owner->arr[i].kind == kind)
 		{
+			resource_trace_release(owner->arr[i].item, kind, false);
 			owner->arr[i] = owner->arr[owner->narr - 1];
 			owner->narr--;
 
@@ -604,9 +654,10 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 		idx = hash_resource_elem(value, kind) & mask;
 		for (uint32 i = 0; i < owner->capacity; i++)
 		{
-			if (owner->hash[idx].item == value &&
+			if (resource_value(owner->hash[idx].item, kind) == value &&
 				owner->hash[idx].kind == kind)
 			{
+				resource_trace_release(owner->hash[idx].item, kind, false);
 				owner->hash[idx].item = (Datum) 0;
 				owner->hash[idx].kind = NULL;
 				owner->nhash--;
@@ -847,7 +898,8 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->narr--;
 			i--;
 
-			kind->ReleaseResource(value);
+			resource_trace_release(value, kind, true);
+			kind->ReleaseResource(resource_value(value, kind));
 		}
 	}
 
@@ -862,7 +914,8 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->hash[i].kind = NULL;
 			owner->nhash--;
 
-			kind->ReleaseResource(value);
+			resource_trace_release(value, kind, true);
+			kind->ReleaseResource(resource_value(value, kind));
 		}
 	}
 	owner->releasing = false;

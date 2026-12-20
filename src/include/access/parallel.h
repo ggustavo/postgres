@@ -28,6 +28,7 @@ typedef struct ParallelWorkerInfo
 {
 	BackgroundWorkerHandle *bgwhandle;
 	shm_mq_handle *error_mqh;
+	uint32		exp37_launch;
 } ParallelWorkerInfo;
 
 typedef struct ParallelContext

@@ -35,6 +35,7 @@
 #include "storage/aio.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
+#include "storage/exp37_trace.h"
 #include "storage/md.h"
 #include "storage/relfilelocator.h"
 #include "storage/smgr.h"
@@ -378,6 +379,9 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 	int			ret;
 	int			save_errno;
 
+	bool provisional = false;
+	bool warned = false;
+
 	path = relpath(rlocator, forknum);
 
 	/*
@@ -391,6 +395,7 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 		{
 			/* Prevent other backends' fds from holding on to the disk space */
 			ret = do_truncate(path.str);
+			warned = ret < 0 && errno != ENOENT;
 
 			/* Forget any pending sync requests for the first segment */
 			save_errno = errno;
@@ -407,6 +412,7 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 			if (ret < 0 && errno != ENOENT)
 			{
 				save_errno = errno;
+				warned = true;
 				ereport(WARNING,
 						(errcode_for_file_access(),
 						 errmsg("could not remove file \"%s\": %m", path.str)));
@@ -418,6 +424,9 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 	{
 		/* Prevent other backends' fds from holding on to the disk space */
 		ret = do_truncate(path.str);
+
+		provisional = true;
+		warned = ret < 0 && errno != ENOENT;
 
 		/* Register request to unlink first segment later */
 		save_errno = errno;
@@ -452,8 +461,12 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 				 * Prevent other backends' fds from holding on to the disk
 				 * space.  We're done if we see ENOENT, though.
 				 */
-				if (do_truncate(segpath.str) < 0 && errno == ENOENT)
-					break;
+				if (do_truncate(segpath.str) < 0)
+				{
+					if (errno == ENOENT)
+						break;
+					warned = true;
+				}
 
 				/*
 				 * Forget any pending sync requests for this segment before we
@@ -466,13 +479,22 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 			{
 				/* ENOENT is expected after the last segment... */
 				if (errno != ENOENT)
+				{
+					warned = true;
 					ereport(WARNING,
 							(errcode_for_file_access(),
 							 errmsg("could not remove file \"%s\": %m", segpath.str)));
+				}
 				break;
 			}
 		}
 	}
+	save_errno = errno;
+	Exp37PhysicalChange(warned ? EXP37_PHYSICAL_DROP_WARNING :
+						provisional ? EXP37_PHYSICAL_DROP_DEFERRED : EXP37_PHYSICAL_DROP,
+						rlocator, forknum, 0);
+	errno = save_errno;
+
 }
 
 /*
@@ -1956,13 +1978,23 @@ int
 mdunlinkfiletag(const FileTag *ftag, char *path)
 {
 	RelPathStr	p;
+	int			result;
+	int			save_errno;
+	RelFileLocatorBackend locator = {.locator = ftag->rlocator,
+		.procNumber = INVALID_PROC_NUMBER};
 
 	/* Compute the path. */
 	p = relpathperm(ftag->rlocator, MAIN_FORKNUM);
 	strlcpy(path, p.str, MAXPGPATH);
 
 	/* Try to unlink the file. */
-	return unlink(path);
+	result = unlink(path);
+	save_errno = errno;
+	Exp37PhysicalChange(result == 0 || save_errno == ENOENT ?
+						EXP37_PHYSICAL_DROP_FINAL : EXP37_PHYSICAL_DROP_WARNING,
+						locator, MAIN_FORKNUM, 0);
+	errno = save_errno;
+	return result;
 }
 
 /*

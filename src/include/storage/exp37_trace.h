@@ -4,6 +4,7 @@
 
 #include "storage/block.h"
 #include "storage/buf.h"
+#include "storage/procnumber.h"
 #include "storage/relfilelocator.h"
 
 typedef enum Exp37Kind
@@ -32,7 +33,8 @@ typedef enum Exp37Kind
 	EXP37_QUERY,
 	EXP37_BITMAP,
 	EXP37_RANGE,
-	EXP37_STREAM_ABORT
+	EXP37_STREAM_ABORT,
+	EXP37_AIO_PAGE
 } Exp37Kind;
 
 /* The hook serializes integer words explicitly as little-endian u64. */
@@ -61,6 +63,7 @@ typedef struct Exp37Batch
 	uint32		length;
 	uint32		offset;
 	uint64		active_request;
+	bool		direct;
 } Exp37Batch;
 
 extern uint64 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork,
@@ -68,8 +71,9 @@ extern uint64 Exp37BeginRequest(RelFileLocator locator, ForkNumber fork,
 							   int strategy, int ring_capacity, uint64 ring_id,
 							   const Exp37Batch *batch, unsigned position);
 extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
-extern void Exp37LocalUnpin(Buffer buffer, bool aborting);
+extern void Exp37ReleasePin(unsigned slot, Buffer buffer, bool cleanup);
 extern int Exp37ProbeBufferPins(Buffer buffer);
+extern uint64 Exp37NativePinBalance(void);
 extern void Exp37Finish(Exp37Kind kind, uint64 request, unsigned reason);
 extern uint64 Exp37NewOrdinal(void);
 struct BufferAccessStrategyData;
@@ -83,17 +87,55 @@ Exp37Record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	return 0;
 }
 
+/* Physical lifecycle is visible even when its backend has no event segment. */
+typedef enum Exp37PhysicalAction
+{
+	EXP37_PHYSICAL_CREATE = 1,
+	EXP37_PHYSICAL_TRUNCATE,
+	EXP37_PHYSICAL_DROP,
+	EXP37_PHYSICAL_DROP_DEFERRED,
+	EXP37_PHYSICAL_DROP_WARNING,
+	EXP37_PHYSICAL_DROP_FINAL
+} Exp37PhysicalAction;
+
+typedef uint64 (*Exp37GenerationHook) (RelFileLocatorBackend locator,
+									  ForkNumber fork, BlockNumber block);
+typedef void (*Exp37PhysicalHook) (Exp37PhysicalAction action,
+								  RelFileLocatorBackend locator,
+								  ForkNumber fork, BlockNumber from);
+extern PGDLLIMPORT Exp37GenerationHook exp37_generation_hook;
+extern PGDLLIMPORT Exp37PhysicalHook exp37_physical_hook;
+
 static inline void
-Exp37PageEvent(Exp37Kind kind, RelFileLocator locator, ForkNumber fork,
-			   BlockNumber block)
+Exp37PhysicalChange(Exp37PhysicalAction action, RelFileLocatorBackend locator,
+					ForkNumber fork, BlockNumber from)
+{
+	if (exp37_physical_hook)
+		exp37_physical_hook(action, locator, fork, from);
+}
+
+static inline void
+Exp37ScopedPageEvent(Exp37Kind kind, RelFileLocatorBackend locator, ForkNumber fork,
+					 BlockNumber block)
 {
 	if (exp37_record_hook)
 	{
-		uint64 fields[] = {locator.spcOid, locator.dbOid, locator.relNumber,
-			fork, block};
+		RelFileLocator rel = locator.locator;
+		uint64 generation = exp37_generation_hook ?
+			exp37_generation_hook(locator, fork, block) : 0;
+		uint64 fields[] = {rel.spcOid, rel.dbOid, rel.relNumber, fork, block, generation,
+			RelFileLocatorBackendIsTemp(locator)};
 
 		Exp37Record(kind, 0, fields, lengthof(fields));
 	}
+}
+
+static inline void
+Exp37PageEvent(Exp37Kind kind, RelFileLocator rel, ForkNumber fork, BlockNumber block)
+{
+	RelFileLocatorBackend locator = {.locator = rel, .procNumber = INVALID_PROC_NUMBER};
+
+	Exp37ScopedPageEvent(kind, locator, fork, block);
 }
 
 static inline void
@@ -117,8 +159,12 @@ extern void Exp37IndexPlan(struct IndexScanDescData *scan, const struct Plan *pl
 extern void Exp37StreamBind(struct ReadStream *stream, uint64 scan, uint64 cycle);
 extern PGDLLIMPORT uint64 exp37_current_scan;
 extern PGDLLIMPORT uint64 exp37_current_cycle;
-typedef void (*Exp37ParallelJoinHook) (int leader_pid, int worker_number);
+typedef uint32 (*Exp37ParallelReserveHook) (int worker_number);
+typedef void (*Exp37ParallelJoinHook) (uint32 launch, int leader_pid, int worker_number);
+typedef void (*Exp37ParallelResultHook) (uint32 launch, bool registered, bool exited);
+extern PGDLLIMPORT Exp37ParallelReserveHook exp37_parallel_reserve_hook;
 extern PGDLLIMPORT Exp37ParallelJoinHook exp37_parallel_join_hook;
+extern PGDLLIMPORT Exp37ParallelResultHook exp37_parallel_result_hook;
 typedef struct Exp37StreamEvidence
 {
 	int			presented;

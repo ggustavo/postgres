@@ -19,6 +19,8 @@
 
 #include "postgres.h"
 
+#include "storage/exp37_trace.h"
+
 #include "access/visibilitymap.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -701,6 +703,8 @@ smgrDoPendingDeletes(bool isCommit)
 			{
 				SMgrRelation srel;
 
+				Exp37RelationEvent(isCommit ? 6 : 7, pending->rlocator, 255,
+								   nestLevel, pending->nestLevel, 0);
 				srel = smgropen(pending->rlocator, pending->procNumber);
 
 				/* allocate the initial array, or extend it, if needed */

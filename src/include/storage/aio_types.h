@@ -15,6 +15,8 @@
 #ifndef AIO_TYPES_H
 #define AIO_TYPES_H
 
+#include "port/pg_iovec.h"
+
 #include "storage/block.h"
 #include "storage/relfilelocator.h"
 
@@ -127,10 +129,26 @@ StaticAssertDecl(sizeof(PgAioResult) == 8,
  * Contains sufficient information to be able, in case the IO [partially]
  * fails, to log/raise an error under control of the IO issuing code.
  */
+/* One byte per completed position, emitted only for traced readv. */
+typedef enum PgAioTracePageStatus
+{
+	PGAIO_TRACE_OK,
+	PGAIO_TRACE_RETRY,
+	PGAIO_TRACE_ZERO,
+	PGAIO_TRACE_IGNORED_CHECKSUM,
+	PGAIO_TRACE_FATAL_IO,
+	PGAIO_TRACE_FATAL_VERIFY
+} PgAioTracePageStatus;
+
 typedef struct PgAioReturn
 {
 	PgAioResult result;
 	PgAioTargetData target_data;
+	uint64 trace_generation;
+	uint32 trace_handle;
+	int32 trace_owner;
+	uint8 trace_count;
+	uint8 trace_pages[PG_IOV_MAX];
 } PgAioReturn;
 
 

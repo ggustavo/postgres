@@ -284,6 +284,8 @@ extern void pgaio_io_release_resowner(struct dlist_node *ioh_node, bool on_error
 
 extern void pgaio_io_set_flag(PgAioHandle *ioh, PgAioHandleFlags flag);
 
+extern void pgaio_io_trace_readv(PgAioHandle *ioh);
+extern bool pgaio_io_traces_readv(PgAioHandle *ioh);
 extern int	pgaio_io_get_id(PgAioHandle *ioh);
 extern ProcNumber pgaio_io_get_owner(PgAioHandle *ioh);
 

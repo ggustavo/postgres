@@ -27,28 +27,29 @@ LAYOUTS = {
     3: ("RELATION", "14441444", "action spc db rel fork prior current extra"),
     4: ("STRATEGY", "814", "ring_id strategy capacity"),
     5: ("FLOW", "88444418888", "stream cycle node spc db rel present rows loops correlation tuples"),
-    6: ("REQUEST", "44414124148188844",
+    6: ("REQUEST", "444141241481888448",
         "spc db rel fork block persistence mode read_flags strategy ring ring_id scope "
-        "stream cycle ordinal length position"),
+        "stream cycle ordinal length position generation"),
     7: ("CONSUME", "81", "request reason"),
     8: ("DISCARD", "81", "request reason"),
     9: ("ERROR", "81", "request reason"),
     10: ("PIN", "81", "request stream_owned"),
     11: ("UNPIN", "88", "pin request"),
-    12: ("DIRTY", "44414", "spc db rel fork block"),
-    13: ("HINT", "44414", "spc db rel fork block"),
-    14: ("FLUSH", "44414", "spc db rel fork block"),
+    12: ("DIRTY", "4441481", "spc db rel fork block generation temporary"),
+    13: ("HINT", "4441481", "spc db rel fork block generation temporary"),
+    14: ("FLUSH", "4441481", "spc db rel fork block generation temporary"),
     15: ("SCAN_BEGIN", "88444444411", "stream cycle node spc db rel scan_flags start size direction parallel"),
     16: ("PROGRESS", "881414", "stream cycle stage block direction detail"),
     17: ("RESCAN", "88", "stream cycle"),
     18: ("END", "88", "stream cycle"),
     19: ("FORWARD", "88884484", "request stream cycle ordinal length position ring_id block"),
-    20: ("PREFETCH", "44414", "spc db rel fork block"),
+    20: ("PREFETCH", "4441481", "spc db rel fork block generation temporary"),
     21: ("EDGE", "48", "from_producer from_sequence"),
     22: ("QUERY", "4441", "db transaction parent_context backend_type"),
     23: ("BITMAP", "44144", "node cycle phase exact_pages lossy_chunks"),
     24: ("RANGE", "888444", "stream cycle offset first length relation_blocks"),
     25: ("STREAM_ABORT", "881444", "stream cycle reason queued forwarded ios"),
+    26: ("AIO_PAGE", "8884441", "request attempt handle_generation io_owner handle position status"),
 }
 WIDTH_FORMAT = {"1": "B", "2": "H", "4": "I", "8": "Q"}
 
@@ -85,7 +86,7 @@ def segment(path, capture, producer, ordinal):
         require(len(raw) == HEADER.size, f"{path.name}: truncated header")
         magic, major, minor, marker, size, uid, proc, number = HEADER.unpack(raw)
         require((magic, major, minor, marker, size) ==
-                (b"PGTRC002", 2, 2, ENDIAN, HEADER.size),
+                (b"PGTRC002", 2, 3, ENDIAN, HEADER.size),
                 f"{path.name}: unsupported segment header")
         require((uid, proc, number) == (capture.bytes, producer, ordinal),
                 f"{path.name}: unexpected capture, producer, or ordinal")
@@ -111,17 +112,62 @@ def segment(path, capture, producer, ordinal):
             yield Event(producer, sequence, ns, name, context, fields)
 
 
+def verify_inventory(status, capture):
+    require(uuid.UUID(status["capture_id"]) == capture, "status belongs to another capture")
+    require(status["final"] is True and status["refused_workers"] == 0,
+            "unfinalized inventory or worker admission loss")
+    require(status["generation_losses"] == 0, "physical generation incomplete")
+    generations = status["generations"]
+    require(len(generations) <= 1024 and
+            [row["id"] for row in generations] == list(range(2, len(generations) + 2)),
+            "invalid native physical epoch registry")
+    count, clients = status["expected"], status["expected_clients"]
+    require(1 <= clients <= count <= 16 and status["enrolled"] == count,
+            "invalid declared or enrolled producer count")
+    require(0 < status["opened_ns"] <= status["stopped_ns"], "invalid capture boundaries")
+    require(status["block_size"] > 0 and status["shared_buffers"] > 0 and
+            0 < status["reserved_bytes"] <= 256 * 1024 * 1024, "invalid native configuration")
+    slots = status["producers"]
+    require([slot["id"] for slot in slots] == list(range(1, count + 1)),
+            "producer inventory differs from declared slots")
+    for slot in slots:
+        require(slot["sealed"] is True and slot["overflow"] is False and slot["seal_code"] == 0,
+                f"producer {slot['id']} did not seal cleanly")
+        require(slot["start_pins"] == slot["end_pins"] == 0 and
+                slot["start_streams"] == slot["end_streams"] == 0,
+                f"producer {slot['id']} has nonzero independent resource balances")
+        require(0 < slot["joined_ns"] <= slot["sealed_ns"] and slot["pid"] > 0,
+                f"producer {slot['id']} has invalid boundaries or PID")
+    launches = status["launches"]
+    require(len(launches) == count - clients, "worker count differs from planned inventory")
+    require([item["id"] for item in launches] == list(range(1, len(launches) + 1)),
+            "invalid launch identity")
+    require({item["producer"] for item in launches} == set(range(clients + 1, count + 1)),
+            "parallel launches and producer slots are not bijective")
+    require(all(slot["launch"] == 0 and slot["joined_ns"] <= status["opened_ns"]
+                for slot in slots[:clients]), "invalid client admission")
+    for item in launches:
+        slot = slots[item["producer"] - 1]
+        require(item["registered"] is True and item["exited"] is True and
+                1 <= item["leader"] < item["producer"] and item["number"] >= 0 and
+                slot["launch"] == item["id"] and slot["joined_ns"] >= status["opened_ns"],
+                f"launch {item['id']} did not enter and exit with its declared producer")
+    return slots
+
+
 def read_capture(manifest_path):
     manifest = json.loads(manifest_path.read_text())
     require(manifest["format"] == "PGTRC002", "unsupported manifest format")
     require(type(manifest.get("refused_workers")) is int and manifest["refused_workers"] == 0,
             "worker admission loss or missing worker inventory")
     capture = uuid.UUID(manifest["capture_id"])
+    status = manifest["native_status"]
+    slots = verify_inventory(status, capture)
     expected = manifest["expected_producers"]
-    require(expected and len(set(expected)) == len(expected), "invalid producer inventory")
+    require(expected == [slot["id"] for slot in slots], "invalid producer inventory")
     entries = manifest["segments"]
-    require({item["producer"] for item in entries} == set(expected),
-            "segment or producer missing")
+    require(len(entries) == len(slots) and {item["producer"] for item in entries} == set(expected),
+            "segment or producer missing or repeated")
     require(len({item["file"] for item in entries}) == len(entries), "duplicate segment file")
     require(len({(item["producer"], item["ordinal"]) for item in entries}) == len(entries),
             "duplicate segment ordinal")
@@ -129,6 +175,10 @@ def read_capture(manifest_path):
     for item in sorted(entries, key=lambda item: (item["producer"], item["ordinal"])):
         producer = item["producer"]
         require(item["sealed"] and not item["overflow"], f"producer {producer} incomplete")
+        slot = slots[producer - 1]
+        require(item["bytes"] == slot["bytes"] and item["events"] == slot["events"] and
+                item["ordinal"] == 0,
+                f"producer {producer}: segment differs from frozen native status")
         name = item["file"]
         require(Path(name).name == name, "invalid segment filename")
         path = manifest_path.parent / name
@@ -140,8 +190,32 @@ def read_capture(manifest_path):
         require(len(events) == item["events"], f"{name}: record count differs")
         require(dict(Counter(event.kind for event in events)) == item["counts"],
                 f"{name}: per-type counts differ")
+        require(all(event.time_ns <= slot["sealed_ns"] - status["opened_ns"] for event in events),
+                f"producer {producer}: event occurred after sealing")
+        if slot["launch"]:
+            launch = status["launches"][slot["launch"] - 1]
+            # Entry may be followed by an empty workload; the admission
+            # event itself is still required to bind the native slot.
+            require(events and events[0].kind == "CONTEXT" and
+                    events[0].fields["leader"] == launch["leader"] and
+                    events[0].fields["worker"] == launch["number"],
+                    f"producer {producer}: missing or inconsistent worker admission event")
         by_producer[producer].extend(events)
     for producer, events in by_producer.items():
+        for event in events:
+            if event.kind not in ("REQUEST", "DIRTY", "HINT", "FLUSH", "PREFETCH"):
+                continue
+            fields = event.fields
+            generation = fields["generation"]
+            require(1 <= generation < len(status["generations"]) + 2,
+                    f"{event.key}: unknown physical generation")
+            if generation > 1:
+                epoch = status["generations"][generation - 2]
+                require(epoch["action"] in (1, 2) and fields["block"] >= epoch["first"] and
+                        all(fields[key] == epoch[key] for key in PAGE_FIELDS[:-1]) and
+                        epoch["temporary"] == (fields.get("scope") == 2 if
+                                               event.kind == "REQUEST" else bool(fields["temporary"])),
+                        f"{event.key}: physical generation does not cover the page")
         last = 0
         for index, event in enumerate(events, 1):
             require(event.sequence == index and event.time_ns >= last,
@@ -228,6 +302,11 @@ def validate(events, oracle=None):
         elif event.kind == "UNPIN":
             pin = (event.producer, fields["pin"])
             require(pins.pop(pin, None) == request, f"{event.key}: unmatched pin")
+        elif event.kind == "AIO_PAGE":
+            require(request in requests and request not in outcomes and
+                    fields["attempt"] > 0 and fields["handle_generation"] > 0 and
+                    1 <= fields["status"] <= 5,
+                    f"{event.key}: AIO position is not linked to a live request")
         elif event.kind == "FORWARD":
             require(request in requests and request not in outcomes,
                     f"{event.key}: orphaned or completed forwarded request")
@@ -284,7 +363,8 @@ def validate(events, oracle=None):
                 dirty = [event.fields for event in scoped if event.kind == "DIRTY" and
                          all(event.fields[key] == page[key] for key in PAGE_FIELDS[:-1])]
                 expected = {"C1b": 2, "C5-read": 0, "C5-write": 1}[case]
-                require(len(dirty) == expected and all(fields == page for fields in dirty),
+                require(len(dirty) == expected and all(
+                    all(fields[key] == page[key] for key in PAGE_FIELDS) for fields in dirty),
                         f"{case}: dirty marks differ by producer, phase or block")
     return requests, outcomes
 
@@ -317,7 +397,7 @@ def page_generations(events):
     for request, locator in requests:
         affected = (
             event for event in lifecycle[locator]
-            if event.fields["action"] != 4 and
+            if event.fields["action"] not in (4, 6, 7) and
             event.fields["fork"] in (request.fields["fork"], 255) and
             (event.fields["action"] != 2 or
              event.fields["current"] < event.fields["prior"] and
@@ -356,8 +436,10 @@ def export(events, outcomes, output):
         result.writerow(("producer", "request", "time_ns", "outcome", "reason"))
         for event in events:
             if event.kind == "REQUEST":
+                native = event.fields["generation"]
+                identity = f"local.{event.producer}.{native}" if event.fields["scope"] == 2 else native
                 req.writerow((event.producer, event.sequence, event.time_ns,
-                              *(event.fields[key] for key in PAGE_FIELDS), generation[event.key][0], event.fields["scope"],
+                              *(event.fields[key] for key in PAGE_FIELDS), identity, event.fields["scope"],
                               *(event.fields[key] for key in
                                 ("stream", "cycle", "ordinal", "position")),
                               outcomes[event.key].kind))
@@ -433,14 +515,10 @@ def assemble(descriptor, status_path, output):
     status = json.loads(status_path.read_text())
     require(manifest.get("coverage") == "development", "capture requires a coverage declaration")
     capture = uuid.UUID(manifest["capture_id"])
-    require(uuid.UUID(status["capture_id"]) == capture, "status belongs to another capture")
-    require(type(status["refused_workers"]) is int and status["refused_workers"] == 0,
-            "worker admission loss")
+    slots = verify_inventory(status, capture)
+    manifest["native_status"] = status
     manifest["refused_workers"] = status["refused_workers"]
-    require(1 <= status["expected"] <= 16, "invalid expected producer count")
-    expected = list(range(1, status["expected"] + 1))
-    require([entry["id"] for entry in status["producers"]] == expected,
-            "producer inventory differs from declared slots")
+    expected = [slot["id"] for slot in slots]
     manifest["expected_producers"] = expected
     manifest["format"] = "PGTRC002"
     manifest["segments"] = []

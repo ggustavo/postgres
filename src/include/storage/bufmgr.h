@@ -151,6 +151,14 @@ struct ReadBuffersOperation
 	bool		foreign_io;
 	PgAioWaitRef io_wref;
 	PgAioReturn io_return;
+	uint64	   *exp37_request_ids;
+	uint64		exp37_attempt;
+	uint64		exp37_generation;
+	uint32		exp37_handle;
+	int32		exp37_io_owner;
+	int16		exp37_offset;
+	int16		exp37_count;
+	bool		exp37_attributed_error;
 };
 
 typedef struct ReadBuffersOperation ReadBuffersOperation;

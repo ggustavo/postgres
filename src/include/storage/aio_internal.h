@@ -128,6 +128,7 @@ struct PgAioHandle
 	 * pgaio_io_set_handle_data_*().
 	 */
 	uint8		handle_data_len;
+	bool		trace_readv;
 
 	/* XXX: could be optimized out with some pointer math */
 	int32		owner_procno;

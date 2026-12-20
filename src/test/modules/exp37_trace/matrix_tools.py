@@ -85,6 +85,9 @@ def c6_mutations(original, output):
     entry["bytes"] = recorded.stat().st_size
     with recorded.open("rb") as file:
         entry["sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
+    slot = manifest["native_status"]["producers"][producer - 1]
+    slot["events"] = entry["events"]
+    slot["bytes"] = entry["bytes"]
     # Replace only the generated copy of the manifest.
     (duplicated / "manifest.json").write_text(json.dumps(manifest, indent=2))
 

@@ -8,6 +8,7 @@
 #include "miscadmin.h"
 #include "portability/instr_time.h"
 #include "storage/exp37_trace.h"
+#include "storage/bufmgr.h"
 #include "storage/ipc.h"
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
@@ -24,6 +25,8 @@ PG_MODULE_MAGIC;
 
 #define TRACE_SLOTS 16
 #define TRACE_SLOT_BYTES (8 * 1024 * 1024)
+#define TRACE_LAUNCHES 32
+#define TRACE_GENERATIONS 1024
 #define TRACE_HEADER_BYTES 44
 #define TRACE_RECORD_BYTES 28
 
@@ -32,7 +35,8 @@ typedef enum TracePhase
 	TRACE_EMPTY,
 	TRACE_PREPARED,
 	TRACE_OPEN,
-	TRACE_DRAINING
+	TRACE_DRAINING,
+	TRACE_FINALIZED
 } TracePhase;
 
 typedef struct TraceSlot
@@ -42,7 +46,32 @@ typedef struct TraceSlot
 	uint64 sequence;
 	bool overflow;
 	int pid;
+	uint32 launch;
+	int seal_code;
+	uint64 joined_ns;
+	uint64 sealed_ns;
+	uint64 start_pins;
+	uint64 end_pins;
+	int start_streams;
+	int end_streams;
 } TraceSlot;
+
+typedef struct TraceLaunch
+{
+	uint32 leader;
+	int worker_number;
+	uint32 producer;
+	bool registered;
+	bool exited;
+} TraceLaunch;
+
+typedef struct TraceGeneration
+{
+	RelFileLocatorBackend locator;
+	ForkNumber fork;
+	BlockNumber first;
+	Exp37PhysicalAction action;
+} TraceGeneration;
 
 typedef struct TraceShared
 {
@@ -54,6 +83,12 @@ typedef struct TraceShared
 	uint32 refused_workers;
 	uint32 byte_limit;
 	uint64 origin;
+	uint64 stopped_ns;
+	uint32 launch_count;
+	TraceLaunch launches[TRACE_LAUNCHES];
+	pg_atomic_uint32 generation_count;
+	uint32 generation_losses;
+	TraceGeneration generations[TRACE_GENERATIONS];
 	pg_uuid_t capture_id;
 	TraceSlot slots[TRACE_SLOTS];
 	char bytes[TRACE_SLOTS][TRACE_SLOT_BYTES];
@@ -62,7 +97,9 @@ typedef struct TraceShared
 static TraceShared *trace;
 static TraceSlot *producer;
 static int producer_index = -1;
-static void trace_join_parallel(int leader_pid, int worker_number);
+static uint32 trace_reserve_parallel(int worker_number);
+static void trace_join_parallel(uint32 launch, int leader_pid, int worker_number);
+static void trace_parallel_result(uint32 launch, bool registered, bool exited);
 
 StaticAssertDecl(sizeof(TraceShared) < 129 * 1024 * 1024,
 				 "capture storage must fit its fixed memory budget");
@@ -80,6 +117,7 @@ trace_init_shmem(void *arg)
 {
 	SpinLockInit(&trace->enroll_lock);
 	pg_atomic_init_u32(&trace->phase, TRACE_EMPTY);
+	pg_atomic_init_u32(&trace->generation_count, 0);
 	for (int i = 0; i < TRACE_SLOTS; ++i)
 		pg_atomic_init_u32(&trace->slots[i].sealed, 0);
 }
@@ -89,13 +127,73 @@ static const ShmemCallbacks trace_callbacks = {
 	.init_fn = trace_init_shmem
 };
 
+static uint64
+trace_generation(RelFileLocatorBackend locator, ForkNumber fork, BlockNumber block)
+{
+	uint32 count = pg_atomic_read_membarrier_u32(&trace->generation_count);
+
+	/* Entries are immutable once published. Initial pages share epoch 1. */
+	for (uint32 i = count; i > 0; --i)
+	{
+		const TraceGeneration *entry = &trace->generations[i - 1];
+
+		if (entry->action != EXP37_PHYSICAL_DROP_FINAL &&
+			entry->fork == fork && block >= entry->first &&
+			RelFileLocatorBackendEquals(entry->locator, locator))
+		{
+			if (entry->action == EXP37_PHYSICAL_CREATE ||
+				entry->action == EXP37_PHYSICAL_TRUNCATE)
+				return (uint64) i + 1;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static void
+trace_physical_change(Exp37PhysicalAction action, RelFileLocatorBackend locator,
+					  ForkNumber fork, BlockNumber first)
+{
+	uint32 phase;
+	uint32 count;
+
+	if (!trace)
+		return;
+	phase = pg_atomic_read_u32(&trace->phase);
+
+	if (phase != TRACE_OPEN && phase != TRACE_DRAINING)
+		return;
+	SpinLockAcquire(&trace->enroll_lock);
+	phase = pg_atomic_read_u32(&trace->phase);
+	if (phase == TRACE_OPEN || phase == TRACE_DRAINING)
+	{
+		count = pg_atomic_read_u32(&trace->generation_count);
+		if (count < lengthof(trace->generations))
+		{
+			trace->generations[count] = (TraceGeneration) {locator, fork, first, action};
+			pg_write_barrier();
+			pg_atomic_write_u32(&trace->generation_count, count + 1);
+		}
+		if ((count >= lengthof(trace->generations) ||
+			 action == EXP37_PHYSICAL_DROP_WARNING ||
+			 (!producer && action != EXP37_PHYSICAL_DROP_FINAL)) &&
+			trace->generation_losses < PG_UINT32_MAX)
+			trace->generation_losses++;
+	}
+	SpinLockRelease(&trace->enroll_lock);
+}
+
 void
 _PG_init(void)
 {
 	if (process_shared_preload_libraries_in_progress)
 	{
 		RegisterShmemCallbacks(&trace_callbacks);
+		exp37_parallel_reserve_hook = trace_reserve_parallel;
 		exp37_parallel_join_hook = trace_join_parallel;
+		exp37_parallel_result_hook = trace_parallel_result;
+		exp37_generation_hook = trace_generation;
+		exp37_physical_hook = trace_physical_change;
 	}
 }
 
@@ -114,10 +212,14 @@ trace_admin(void)
 static uint64
 trace_now(void)
 {
+	#ifndef WIN32
+	return pg_get_ticks_system().ticks;
+#else
 	instr_time now;
 
 	INSTR_TIME_SET_CURRENT(now);
 	return INSTR_TIME_GET_NANOSEC(now);
+#endif
 }
 
 static void
@@ -137,26 +239,27 @@ static const char *const trace_widths[] = {
 	[EXP37_RELATION] = "14441444",
 	[EXP37_STRATEGY] = "814",
 	[EXP37_FLOW] = "88444418888",
-	[EXP37_REQUEST] = "44414124148188844",
+	[EXP37_REQUEST] = "444141241481888448",
 	[EXP37_CONSUME] = "81",
 	[EXP37_DISCARD] = "81",
 	[EXP37_ERROR] = "81",
 	[EXP37_PIN] = "81",
 	[EXP37_UNPIN] = "88",
-	[EXP37_DIRTY] = "44414",
-	[EXP37_HINT] = "44414",
-	[EXP37_FLUSH] = "44414",
+	[EXP37_DIRTY] = "4441481",
+	[EXP37_HINT] = "4441481",
+	[EXP37_FLUSH] = "4441481",
 	[EXP37_SCAN_BEGIN] = "88444444411",
 	[EXP37_PROGRESS] = "881414",
 	[EXP37_RESCAN] = "88",
 	[EXP37_END] = "88",
 	[EXP37_FORWARD] = "88884484",
-	[EXP37_PREFETCH] = "44414",
+	[EXP37_PREFETCH] = "4441481",
 	[EXP37_EDGE] = "48",
 	[EXP37_QUERY] = "4441",
 	[EXP37_BITMAP] = "44144",
 	[EXP37_RANGE] = "888444",
-	[EXP37_STREAM_ABORT] = "881444"
+	[EXP37_STREAM_ABORT] = "881444",
+	[EXP37_AIO_PAGE] = "8884441"
 };
 
 static uint64
@@ -168,7 +271,7 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	uint64 sequence;
 	char *dst;
 
-	if (producer->overflow || phase < TRACE_OPEN ||
+	if (producer->overflow || phase < TRACE_OPEN || phase == TRACE_FINALIZED ||
 		(phase == TRACE_DRAINING && kind == EXP37_REQUEST))
 		return 0;
 
@@ -208,6 +311,10 @@ trace_seal(int code, Datum arg)
 		return;
 
 	exp37_record_hook = NULL;
+	producer->seal_code = code;
+	producer->sealed_ns = trace_now();
+	producer->end_pins = Exp37NativePinBalance();
+	producer->end_streams = Exp37StreamSlotsUsed();
 	pg_write_barrier();
 	pg_atomic_write_u32(&producer->sealed, 1);
 	producer = NULL;
@@ -251,12 +358,13 @@ trace_allocate_slot(void)
 	producer_index = trace->enrolled;
 	producer = &trace->slots[producer_index];
 	producer->pid = MyProcPid;
+	producer->joined_ns = trace_now();
 	producer->used = TRACE_HEADER_BYTES;
 	dst = trace->bytes[producer_index];
 	memcpy(dst, "PGTRC002", 8);
 	dst += 8;
 	write_word(&dst, 2, 2);
-	write_word(&dst, 2, 2);
+	write_word(&dst, 3, 2);
 	write_word(&dst, 0x01020304, 4);
 	write_word(&dst, TRACE_HEADER_BYTES, 4);
 	memcpy(dst, trace->capture_id.data, UUID_LEN);
@@ -269,6 +377,8 @@ trace_allocate_slot(void)
 static void
 trace_activate_slot(void)
 {
+	producer->start_pins = Exp37NativePinBalance();
+	producer->start_streams = Exp37StreamSlotsUsed();
 	on_shmem_exit(trace_seal, 0);
 	exp37_producer = producer_index + 1;
 	exp37_record_hook = trace_record;
@@ -297,28 +407,73 @@ exp37_trace_join(PG_FUNCTION_ARGS)
 }
 
 static void
-trace_join_parallel(int leader_pid, int worker_number)
+trace_refuse_worker(void)
 {
-	uint64 leader = 0;
+	if (trace->refused_workers < PG_UINT32_MAX)
+		trace->refused_workers++;
+}
+
+static uint32
+trace_reserve_parallel(int worker_number)
+{
+	uint32 launch = 0;
+
+	if (!producer)
+		return 0;
+	SpinLockAcquire(&trace->enroll_lock);
+	if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
+		trace->launch_count < lengthof(trace->launches))
+	{
+		TraceLaunch *entry = &trace->launches[trace->launch_count++];
+
+		entry->leader = producer_index + 1;
+		entry->worker_number = worker_number;
+		launch = trace->launch_count;
+	}
+	else if (pg_atomic_read_u32(&trace->phase) >= TRACE_OPEN)
+		trace_refuse_worker();
+	SpinLockRelease(&trace->enroll_lock);
+	return launch;
+}
+
+static void
+trace_parallel_result(uint32 launch, bool registered, bool exited)
+{
+	TraceLaunch *entry = &trace->launches[launch - 1];
+
+	SpinLockAcquire(&trace->enroll_lock);
+	entry->registered = registered;
+	entry->exited = exited;
+	SpinLockRelease(&trace->enroll_lock);
+}
+
+static void
+trace_join_parallel(uint32 launch, int leader_pid, int worker_number)
+{
+	uint32 leader = 0;
 
 	if (!trace || producer_index >= 0)
 		return;
+
 	SpinLockAcquire(&trace->enroll_lock);
-	if (pg_atomic_read_u32(&trace->phase) >= TRACE_OPEN)
+	if (launch >= 1 && launch <= trace->launch_count)
 	{
-		for (uint32 i = 0; i < trace->enrolled; ++i)
-			if (trace->slots[i].pid == leader_pid &&
-				!pg_atomic_read_u32(&trace->slots[i].sealed))
-				leader = i + 1;
-		if (leader)
+		TraceLaunch *entry = &trace->launches[launch - 1];
+
+		leader = entry->leader;
+		if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
+			trace->enrolled < trace->expected && !entry->exited && !entry->producer &&
+			entry->worker_number == worker_number && trace->slots[leader - 1].pid == leader_pid)
 		{
-			if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
-				trace->enrolled < trace->expected)
-				trace_allocate_slot();
-			else if (trace->refused_workers < PG_UINT32_MAX)
-				trace->refused_workers++;
+			trace_allocate_slot();
+			producer->launch = launch;
+			entry->producer = producer_index + 1;
 		}
+		else
+			trace_refuse_worker();
 	}
+	else
+		trace_refuse_worker();
 	SpinLockRelease(&trace->enroll_lock);
 	if (producer)
 	{
@@ -354,13 +509,17 @@ PG_FUNCTION_INFO_V1(exp37_trace_stop);
 Datum
 exp37_trace_stop(PG_FUNCTION_ARGS)
 {
+	uint64 now;
+
 	trace_admin();
+	now = trace_now();
 	SpinLockAcquire(&trace->enroll_lock);
 	if (pg_atomic_read_u32(&trace->phase) != TRACE_OPEN)
 	{
 		SpinLockRelease(&trace->enroll_lock);
 		elog(ERROR, "EXP-37 capture is not open");
 	}
+	trace->stopped_ns = now;
 	pg_atomic_write_u32(&trace->phase, TRACE_DRAINING);
 	SpinLockRelease(&trace->enroll_lock);
 	PG_RETURN_VOID();
@@ -390,7 +549,7 @@ exp37_trace_segment(PG_FUNCTION_ARGS)
 	bytea *result;
 
 	trace_admin();
-	if (pg_atomic_read_u32(&trace->phase) != TRACE_DRAINING ||
+	if (pg_atomic_read_u32(&trace->phase) != TRACE_FINALIZED ||
 		id < 1 || (uint32) id > trace->expected)
 		elog(ERROR, "EXP-37 segment is outside the closed capture");
 	index = id - 1;
@@ -412,19 +571,73 @@ Datum
 exp37_trace_status(PG_FUNCTION_ARGS)
 {
 	StringInfoData buf;
+	TraceLaunch launches[TRACE_LAUNCHES];
+	uint32 launch_count;
 	uint32 refused_workers;
+	uint32 enrolled;
+	uint32 generations;
+	uint32 generation_losses;
+	bool final;
+	uint32 phase;
 
 	trace_admin();
-	if (pg_atomic_read_u32(&trace->phase) != TRACE_DRAINING)
-		elog(ERROR, "EXP-37 capture has not stopped");
 	SpinLockAcquire(&trace->enroll_lock);
+	phase = pg_atomic_read_u32(&trace->phase);
+	if (phase < TRACE_DRAINING)
+	{
+		SpinLockRelease(&trace->enroll_lock);
+		elog(ERROR, "EXP-37 capture has not stopped");
+	}
+	enrolled = trace->enrolled;
+	generations = pg_atomic_read_u32(&trace->generation_count);
+	generation_losses = trace->generation_losses;
+	launch_count = trace->launch_count;
 	refused_workers = trace->refused_workers;
+	memcpy(launches, trace->launches, sizeof(launches));
+	final = true;
+	for (uint32 i = 0; i < enrolled; ++i)
+		final = final && pg_atomic_read_u32(&trace->slots[i].sealed);
+	for (uint32 i = 0; i < launch_count; ++i)
+		final = final && launches[i].exited;
+	if (final && phase != TRACE_FINALIZED)
+		pg_atomic_write_u32(&trace->phase, TRACE_FINALIZED);
 	SpinLockRelease(&trace->enroll_lock);
+
 	initStringInfo(&buf);
 	appendStringInfo(&buf, "{\"capture_id\":\"%s\",\"reserved_bytes\":%zu,\"expected\":%u,"
-					 "\"refused_workers\":%u,\"producers\":[",
+					 "\"expected_clients\":%u,\"enrolled\":%u,\"final\":%s,"
+					 "\"opened_ns\":" UINT64_FORMAT ",\"stopped_ns\":" UINT64_FORMAT
+					 ",\"block_size\":%d,\"shared_buffers\":%d,"
+					 "\"refused_workers\":%u,\"launches\":[",
 					 DatumGetCString(DirectFunctionCall1(uuid_out, UUIDPGetDatum(&trace->capture_id))),
-					 sizeof(TraceShared), trace->expected, refused_workers);
+					 sizeof(TraceShared), trace->expected, trace->expected_clients,
+					 enrolled, final ? "true" : "false", trace->origin, trace->stopped_ns,
+					 BLCKSZ, NBuffers, refused_workers);
+	for (uint32 i = 0; i < launch_count; i++)
+	{
+		TraceLaunch *entry = &launches[i];
+
+		appendStringInfo(&buf, "%s{\"id\":%u,\"leader\":%u,\"number\":%d,"
+						 "\"registered\":%s,\"exited\":%s,\"producer\":%u}",
+						 i ? "," : "", i + 1, entry->leader, entry->worker_number,
+						 entry->registered ? "true" : "false",
+						 entry->exited ? "true" : "false", entry->producer);
+	}
+	appendStringInfo(&buf, "],\"generation_losses\":%u,\"generations\":[", generation_losses);
+	for (uint32 i = 0; i < generations; ++i)
+	{
+		const TraceGeneration *entry = &trace->generations[i];
+		RelFileLocator rel = entry->locator.locator;
+
+		appendStringInfo(&buf, "%s{\"id\":%u,\"action\":%d,\"spc\":%u,\"db\":%u,"
+						 "\"rel\":%u,\"fork\":%d,\"first\":%u,\"temporary\":%s,"
+						 "\"proc_number\":%d}",
+						 i ? "," : "", i + 2, entry->action, rel.spcOid, rel.dbOid,
+						 rel.relNumber, entry->fork, entry->first,
+						 RelFileLocatorBackendIsTemp(entry->locator) ? "true" : "false",
+						 entry->locator.procNumber);
+	}
+	appendStringInfoString(&buf, "],\"producers\":[");
 	for (uint32 i = 0; i < trace->expected; ++i)
 	{
 		TraceSlot *slot = &trace->slots[i];
@@ -434,12 +647,19 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 			appendStringInfoChar(&buf, ',');
 		appendStringInfo(&buf, "{\"id\":%u,\"sealed\":%s", i + 1,
 						 sealed ? "true" : "false");
+		if (i < enrolled)
+			appendStringInfo(&buf, ",\"pid\":%d,\"launch\":%u,\"joined_ns\":" UINT64_FORMAT,
+							 slot->pid, slot->launch, slot->joined_ns);
 		if (sealed)
 		{
 			pg_read_barrier();
-			appendStringInfo(&buf, ",\"pid\":%d,\"bytes\":%u,\"events\":" UINT64_FORMAT
-							 ",\"overflow\":%s", slot->pid, slot->used, slot->sequence,
-							 slot->overflow ? "true" : "false");
+			appendStringInfo(&buf, ",\"bytes\":%u,\"events\":" UINT64_FORMAT
+							 ",\"overflow\":%s,\"seal_code\":%d,\"sealed_ns\":" UINT64_FORMAT
+							 ",\"start_pins\":" UINT64_FORMAT ",\"end_pins\":" UINT64_FORMAT
+							 ",\"start_streams\":%d,\"end_streams\":%d",
+							 slot->used, slot->sequence, slot->overflow ? "true" : "false",
+							 slot->seal_code, slot->sealed_ns, slot->start_pins, slot->end_pins,
+							 slot->start_streams, slot->end_streams);
 		}
 		appendStringInfoChar(&buf, '}');
 	}

@@ -484,6 +484,7 @@ smgrcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 {
 	HOLD_INTERRUPTS();
 	smgrsw[reln->smgr_which].smgr_create(reln, forknum, isRedo);
+	Exp37PhysicalChange(EXP37_PHYSICAL_CREATE, reln->smgr_rlocator, forknum, 0);
 	Exp37RelationEvent(1, reln->smgr_rlocator.locator, forknum, 0, 0, isRedo);
 	RESUME_INTERRUPTS();
 }
@@ -909,6 +910,9 @@ smgrtruncate(SMgrRelation reln, ForkNumber *forknum, int nforks,
 
 		smgrsw[reln->smgr_which].smgr_truncate(reln, forknum[i],
 											   old_nblocks[i], nblocks[i]);
+		if (nblocks[i] < old_nblocks[i])
+			Exp37PhysicalChange(EXP37_PHYSICAL_TRUNCATE, reln->smgr_rlocator,
+								forknum[i], nblocks[i]);
 		Exp37RelationEvent(2, reln->smgr_rlocator.locator, forknum[i],
 						   old_nblocks[i], nblocks[i], 0);
 

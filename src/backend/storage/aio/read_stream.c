@@ -1368,17 +1368,13 @@ read_stream_next_buffer_impl(ReadStream *stream, void **per_buffer_data)
 			}
 			PG_CATCH();
 			{
-				/* ResourceOwner cleanup closes the references on cancellation. */
-				if (geterrcode() != ERRCODE_QUERY_CANCELED)
+				/* ResourceOwner cleanup closes other references on abort. */
+				if (geterrcode() != ERRCODE_QUERY_CANCELED &&
+					!stream->ios[io_index].op.exp37_attributed_error)
 				{
-					if (stream->ios[io_index].op.nblocks == 1)
-						Exp37Finish(EXP37_ERROR, stream->trace_ids[oldest_buffer_index], 2);
-					else
-					{
-						uint64 fields[] = {0, 4};
+					uint64 fields[] = {0, 4};
 
-						Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
-					}
+					Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
 				}
 				PG_RE_THROW();
 			}

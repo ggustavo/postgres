@@ -338,6 +338,20 @@ pgaio_io_set_flag(PgAioHandle *ioh, PgAioHandleFlags flag)
  * Returns an ID uniquely identifying the IO handle. This is only really
  * useful for logging, as handles are reused across multiple IOs.
  */
+void
+pgaio_io_trace_readv(PgAioHandle *ioh)
+{
+	Assert(ioh->report_return);
+	ioh->trace_readv = true;
+	ioh->report_return->trace_count = 0;
+}
+
+bool
+pgaio_io_traces_readv(PgAioHandle *ioh)
+{
+	return ioh->trace_readv;
+}
+
 int
 pgaio_io_get_id(PgAioHandle *ioh)
 {
@@ -697,6 +711,19 @@ pgaio_io_reclaim(PgAioHandle *ioh)
 		{
 			ioh->report_return->result = local_result;
 			ioh->report_return->target_data = ioh->target_data;
+			if (ioh->trace_readv)
+			{
+				PgAioReturn *ret = ioh->report_return;
+				uint8 count;
+				uint64 *positions = pgaio_io_get_handle_data(ioh, &count);
+
+				ret->trace_count = count;
+				ret->trace_generation = ioh->generation;
+				ret->trace_handle = pgaio_io_get_id(ioh);
+				ret->trace_owner = ioh->owner_procno;
+				for (uint8 i = 0; i < count; ++i)
+					ret->trace_pages[i] = positions[i] >> 32;
+			}
 		}
 	}
 
@@ -738,6 +765,7 @@ pgaio_io_reclaim(PgAioHandle *ioh)
 	ioh->target = PGAIO_TID_INVALID;
 	ioh->flags = 0;
 	ioh->num_callbacks = 0;
+	ioh->trace_readv = false;
 	ioh->handle_data_len = 0;
 	ioh->report_return = NULL;
 	ioh->result = 0;
