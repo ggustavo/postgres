@@ -181,6 +181,7 @@ static bool trace_write_capture_meta(const char *dir);
 static bool trace_write_producer_meta(const TraceSlot *snap, const char *dir,
 									  const pg_uuid_t *cap_id, uint64 opened_ns);
 static uint64 trace_now(void);
+static void trace_postmaster_shutdown(int code, Datum arg);
 
 StaticAssertDecl(sizeof(TraceShared) < 129 * 1024 * 1024,
 				 "capture storage must fit its fixed memory budget");
@@ -211,6 +212,8 @@ trace_init_shmem(void *arg)
 	pg_atomic_init_u32(&trace->generation_count, 0);
 	for (int i = 0; i < TRACE_SLOTS; ++i)
 		pg_atomic_init_u32(&trace->slots[i].sealed, 0);
+	if (!IsUnderPostmaster)
+		on_shmem_exit(trace_postmaster_shutdown, 0);
 }
 
 static LWLock *
@@ -835,6 +838,37 @@ trace_write_capture_meta(const char *dir)
 	flock(dir_fd, LOCK_UN);
 	close(dir_fd);
 	return ok;
+}
+
+static void
+trace_postmaster_shutdown(int code, Datum arg)
+{
+	uint32		phase;
+	char		dir_copy[MAXPGPATH];
+	bool		should_write = false;
+
+	if (code != 0 || IsUnderPostmaster || !trace)
+		return;
+	dir_copy[0] = '\0';
+	SpinLockAcquire(&trace->enroll_lock);
+	phase = pg_atomic_read_u32(&trace->phase);
+	if (trace->streaming && trace->auto_mode &&
+		(phase == TRACE_OPEN || phase == TRACE_DRAINING))
+	{
+		if (phase == TRACE_OPEN)
+		{
+			trace->stopped_ns = trace_now();
+			pg_atomic_write_u32(&trace->phase, TRACE_DRAINING);
+			phase = TRACE_DRAINING;
+		}
+		if (trace_compute_final_locked(phase))
+			pg_atomic_write_u32(&trace->phase, TRACE_FINALIZED);
+		strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
+		should_write = dir_copy[0] != '\0';
+	}
+	SpinLockRelease(&trace->enroll_lock);
+	if (should_write)
+		trace_write_capture_meta(dir_copy);
 }
 
 static bool
