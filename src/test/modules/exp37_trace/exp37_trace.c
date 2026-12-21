@@ -3,6 +3,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -78,10 +80,13 @@ typedef struct TraceSlot
 	uint64 end_pins;
 	int start_streams;
 	int end_streams;
+	char application_name[NAMEDATALEN];
 } TraceSlot;
 
 typedef struct TraceLaunch
 {
+	uint32 launch_id;
+	bool in_use;
 	uint32 leader;
 	int worker_number;
 	int node;
@@ -116,11 +121,13 @@ typedef struct TraceShared
 	bool auto_mode;
 	bool compact;
 	uint32 next_producer_id;
+	uint32 next_launch_id;
 	uint32 total_sealed;
 	uint32 total_overflows;
 	uint64 total_events;
 	uint64 total_bytes;
 	char output_dir[MAXPGPATH];
+	char auto_join_database[NAMEDATALEN];
 	uint64 origin;
 	uint64 stopped_ns;
 	uint32 launch_count;
@@ -166,8 +173,9 @@ static void trace_process_utility(PlannedStmt *pstmt, const char *queryString,
 static bool trace_write_all(int fd, const char *buf, size_t len);
 static bool trace_flush_buffer(void);
 static void trace_open_stream_file(void);
-static void trace_write_capture_meta(const char *dir);
-static void trace_write_producer_meta(const TraceSlot *snap, const char *dir,
+static TraceLaunch *trace_find_launch(uint32 launch_id);
+static bool trace_write_capture_meta(const char *dir);
+static bool trace_write_producer_meta(const TraceSlot *snap, const char *dir,
 									  const pg_uuid_t *cap_id, uint64 opened_ns);
 static uint64 trace_now(void);
 
@@ -312,7 +320,7 @@ _PG_init(void)
 								   NULL, NULL, NULL);
 		DefineCustomBoolVariable("exp37_trace.compact",
 								 "Emit compact v2.4 simulation events only.",
-								 "Skips PIN/UNPIN/HINT/PROGRESS/RANGE/AIO events while keeping REQUEST/CONSUME/DISCARD/DIRTY/FLUSH/STRATEGY/FLOW/SCAN_BEGIN/END.",
+								 "Skips PIN/UNPIN/PROGRESS/RANGE/AIO events while keeping REQUEST/CONSUME/DISCARD/DIRTY/HINT/FLUSH/STRATEGY/FLOW/SCAN_BEGIN/END.",
 								 &guc_compact,
 								 false,
 								 PGC_SIGHUP,
@@ -446,6 +454,7 @@ trace_compact_allows(Exp37Kind kind)
 		case EXP37_DISCARD:
 		case EXP37_ERROR:
 		case EXP37_DIRTY:
+		case EXP37_HINT:
 		case EXP37_FLUSH:
 		case EXP37_SCAN_BEGIN:
 		case EXP37_RESCAN:
@@ -501,27 +510,80 @@ trace_flush_buffer(void)
 	return true;
 }
 
+static bool
+trace_buf_append(char *buf, size_t cap, size_t *pos, bool *truncated, const char *fmt, ...)
+	pg_attribute_printf(5, 6);
+
+static bool
+trace_buf_append(char *buf, size_t cap, size_t *pos, bool *truncated, const char *fmt, ...)
+{
+	va_list		ap;
+	int			n;
+
+	if (*truncated || *pos >= cap)
+	{
+		*truncated = true;
+		return false;
+	}
+	va_start(ap, fmt);
+	n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+	va_end(ap);
+	if (n < 0 || (size_t) n >= cap - *pos)
+	{
+		*truncated = true;
+		*pos = cap;
+		return false;
+	}
+	*pos += (size_t) n;
+	return true;
+}
+
+static bool
+trace_write_atomic_file(const char *tmp, const char *final, const char *buf, size_t len)
+{
+	int			fd;
+	bool		ok;
+
+	fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	if (fd < 0)
+		return false;
+	ok = trace_write_all(fd, buf, len) && (fsync(fd) == 0);
+	if (close(fd) != 0)
+		ok = false;
+	if (ok && rename(tmp, final) != 0)
+		ok = false;
+	if (!ok)
+		unlink(tmp);
+	return ok;
+}
+
 static void
 trace_open_stream_file(void)
 {
 	char		dir_copy[MAXPGPATH];
 	char		path[MAXPGPATH + 64];
+	int			n;
 
+	producer_fd = -1;
 	strlcpy(dir_copy, producer_output_dir, sizeof(dir_copy));
 	if (pg_mkdir_p(dir_copy, 0700) != 0 && errno != EEXIST)
 	{
 		producer->overflow = true;
 		return;
 	}
-	snprintf(path, sizeof(path), "%s/producer-%u.trace",
-			 producer_output_dir, producer->producer_id);
+	n = snprintf(path, sizeof(path), "%s/producer-%u.trace",
+				 producer_output_dir, producer->producer_id);
+	if (n < 0 || (size_t) n >= sizeof(path))
+	{
+		producer->overflow = true;
+		return;
+	}
 	producer_fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	if (producer_fd < 0)
 	{
 		producer->overflow = true;
 		return;
 	}
-	producer_streaming = true;
 }
 
 static void
@@ -567,125 +629,242 @@ trace_json_escape_buf(char *dst, size_t dstlen, const char *src)
 	dst[o] = '\0';
 }
 
+static bool
+trace_compute_final_locked(uint32 phase)
+{
+	bool		final = false;
+
+	if (trace->auto_mode)
+	{
+		if (phase == TRACE_DRAINING || phase == TRACE_FINALIZED)
+		{
+			final = true;
+			for (int i = 0; i < TRACE_SLOTS; ++i)
+				if (trace->slots[i].in_use)
+					final = false;
+			for (int i = 0; i < TRACE_LAUNCHES; ++i)
+				if (trace->launches[i].in_use && !trace->launches[i].exited)
+					final = false;
+		}
+	}
+	else if (phase >= TRACE_DRAINING)
+	{
+		final = true;
+		for (uint32 i = 0; i < trace->expected; ++i)
+			if (i < trace->enrolled && pg_atomic_read_u32(&trace->slots[i].sealed) == 0)
+				final = false;
+		for (uint32 i = 0; i < trace->launch_count; ++i)
+			if (!trace->launches[i].exited)
+				final = false;
+	}
+	return final;
+}
+
 static void
+trace_record_meta_overflow(void)
+{
+	SpinLockAcquire(&trace->enroll_lock);
+	if (trace->total_overflows < PG_UINT32_MAX)
+		trace->total_overflows++;
+	SpinLockRelease(&trace->enroll_lock);
+}
+
+static bool
 trace_write_capture_meta(const char *dir)
 {
 	char		dir_copy[MAXPGPATH];
 	char		tmp[MAXPGPATH + 64];
-	char		final[MAXPGPATH + 64];
-	char		buf[2048];
+	char		final_path[MAXPGPATH + 64];
+	char		buf[4096];
 	char		uuid_str[37];
+	char		db_raw[NAMEDATALEN];
 	char		db_esc[NAMEDATALEN * 2 + 4];
 	char		val_esc[140];
-	int			pos = 0;
-	int			fd;
+	pg_uuid_t	cap_id;
+	bool		auto_mode;
+	bool		compact;
+	bool		is_final;
+	bool		truncated = false;
+	uint32		phase;
+	uint32		refused_workers;
+	uint32		total_overflows;
+	uint32		total_sealed;
+	uint32		generation_losses;
+	uint32		producers_enrolled;
+	uint64		total_events;
+	uint64		total_bytes;
+	uint64		opened_ns;
+	uint64		stopped_ns;
+	size_t		pos = 0;
+	int			dir_fd;
+	int			n1;
+	int			n2;
+	bool		ok;
 
+	if (!dir || !dir[0])
+		return false;
 	strlcpy(dir_copy, dir, sizeof(dir_copy));
 	if (pg_mkdir_p(dir_copy, 0700) != 0 && errno != EEXIST)
-		return;
-	trace_format_uuid(&trace->capture_id, uuid_str);
-	trace_json_escape_buf(db_esc, sizeof(db_esc),
-						 guc_auto_join_database ? guc_auto_join_database : "");
-	pos += snprintf(buf + pos, sizeof(buf) - pos,
-					"{\n"
-					"  \"format\": \"PGTRC002\",\n"
-					"  \"wire_version\": \"2.4\",\n"
-					"  \"capture_id\": \"%s\",\n"
-					"  \"streaming\": true,\n"
-					"  \"auto_mode\": %s,\n"
-					"  \"compact\": %s,\n"
-					"  \"auto_join_database\": %s,\n"
-					"  \"opened_ns\": " UINT64_FORMAT ",\n"
-					"  \"block_size\": %d,\n"
-					"  \"shared_buffers\": %d,\n"
-					"  \"settings\": {",
-					uuid_str,
-					trace->auto_mode ? "true" : "false",
-					trace->compact ? "true" : "false",
-					db_esc,
-					trace->origin,
-					BLCKSZ,
-					NBuffers);
-	for (int i = 0; i < lengthof(trace_settings) && pos < (int) sizeof(buf) - 160; ++i)
+	{
+		trace_record_meta_overflow();
+		return false;
+	}
+	dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+	if (dir_fd < 0)
+	{
+		trace_record_meta_overflow();
+		return false;
+	}
+	while (flock(dir_fd, LOCK_EX) != 0)
+	{
+		if (errno != EINTR)
+		{
+			close(dir_fd);
+			trace_record_meta_overflow();
+			return false;
+		}
+	}
+
+	SpinLockAcquire(&trace->enroll_lock);
+	cap_id = trace->capture_id;
+	auto_mode = trace->auto_mode;
+	compact = trace->compact;
+	strlcpy(db_raw, trace->auto_join_database, sizeof(db_raw));
+	opened_ns = trace->origin;
+	stopped_ns = trace->stopped_ns;
+	phase = pg_atomic_read_u32(&trace->phase);
+	is_final = trace_compute_final_locked(phase);
+	refused_workers = trace->refused_workers;
+	total_overflows = trace->total_overflows;
+	total_sealed = trace->total_sealed;
+	total_events = trace->total_events;
+	total_bytes = trace->total_bytes;
+	generation_losses = trace->generation_losses;
+	producers_enrolled = auto_mode ? (trace->next_producer_id > 0 ? trace->next_producer_id - 1 : 0) : trace->enrolled;
+	SpinLockRelease(&trace->enroll_lock);
+
+	trace_format_uuid(&cap_id, uuid_str);
+	trace_json_escape_buf(db_esc, sizeof(db_esc), db_raw);
+	trace_buf_append(buf, sizeof(buf), &pos, &truncated,
+					 "{\n"
+					 "  \"format\": \"PGTRC002\",\n"
+					 "  \"wire_version\": \"2.4\",\n"
+					 "  \"capture_id\": \"%s\",\n"
+					 "  \"streaming\": true,\n"
+					 "  \"auto_mode\": %s,\n"
+					 "  \"compact\": %s,\n"
+					 "  \"final\": %s,\n"
+					 "  \"phase\": %u,\n"
+					 "  \"auto_join_database\": %s,\n"
+					 "  \"opened_ns\": " UINT64_FORMAT ",\n"
+					 "  \"stopped_ns\": " UINT64_FORMAT ",\n"
+					 "  \"block_size\": %d,\n"
+					 "  \"shared_buffers\": %d,\n"
+					 "  \"producers_enrolled\": %u,\n"
+					 "  \"total_sealed\": %u,\n"
+					 "  \"total_events\": " UINT64_FORMAT ",\n"
+					 "  \"total_bytes\": " UINT64_FORMAT ",\n"
+					 "  \"refused_workers\": %u,\n"
+					 "  \"total_overflows\": %u,\n"
+					 "  \"generation_losses\": %u,\n"
+					 "  \"settings\": {",
+					 uuid_str,
+					 auto_mode ? "true" : "false",
+					 compact ? "true" : "false",
+					 is_final ? "true" : "false",
+					 phase,
+					 db_esc,
+					 opened_ns,
+					 stopped_ns,
+					 BLCKSZ,
+					 NBuffers,
+					 producers_enrolled,
+					 total_sealed,
+					 total_events,
+					 total_bytes,
+					 refused_workers,
+					 total_overflows,
+					 generation_losses);
+	for (int i = 0; i < lengthof(trace_settings); ++i)
 	{
 		const char *val = GetConfigOption(trace_settings[i], false, false);
 
 		trace_json_escape_buf(val_esc, sizeof(val_esc), val ? val : "");
-		pos += snprintf(buf + pos, sizeof(buf) - pos, "%s\"%s\": %s",
-						i ? ", " : "", trace_settings[i], val_esc);
+		trace_buf_append(buf, sizeof(buf), &pos, &truncated, "%s\"%s\": %s",
+						 i ? ", " : "", trace_settings[i], val_esc);
 	}
-	pos += snprintf(buf + pos, sizeof(buf) - pos, "}\n}\n");
-	snprintf(tmp, sizeof(tmp), "%s/capture.json.tmp.%d", dir, MyProcPid);
-	snprintf(final, sizeof(final), "%s/capture.json", dir);
-	fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
-	if (fd < 0)
-		return;
-	if (trace_write_all(fd, buf, (size_t) pos) && close(fd) == 0)
-		rename(tmp, final);
+	trace_buf_append(buf, sizeof(buf), &pos, &truncated, "}\n}\n");
+	n1 = snprintf(tmp, sizeof(tmp), "%s/capture.json.tmp.%d", dir, MyProcPid);
+	n2 = snprintf(final_path, sizeof(final_path), "%s/capture.json", dir);
+	if (truncated || n1 < 0 || (size_t) n1 >= sizeof(tmp) ||
+		n2 < 0 || (size_t) n2 >= sizeof(final_path))
+		ok = false;
 	else
-	{
-		close(fd);
-		unlink(tmp);
-	}
+		ok = trace_write_atomic_file(tmp, final_path, buf, pos);
+	if (!ok)
+		trace_record_meta_overflow();
+	flock(dir_fd, LOCK_UN);
+	close(dir_fd);
+	return ok;
 }
 
-static void
+static bool
 trace_write_producer_meta(const TraceSlot *snap, const char *dir,
 						  const pg_uuid_t *cap_id, uint64 opened_ns)
 {
 	char		tmp[MAXPGPATH + 64];
-	char		final[MAXPGPATH + 64];
-	char		buf[2048];
+	char		final_path[MAXPGPATH + 64];
+	char		buf[4096];
 	char		uuid_str[37];
+	char		app_esc[NAMEDATALEN * 2 + 4];
 	char		val_esc[140];
-	int			pos = 0;
-	int			fd;
+	size_t		pos = 0;
+	bool		truncated = false;
+	int			n1;
+	int			n2;
 	uint64		total_bytes = snap->flushed_bytes + snap->used;
 
 	trace_format_uuid(cap_id, uuid_str);
-	pos += snprintf(buf + pos, sizeof(buf) - pos,
-					"{\"capture_id\":\"%s\",\"id\":%u,\"file\":\"producer-%u.trace\","
-					"\"pid\":%d,\"proc_number\":%d,\"temp_backend\":%d,\"db\":%u,"
-					"\"backend_type\":%d,\"session_start\":" INT64_FORMAT ","
-					"\"launch\":%u,\"opened_ns\":" UINT64_FORMAT ","
-					"\"joined_ns\":" UINT64_FORMAT ",\"sealed_ns\":" UINT64_FORMAT ","
-					"\"seal_code\":%d,\"bytes\":" UINT64_FORMAT ",\"flushes\":%u,"
-					"\"events\":" UINT64_FORMAT ",\"overflow\":%s,"
-					"\"settings_complete\":%s,\"settings_stable\":%s,"
-					"\"start_pins\":" UINT64_FORMAT ",\"end_pins\":" UINT64_FORMAT ","
-					"\"start_streams\":%d,\"end_streams\":%d,\"settings\":{",
-					uuid_str, snap->producer_id, snap->producer_id,
-					snap->pid, snap->proc_number, snap->temp_backend, snap->db,
-					snap->backend_type, snap->session_start,
-					snap->launch, opened_ns,
-					snap->joined_ns, snap->sealed_ns,
-					snap->seal_code, total_bytes, snap->flushes,
-					snap->sequence, snap->overflow ? "true" : "false",
-					snap->settings_complete ? "true" : "false",
-					snap->settings_stable ? "true" : "false",
-					snap->start_pins, snap->end_pins,
-					snap->start_streams, snap->end_streams);
-	for (int i = 0; i < lengthof(trace_settings) && pos < (int) sizeof(buf) - 160; ++i)
+	trace_json_escape_buf(app_esc, sizeof(app_esc), snap->application_name);
+	trace_buf_append(buf, sizeof(buf), &pos, &truncated,
+					 "{\"capture_id\":\"%s\",\"id\":%u,\"file\":\"producer-%u.trace\","
+					 "\"pid\":%d,\"proc_number\":%d,\"temp_backend\":%d,\"db\":%u,"
+					 "\"backend_type\":%d,\"session_start\":" INT64_FORMAT ","
+					 "\"application_name\":%s,"
+					 "\"launch\":%u,\"opened_ns\":" UINT64_FORMAT ","
+					 "\"joined_ns\":" UINT64_FORMAT ",\"sealed_ns\":" UINT64_FORMAT ","
+					 "\"seal_code\":%d,\"bytes\":" UINT64_FORMAT ",\"flushes\":%u,"
+					 "\"events\":" UINT64_FORMAT ",\"overflow\":%s,"
+					 "\"settings_complete\":%s,\"settings_stable\":%s,"
+					 "\"start_pins\":" UINT64_FORMAT ",\"end_pins\":" UINT64_FORMAT ","
+					 "\"start_streams\":%d,\"end_streams\":%d,\"settings\":{",
+					 uuid_str, snap->producer_id, snap->producer_id,
+					 snap->pid, snap->proc_number, snap->temp_backend, snap->db,
+					 snap->backend_type, snap->session_start,
+					 app_esc,
+					 snap->launch, opened_ns,
+					 snap->joined_ns, snap->sealed_ns,
+					 snap->seal_code, total_bytes, snap->flushes,
+					 snap->sequence, snap->overflow ? "true" : "false",
+					 snap->settings_complete ? "true" : "false",
+					 snap->settings_stable ? "true" : "false",
+					 snap->start_pins, snap->end_pins,
+					 snap->start_streams, snap->end_streams);
+	for (int i = 0; i < lengthof(trace_settings); ++i)
 	{
 		trace_json_escape_buf(val_esc, sizeof(val_esc), snap->settings[i]);
-		pos += snprintf(buf + pos, sizeof(buf) - pos, "%s\"%s\":%s",
-						i ? "," : "", trace_settings[i], val_esc);
+		trace_buf_append(buf, sizeof(buf), &pos, &truncated, "%s\"%s\":%s",
+						 i ? "," : "", trace_settings[i], val_esc);
 	}
-	pos += snprintf(buf + pos, sizeof(buf) - pos, "}}\n");
-	snprintf(tmp, sizeof(tmp), "%s/producer-%u.meta.json.tmp.%d",
-			 dir, snap->producer_id, MyProcPid);
-	snprintf(final, sizeof(final), "%s/producer-%u.meta.json",
-			 dir, snap->producer_id);
-	fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
-	if (fd < 0)
-		return;
-	if (trace_write_all(fd, buf, (size_t) pos) && close(fd) == 0)
-		rename(tmp, final);
-	else
-	{
-		close(fd);
-		unlink(tmp);
-	}
+	trace_buf_append(buf, sizeof(buf), &pos, &truncated, "}}\n");
+	n1 = snprintf(tmp, sizeof(tmp), "%s/producer-%u.meta.json.tmp.%d",
+				  dir, snap->producer_id, MyProcPid);
+	n2 = snprintf(final_path, sizeof(final_path), "%s/producer-%u.meta.json",
+				  dir, snap->producer_id);
+	if (truncated || n1 < 0 || (size_t) n1 >= sizeof(tmp) ||
+		n2 < 0 || (size_t) n2 >= sizeof(final_path))
+		return false;
+	return trace_write_atomic_file(tmp, final_path, buf, pos);
 }
 
 static uint64
@@ -762,6 +941,9 @@ trace_seal(int code, Datum arg)
 		return;
 
 	exp37_record_hook = NULL;
+	if (application_name && application_name[0])
+		strlcpy(producer->application_name, application_name,
+				sizeof(producer->application_name));
 	producer->settings_stable = true;
 	for (int i = 0; i < lengthof(trace_settings); ++i)
 		if (strcmp(producer->settings[i], GetConfigOption(trace_settings[i], false, false)) != 0)
@@ -770,34 +952,45 @@ trace_seal(int code, Datum arg)
 	producer->sealed_ns = trace_now();
 	producer->end_pins = Exp37NativePinBalance();
 	producer->end_streams = Exp37StreamSlotsUsed();
-	if (producer_streaming && producer_fd >= 0)
+	if (producer_streaming)
 	{
 		TraceSlot	snap;
 		pg_uuid_t	cap_id;
 		uint64		opened_ns;
+		char		dir_copy[MAXPGPATH];
 
-		if (!producer->overflow && producer->used > 0)
-			trace_flush_buffer();
-		if (fsync(producer_fd) != 0)
+		strlcpy(dir_copy, producer_output_dir, sizeof(dir_copy));
+		if (producer_fd >= 0)
+		{
+			if (!producer->overflow && producer->used > 0)
+				trace_flush_buffer();
+			if (fsync(producer_fd) != 0)
+				producer->overflow = true;
+			if (close(producer_fd) != 0)
+				producer->overflow = true;
+			producer_fd = -1;
+		}
+		else
+		{
 			producer->overflow = true;
-		if (close(producer_fd) != 0)
-			producer->overflow = true;
-		producer_fd = -1;
+		}
 		snap = *producer;
 		cap_id = trace->capture_id;
 		opened_ns = trace->origin;
-		trace_write_producer_meta(&snap, producer_output_dir, &cap_id, opened_ns);
+		if (!trace_write_producer_meta(&snap, dir_copy, &cap_id, opened_ns))
+			producer->overflow = true;
 		SpinLockAcquire(&trace->enroll_lock);
 		trace->total_sealed++;
 		trace->total_events += producer->sequence;
 		trace->total_bytes += producer->flushed_bytes + producer->used;
-		if (producer->overflow)
+		if (producer->overflow && trace->total_overflows < PG_UINT32_MAX)
 			trace->total_overflows++;
 		if (trace->auto_mode)
 			producer->in_use = false;
 		pg_write_barrier();
 		pg_atomic_write_u32(&producer->sealed, 1);
 		SpinLockRelease(&trace->enroll_lock);
+		trace_write_capture_meta(dir_copy);
 	}
 	else
 	{
@@ -808,6 +1001,8 @@ trace_seal(int code, Datum arg)
 	producer_index = -1;
 	producer_streaming = false;
 	producer_compact = false;
+	producer_output_dir[0] = '\0';
+	exp37_producer = 0;
 }
 
 PG_FUNCTION_INFO_V1(exp37_trace_prepare);
@@ -836,6 +1031,8 @@ exp37_trace_prepare(PG_FUNCTION_ARGS)
 	trace->auto_mode = false;
 	trace->compact = guc_compact;
 	trace->next_producer_id = 1;
+	trace->next_launch_id = 1;
+	trace->auto_join_database[0] = '\0';
 	if (guc_output_dir && guc_output_dir[0])
 	{
 		trace->streaming = true;
@@ -996,11 +1193,16 @@ trace_activate_slot(void)
 			sizeof(producer->settings[i]))
 			producer->settings_complete = false;
 	}
+	strlcpy(producer->application_name, application_name ? application_name : "",
+			sizeof(producer->application_name));
 	producer->start_pins = Exp37NativePinBalance();
 	producer->start_streams = Exp37StreamSlotsUsed();
 	producer_compact = trace->compact;
 	if (producer_output_dir[0])
+	{
+		producer_streaming = true;
 		trace_open_stream_file();
+	}
 	on_shmem_exit(trace_seal, 0);
 	exp37_producer = producer->producer_id;
 	exp37_transaction = GetCurrentTransactionNestLevel() > 0 ? 1 : 0;
@@ -1013,7 +1215,12 @@ static void
 trace_maybe_auto_join(void)
 {
 	char	   *dbname;
+	char		local_dir[MAXPGPATH];
+	char		local_db[NAMEDATALEN];
+	pg_uuid_t	local_uuid;
+	bool		have_uuid = false;
 	bool		wrote_capture = false;
+	bool		slot_overflow = false;
 	bool		enrolled = false;
 
 	if (producer != NULL || producer_index >= 0 || auto_join_attempted)
@@ -1023,8 +1230,10 @@ trace_maybe_auto_join(void)
 		return;
 	if (MyBackendType != B_BACKEND || MyDatabaseId == InvalidOid || !IsTransactionState())
 		return;
+	strlcpy(local_dir, guc_output_dir, sizeof(local_dir));
+	strlcpy(local_db, guc_auto_join_database, sizeof(local_db));
 	dbname = get_database_name(MyDatabaseId);
-	if (!dbname || strcmp(dbname, guc_auto_join_database) != 0)
+	if (!dbname || strcmp(dbname, local_db) != 0)
 	{
 		if (dbname)
 			pfree(dbname);
@@ -1034,44 +1243,55 @@ trace_maybe_auto_join(void)
 	pfree(dbname);
 	auto_join_attempted = true;
 
-	SpinLockAcquire(&trace->enroll_lock);
-	if (pg_atomic_read_u32(&trace->phase) == TRACE_EMPTY)
+	if (pg_atomic_read_u32(&trace->phase) == TRACE_EMPTY &&
+		pg_strong_random(local_uuid.data, UUID_LEN))
 	{
-		if (pg_strong_random(trace->capture_id.data, UUID_LEN))
-		{
-			unsigned char *d = (unsigned char *) trace->capture_id.data;
+		unsigned char *d = (unsigned char *) local_uuid.data;
 
-			d[6] = (d[6] & 0x0f) | 0x40;
-			d[8] = (d[8] & 0x3f) | 0x80;
-			trace->expected = TRACE_SLOTS;
-			trace->expected_clients = TRACE_SLOTS;
-			trace->byte_limit = TRACE_SLOT_BYTES;
-			trace->streaming = true;
-			trace->auto_mode = true;
-			trace->compact = guc_compact;
-			trace->next_producer_id = 1;
-			strlcpy(trace->output_dir, guc_output_dir, sizeof(trace->output_dir));
-			trace->origin = trace_now();
-			pg_write_barrier();
-			pg_atomic_write_u32(&trace->phase, TRACE_OPEN);
-			wrote_capture = true;
-		}
+		d[6] = (d[6] & 0x0f) | 0x40;
+		d[8] = (d[8] & 0x3f) | 0x80;
+		have_uuid = true;
+	}
+
+	SpinLockAcquire(&trace->enroll_lock);
+	if (pg_atomic_read_u32(&trace->phase) == TRACE_EMPTY && have_uuid)
+	{
+		trace->capture_id = local_uuid;
+		trace->expected = TRACE_SLOTS;
+		trace->expected_clients = TRACE_SLOTS;
+		trace->byte_limit = TRACE_SLOT_BYTES;
+		trace->streaming = true;
+		trace->auto_mode = true;
+		trace->compact = guc_compact;
+		trace->next_producer_id = 1;
+		trace->next_launch_id = 1;
+		strlcpy(trace->output_dir, local_dir, sizeof(trace->output_dir));
+		strlcpy(trace->auto_join_database, local_db, sizeof(trace->auto_join_database));
+		trace->origin = trace_now();
+		pg_write_barrier();
+		pg_atomic_write_u32(&trace->phase, TRACE_OPEN);
+		wrote_capture = true;
 	}
 	if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
 		trace->streaming && trace->auto_mode)
 	{
+		strlcpy(local_dir, trace->output_dir, sizeof(local_dir));
 		if (trace_allocate_slot())
 		{
 			strlcpy(producer_output_dir, trace->output_dir, sizeof(producer_output_dir));
 			enrolled = true;
 		}
-		else if (trace->total_overflows < PG_UINT32_MAX)
-			trace->total_overflows++;
+		else
+		{
+			if (trace->total_overflows < PG_UINT32_MAX)
+				trace->total_overflows++;
+			slot_overflow = true;
+		}
 	}
 	SpinLockRelease(&trace->enroll_lock);
 
-	if (wrote_capture)
-		trace_write_capture_meta(guc_output_dir);
+	if (wrote_capture || slot_overflow)
+		trace_write_capture_meta(local_dir);
 	if (enrolled)
 		trace_activate_slot();
 }
@@ -1109,55 +1329,141 @@ trace_refuse_worker(void)
 		trace->refused_workers++;
 }
 
+static TraceLaunch *
+trace_find_launch(uint32 launch_id)
+{
+	if (launch_id == 0)
+		return NULL;
+	if (trace->auto_mode)
+	{
+		for (int i = 0; i < TRACE_LAUNCHES; ++i)
+		{
+			if (trace->launches[i].in_use && trace->launches[i].launch_id == launch_id)
+				return &trace->launches[i];
+		}
+		return NULL;
+	}
+	if (launch_id <= trace->launch_count)
+		return &trace->launches[launch_id - 1];
+	return NULL;
+}
+
 static uint32
 trace_reserve_parallel(int worker_number, int node, uint32 cycle)
 {
-	uint32 launch = 0;
+	uint32		launch = 0;
+	bool		refused = false;
+	bool		streaming = false;
+	char		dir_copy[MAXPGPATH];
 
 	if (!producer)
 		return 0;
+	dir_copy[0] = '\0';
 	SpinLockAcquire(&trace->enroll_lock);
-	if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
-		trace->launch_count < lengthof(trace->launches))
+	if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN)
 	{
-		TraceLaunch *entry = &trace->launches[trace->launch_count++];
+		TraceLaunch *entry = NULL;
 
-		entry->leader = producer->producer_id;
-		entry->worker_number = worker_number;
-		entry->node = node;
-		entry->cycle = cycle;
-		entry->context = exp37_context;
-		launch = trace->launch_count;
+		if (trace->auto_mode)
+		{
+			int found = -1;
+
+			for (int i = 0; i < TRACE_LAUNCHES; ++i)
+			{
+				if (!trace->launches[i].in_use || trace->launches[i].exited)
+				{
+					found = i;
+					break;
+				}
+			}
+			if (found >= 0)
+			{
+				uint32 id = trace->next_launch_id++;
+
+				if (id == 0)
+					id = trace->next_launch_id++;
+				entry = &trace->launches[found];
+				memset(entry, 0, sizeof(*entry));
+				entry->in_use = true;
+				entry->launch_id = id;
+				if ((uint32) (found + 1) > trace->launch_count)
+					trace->launch_count = (uint32) (found + 1);
+				launch = id;
+			}
+		}
+		else if (trace->launch_count < lengthof(trace->launches))
+		{
+			entry = &trace->launches[trace->launch_count++];
+			memset(entry, 0, sizeof(*entry));
+			entry->in_use = true;
+			entry->launch_id = trace->launch_count;
+			launch = entry->launch_id;
+		}
+		if (entry)
+		{
+			entry->leader = producer->producer_id;
+			entry->worker_number = worker_number;
+			entry->node = node;
+			entry->cycle = cycle;
+			entry->context = exp37_context;
+		}
+		else
+		{
+			trace_refuse_worker();
+			refused = true;
+			streaming = trace->streaming;
+			if (streaming)
+				strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
+		}
 	}
 	else if (pg_atomic_read_u32(&trace->phase) >= TRACE_OPEN)
+	{
 		trace_refuse_worker();
+		refused = true;
+		streaming = trace->streaming;
+		if (streaming)
+			strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
+	}
 	SpinLockRelease(&trace->enroll_lock);
+	if (refused && streaming && dir_copy[0])
+		trace_write_capture_meta(dir_copy);
 	return launch;
 }
 
 static void
 trace_parallel_result(uint32 launch, bool registered, bool exited)
 {
-	TraceLaunch *entry = &trace->launches[launch - 1];
+	TraceLaunch *entry;
 
+	if (!trace || launch == 0)
+		return;
 	SpinLockAcquire(&trace->enroll_lock);
-	entry->registered = registered;
-	entry->exited = exited;
+	entry = trace_find_launch(launch);
+	if (entry)
+	{
+		entry->registered = registered;
+		entry->exited = exited;
+	}
 	SpinLockRelease(&trace->enroll_lock);
 }
 
 static void
 trace_join_parallel(uint32 launch, int leader_pid, int worker_number)
 {
-	uint32 leader = 0;
+	uint32		leader = 0;
+	bool		refused = false;
+	bool		streaming = false;
+	char		dir_copy[MAXPGPATH];
+	TraceLaunch *entry;
 
 	if (!trace || producer_index >= 0)
 		return;
+	dir_copy[0] = '\0';
 
 	SpinLockAcquire(&trace->enroll_lock);
-	if (launch >= 1 && launch <= trace->launch_count)
+	entry = trace_find_launch(launch);
+	if (entry)
 	{
-		TraceLaunch *entry = &trace->launches[launch - 1];
 		bool leader_ok = false;
 
 		leader = entry->leader;
@@ -1174,7 +1480,7 @@ trace_join_parallel(uint32 launch, int leader_pid, int worker_number)
 
 		if (pg_atomic_read_u32(&trace->phase) == TRACE_OPEN &&
 			(trace->auto_mode || trace->enrolled < trace->expected) &&
-			!entry->exited && !entry->producer &&
+			entry->in_use && !entry->exited && !entry->producer &&
 			entry->worker_number == worker_number && leader_ok &&
 			trace_allocate_slot())
 		{
@@ -1186,11 +1492,25 @@ trace_join_parallel(uint32 launch, int leader_pid, int worker_number)
 				producer_output_dir[0] = '\0';
 		}
 		else
+		{
 			trace_refuse_worker();
+			refused = true;
+			streaming = trace->streaming;
+			if (streaming)
+				strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
+		}
 	}
 	else
+	{
 		trace_refuse_worker();
+		refused = true;
+		streaming = trace->streaming;
+		if (streaming)
+			strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
+	}
 	SpinLockRelease(&trace->enroll_lock);
+	if (refused && streaming && dir_copy[0])
+		trace_write_capture_meta(dir_copy);
 	if (producer)
 	{
 		uint64 fields[] = {leader, worker_number, MyDatabaseId};
@@ -1225,10 +1545,13 @@ PG_FUNCTION_INFO_V1(exp37_trace_stop);
 Datum
 exp37_trace_stop(PG_FUNCTION_ARGS)
 {
-	uint64 now;
+	uint64		now;
+	bool		streaming = false;
+	char		dir_copy[MAXPGPATH];
 
 	trace_admin();
 	now = trace_now();
+	dir_copy[0] = '\0';
 	SpinLockAcquire(&trace->enroll_lock);
 	if (pg_atomic_read_u32(&trace->phase) != TRACE_OPEN)
 	{
@@ -1237,7 +1560,12 @@ exp37_trace_stop(PG_FUNCTION_ARGS)
 	}
 	trace->stopped_ns = now;
 	pg_atomic_write_u32(&trace->phase, TRACE_DRAINING);
+	streaming = trace->streaming;
+	if (streaming)
+		strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
 	SpinLockRelease(&trace->enroll_lock);
+	if (streaming && dir_copy[0])
+		trace_write_capture_meta(dir_copy);
 	PG_RETURN_VOID();
 }
 
@@ -1306,72 +1634,113 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 {
 	StringInfoData buf;
 	TraceLaunch launches[TRACE_LAUNCHES];
-	uint32 launch_count;
-	uint32 refused_workers;
-	uint32 enrolled;
-	uint32 generations;
-	uint32 generation_losses;
-	bool sealed[TRACE_SLOTS] = {false};
-	bool final;
-	uint32 phase;
+	TraceSlot  *slots;
+	pg_uuid_t	cap_id;
+	char		dir_copy[MAXPGPATH];
+	uint32		expected;
+	uint32		expected_clients;
+	uint32		launch_count;
+	uint32		refused_workers;
+	uint32		enrolled;
+	uint32		generations;
+	uint32		generation_losses;
+	uint32		total_sealed;
+	uint32		total_overflows;
+	uint64		total_events;
+	uint64		total_bytes;
+	uint64		opened_ns;
+	uint64		stopped_ns;
+	bool		streaming;
+	bool		auto_mode;
+	bool		compact;
+	bool		sealed[TRACE_SLOTS] = {false};
+	bool		final;
+	bool		emitted_launch = false;
+	bool		emitted_slot = false;
+	uint32		phase;
 
 	trace_admin();
+	slots = palloc0(sizeof(TraceSlot) * TRACE_SLOTS);
+	dir_copy[0] = '\0';
 	SpinLockAcquire(&trace->enroll_lock);
 	phase = pg_atomic_read_u32(&trace->phase);
 	if (phase < TRACE_DRAINING && !(trace->streaming && trace->auto_mode && phase == TRACE_OPEN))
 	{
 		SpinLockRelease(&trace->enroll_lock);
+		pfree(slots);
 		elog(ERROR, "EXP-37 capture has not stopped");
 	}
+	cap_id = trace->capture_id;
+	expected = trace->expected;
+	expected_clients = trace->expected_clients;
 	enrolled = trace->enrolled;
+	streaming = trace->streaming;
+	auto_mode = trace->auto_mode;
+	compact = trace->compact;
+	total_sealed = trace->total_sealed;
+	total_overflows = trace->total_overflows;
+	total_events = trace->total_events;
+	total_bytes = trace->total_bytes;
+	opened_ns = trace->origin;
+	stopped_ns = trace->stopped_ns;
 	generations = pg_atomic_read_u32(&trace->generation_count);
 	generation_losses = trace->generation_losses;
 	launch_count = trace->launch_count;
 	refused_workers = trace->refused_workers;
+	if (streaming)
+		strlcpy(dir_copy, trace->output_dir, sizeof(dir_copy));
 	memcpy(launches, trace->launches, sizeof(launches));
-	final = true;
-	for (uint32 i = 0; i < trace->expected; ++i)
+	for (int i = 0; i < TRACE_SLOTS; ++i)
 	{
 		sealed[i] = pg_atomic_read_u32(&trace->slots[i].sealed) != 0;
-		if (i < enrolled)
-			final = final && sealed[i];
+		slots[i] = trace->slots[i];
 	}
-	for (uint32 i = 0; i < launch_count; ++i)
-		final = final && launches[i].exited;
-	if (final && phase != TRACE_FINALIZED)
+	final = trace_compute_final_locked(phase);
+	if (final && phase == TRACE_DRAINING)
+	{
 		pg_atomic_write_u32(&trace->phase, TRACE_FINALIZED);
+		phase = TRACE_FINALIZED;
+	}
 	SpinLockRelease(&trace->enroll_lock);
+
+	if (streaming && dir_copy[0])
+		trace_write_capture_meta(dir_copy);
 
 	initStringInfo(&buf);
 	appendStringInfo(&buf, "{\"capture_id\":\"%s\",\"reserved_bytes\":%zu,\"expected\":%u,"
-					 "\"expected_clients\":%u,\"enrolled\":%u,\"final\":%s,"
+					 "\"expected_clients\":%u,\"enrolled\":%u,\"final\":%s,\"phase\":%u,"
 					 "\"streaming\":%s,\"auto_mode\":%s,\"compact\":%s,"
 					 "\"total_sealed\":%u,\"total_overflows\":%u,"
 					 "\"total_events\":" UINT64_FORMAT ",\"total_bytes\":" UINT64_FORMAT ","
 					 "\"opened_ns\":" UINT64_FORMAT ",\"stopped_ns\":" UINT64_FORMAT
 					 ",\"block_size\":%d,\"shared_buffers\":%d,"
 					 "\"refused_workers\":%u,\"launches\":[",
-					 DatumGetCString(DirectFunctionCall1(uuid_out, UUIDPGetDatum(&trace->capture_id))),
-					 sizeof(TraceShared), trace->expected, trace->expected_clients,
-					 enrolled, final ? "true" : "false",
-					 trace->streaming ? "true" : "false",
-					 trace->auto_mode ? "true" : "false",
-					 trace->compact ? "true" : "false",
-					 trace->total_sealed, trace->total_overflows,
-					 trace->total_events, trace->total_bytes,
-					 trace->origin, trace->stopped_ns,
+					 DatumGetCString(DirectFunctionCall1(uuid_out, UUIDPGetDatum(&cap_id))),
+					 sizeof(TraceShared), expected, expected_clients,
+					 enrolled, final ? "true" : "false", phase,
+					 streaming ? "true" : "false",
+					 auto_mode ? "true" : "false",
+					 compact ? "true" : "false",
+					 total_sealed, total_overflows,
+					 total_events, total_bytes,
+					 opened_ns, stopped_ns,
 					 BLCKSZ, NBuffers, refused_workers);
-	for (uint32 i = 0; i < launch_count; i++)
+	for (uint32 i = 0; i < (auto_mode ? TRACE_LAUNCHES : launch_count); i++)
 	{
 		TraceLaunch *entry = &launches[i];
 
+		if (auto_mode && !entry->in_use)
+			continue;
 		appendStringInfo(&buf, "%s{\"id\":%u,\"leader\":%u,\"number\":%d,"
 						 "\"registered\":%s,\"exited\":%s,\"producer\":%u,"
 						 "\"node\":%d,\"cycle\":%u,\"context\":%u}",
-						 i ? "," : "", i + 1, entry->leader, entry->worker_number,
+						 emitted_launch ? "," : "",
+						 entry->launch_id ? entry->launch_id : (i + 1),
+						 entry->leader, entry->worker_number,
 						 entry->registered ? "true" : "false",
 						 entry->exited ? "true" : "false", entry->producer,
 						 entry->node, entry->cycle, entry->context);
+		emitted_launch = true;
 	}
 	appendStringInfo(&buf, "],\"generation_losses\":%u,\"generations\":[", generation_losses);
 	for (uint32 i = 0; i < generations; ++i)
@@ -1390,25 +1759,33 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 						 entry->subtransaction);
 	}
 	trace_status_settings(&buf);
-	for (uint32 i = 0; i < trace->expected; ++i)
+	for (uint32 i = 0; i < (auto_mode ? TRACE_SLOTS : expected); ++i)
 	{
-		TraceSlot *slot = &trace->slots[i];
+		TraceSlot *slot = &slots[i];
 		bool is_sealed = sealed[i];
+		uint32 slot_id;
 
-		if (i > 0)
+		if (auto_mode && slot->producer_id == 0)
+			continue;
+		slot_id = slot->producer_id ? slot->producer_id : (i + 1);
+		if (emitted_slot)
 			appendStringInfoChar(&buf, ',');
-		appendStringInfo(&buf, "{\"id\":%u,\"sealed\":%s", i + 1,
+		appendStringInfo(&buf, "{\"id\":%u,\"sealed\":%s", slot_id,
 						 is_sealed ? "true" : "false");
-		if (i < enrolled)
+		if (auto_mode)
+			appendStringInfo(&buf, ",\"in_use\":%s", slot->in_use ? "true" : "false");
+		if (auto_mode || i < enrolled)
 			appendStringInfo(&buf, ",\"pid\":%d,\"launch\":%u,\"joined_ns\":" UINT64_FORMAT,
 							 slot->pid, slot->launch, slot->joined_ns);
 		if (is_sealed)
 		{
-			pg_read_barrier();
 			appendStringInfo(&buf, ",\"proc_number\":%d,\"temp_backend\":%d,\"db\":%u,"
-							 "\"backend_type\":%d,\"session_start\":" INT64_FORMAT ",\"settings\":{",
+							 "\"backend_type\":%d,\"session_start\":" INT64_FORMAT
+							 ",\"application_name\":",
 							 slot->proc_number, slot->temp_backend, slot->db,
 							 slot->backend_type, slot->session_start);
+			escape_json(&buf, slot->application_name);
+			appendStringInfoString(&buf, ",\"settings\":{");
 			for (int setting = 0; setting < lengthof(trace_settings); ++setting)
 			{
 				appendStringInfo(&buf, "%s\"%s\":", setting ? "," : "", trace_settings[setting]);
@@ -1427,8 +1804,10 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 							 slot->start_streams, slot->end_streams);
 		}
 		appendStringInfoChar(&buf, '}');
+		emitted_slot = true;
 	}
 	appendStringInfoString(&buf, "]}");
+	pfree(slots);
 	PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(buf.data)));
 }
 
