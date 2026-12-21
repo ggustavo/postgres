@@ -47,11 +47,16 @@ typedef enum Exp37Kind
 typedef uint64 (*Exp37RecordHook) (Exp37Kind kind, uint32 context,
 								  const uint64 *fields, uint8 count);
 extern PGDLLIMPORT Exp37RecordHook exp37_record_hook;
+typedef void (*Exp37PinSpaceHook) (void);
+extern PGDLLIMPORT Exp37PinSpaceHook exp37_pin_space_hook;
 extern PGDLLIMPORT uint32 exp37_context;
 extern PGDLLIMPORT uint32 exp37_producer;
 extern PGDLLIMPORT uint32 exp37_parent_context;
 extern PGDLLIMPORT uint64 exp37_transaction;
 extern PGDLLIMPORT bool exp37_transaction_recorded;
+
+/* A logical request that keeps an existing native reference. */
+#define EXP37_RBM_RETAINED 258
 
 /* Optional provenance passed by ReadStream for one physical admission. */
 typedef struct Exp37Origin

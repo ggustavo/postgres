@@ -129,6 +129,7 @@ typedef struct TraceShared
 	char output_dir[MAXPGPATH];
 	char auto_join_database[NAMEDATALEN];
 	uint64 origin;
+	pg_atomic_uint64 last_event_ns;
 	uint64 stopped_ns;
 	uint32 launch_count;
 	TraceLaunch launches[TRACE_LAUNCHES];
@@ -195,6 +196,7 @@ trace_init_shmem(void *arg)
 {
 	SpinLockInit(&trace->enroll_lock);
 	pg_atomic_init_u32(&trace->phase, TRACE_EMPTY);
+	pg_atomic_init_u64(&trace->last_event_ns, 0);
 	pg_atomic_init_u32(&trace->generation_count, 0);
 	for (int i = 0; i < TRACE_SLOTS; ++i)
 		pg_atomic_init_u32(&trace->slots[i].sealed, 0);
@@ -319,8 +321,8 @@ _PG_init(void)
 								   0,
 								   NULL, NULL, NULL);
 		DefineCustomBoolVariable("exp37_trace.compact",
-								 "Emit compact v2.4 simulation events only.",
-								 "Skips PIN/UNPIN/PROGRESS/RANGE/AIO events while keeping REQUEST/CONSUME/DISCARD/DIRTY/HINT/FLUSH/STRATEGY/FLOW/SCAN_BEGIN/END.",
+								 "Emit compact v2.5 simulation events only.",
+								 "Retains requests, pin lifetimes, forwarding, page changes, and scan context; skips detailed AIO events.",
 								 &guc_compact,
 								 false,
 								 PGC_SIGHUP,
@@ -388,8 +390,8 @@ static const char *const trace_widths[] = {
 	[EXP37_CONSUME] = "81",
 	[EXP37_DISCARD] = "81",
 	[EXP37_ERROR] = "81",
-	[EXP37_PIN] = "818",
-	[EXP37_UNPIN] = "888",
+	[EXP37_PIN] = "8184441484",
+	[EXP37_UNPIN] = "8881",
 	[EXP37_DIRTY] = "4441484",
 	[EXP37_HINT] = "4441484",
 	[EXP37_FLUSH] = "4441484",
@@ -418,9 +420,12 @@ trace_allowed_while_draining(Exp37Kind kind, const uint64 *fields, uint8 count)
 {
 	switch (kind)
 	{
+		case EXP37_ERROR:
+			/* A new unobserved request is outside the closed window. */
+			return count == 2 && (fields[0] != 0 || fields[1] != 6);
 		case EXP37_CONSUME:
 		case EXP37_DISCARD:
-		case EXP37_ERROR:
+		case EXP37_PIN:
 		case EXP37_UNPIN:
 		case EXP37_PIN_DELIVER:
 		case EXP37_AIO_PAGE:
@@ -453,6 +458,10 @@ trace_compact_allows(Exp37Kind kind)
 		case EXP37_CONSUME:
 		case EXP37_DISCARD:
 		case EXP37_ERROR:
+		case EXP37_PIN:
+		case EXP37_PIN_DELIVER:
+		case EXP37_UNPIN:
+		case EXP37_FORWARD:
 		case EXP37_DIRTY:
 		case EXP37_HINT:
 		case EXP37_FLUSH:
@@ -748,7 +757,7 @@ trace_write_capture_meta(const char *dir)
 	trace_buf_append(buf, sizeof(buf), &pos, &truncated,
 					 "{\n"
 					 "  \"format\": \"PGTRC002\",\n"
-					 "  \"wire_version\": \"2.4\",\n"
+					 "  \"wire_version\": \"2.5\",\n"
 					 "  \"capture_id\": \"%s\",\n"
 					 "  \"streaming\": true,\n"
 					 "  \"auto_mode\": %s,\n"
@@ -867,6 +876,37 @@ trace_write_producer_meta(const TraceSlot *snap, const char *dir,
 	return trace_write_atomic_file(tmp, final_path, buf, pos);
 }
 
+/*
+ * A shared mapping lock can cover PIN serialization, never a streaming
+ * write. Reserve space before acquiring that lock for PIN and diagnostics.
+ */
+static void
+trace_reserve_pin_space(void)
+{
+	if (producer_streaming && !producer->overflow &&
+		trace->byte_limit - producer->used < 256)
+		(void) trace_flush_buffer();
+}
+
+/*
+ * Reserve an observation time across producers. A preempted writer must
+ * not publish an earlier time than a producer that already recorded.
+ */
+static uint64
+trace_event_time(void)
+{
+	uint64 observed = trace_now() - trace->origin;
+	uint64 previous = pg_atomic_read_u64(&trace->last_event_ns);
+	uint64 next;
+
+	do
+	{
+		next = Max(observed, previous + 1);
+	} while (!pg_atomic_compare_exchange_u64(&trace->last_event_ns, &previous, next));
+
+	return next;
+}
+
 static uint64
 trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 {
@@ -880,9 +920,7 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 		(phase == TRACE_DRAINING && !trace_allowed_while_draining(kind, fields, count)))
 		return 0;
 
-	if (producer_compact &&
-		(!trace_compact_allows(kind) ||
-		 (kind == EXP37_ERROR && count == 2 && fields[0] == 0 && fields[1] == 5)))
+	if (producer_compact && !trace_compact_allows(kind))
 		return 0;
 
 	if (phase == TRACE_OPEN && kind != EXP37_CONTEXT && !exp37_transaction_recorded &&
@@ -926,7 +964,7 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	write_word(&dst, 0, 2);
 	write_word(&dst, length, 4);
 	write_word(&dst, sequence, 8);
-	write_word(&dst, trace_now() - trace->origin, 8);
+	write_word(&dst, trace_event_time(), 8);
 	write_word(&dst, context, 4);
 	write_word(&dst, exp37_transaction, 8);
 	write_word(&dst, GetCurrentSubTransactionId(), 4);
@@ -943,6 +981,7 @@ trace_seal(int code, Datum arg)
 		return;
 
 	exp37_record_hook = NULL;
+	exp37_pin_space_hook = NULL;
 	if (application_name && application_name[0])
 		strlcpy(producer->application_name, application_name,
 				sizeof(producer->application_name));
@@ -1103,7 +1142,7 @@ trace_allocate_slot(void)
 	memcpy(dst, "PGTRC002", 8);
 	dst += 8;
 	write_word(&dst, 2, 2);
-	write_word(&dst, 4, 2);
+	write_word(&dst, 5, 2);
 	write_word(&dst, 0x01020304, 4);
 	write_word(&dst, TRACE_HEADER_BYTES, 4);
 	memcpy(dst, trace->capture_id.data, UUID_LEN);
@@ -1211,6 +1250,7 @@ trace_activate_slot(void)
 	RegisterXactCallback(trace_xact, NULL);
 	RegisterSubXactCallback(trace_subxact, NULL);
 	exp37_record_hook = trace_record;
+	exp37_pin_space_hook = trace_reserve_pin_space;
 }
 
 static void
@@ -1270,6 +1310,7 @@ trace_maybe_auto_join(void)
 		strlcpy(trace->output_dir, local_dir, sizeof(trace->output_dir));
 		strlcpy(trace->auto_join_database, local_db, sizeof(trace->auto_join_database));
 		trace->origin = trace_now();
+		pg_atomic_write_u64(&trace->last_event_ns, 0);
 		pg_write_barrier();
 		pg_atomic_write_u32(&trace->phase, TRACE_OPEN);
 		wrote_capture = true;
@@ -1537,6 +1578,7 @@ exp37_trace_open(PG_FUNCTION_ARGS)
 		elog(ERROR, "EXP-37 requires all expected clients before opening");
 	}
 	trace->origin = now;
+	pg_atomic_write_u64(&trace->last_event_ns, 0);
 	pg_write_barrier();
 	pg_atomic_write_u32(&trace->phase, TRACE_OPEN);
 	SpinLockRelease(&trace->enroll_lock);
@@ -1899,6 +1941,30 @@ exp37_trace_direct(PG_FUNCTION_ARGS)
 	}
 }
 
+/* A controlled live pin for concurrent and cancellation regression tests. */
+PG_FUNCTION_INFO_V1(exp39_trace_hold);
+Datum
+exp39_trace_hold(PG_FUNCTION_ARGS)
+{
+	Oid oid = PG_GETARG_OID(0);
+	int32 block = PG_GETARG_INT32(1);
+	int32 milliseconds = PG_GETARG_INT32(2);
+	Relation rel;
+	Buffer buffer;
+
+	trace_admin();
+	if (block < 0 || milliseconds < 0 || milliseconds > 30000)
+		elog(ERROR, "invalid EXP-39 pin probe arguments");
+	rel = table_open(oid, AccessShareLock);
+	if ((BlockNumber) block >= RelationGetNumberOfBlocks(rel))
+		elog(ERROR, "EXP-39 pin probe block is outside relation");
+	buffer = ReadBuffer(rel, block);
+	DirectFunctionCall1(pg_sleep, Float8GetDatum(milliseconds / 1000.0));
+	ReleaseBuffer(buffer);
+	table_close(rel, AccessShareLock);
+	PG_RETURN_VOID();
+}
+
 PG_FUNCTION_INFO_V1(exp37_trace_stream);
 Datum
 exp37_trace_stream(PG_FUNCTION_ARGS)
@@ -1963,6 +2029,7 @@ exp37_trace_stream(PG_FUNCTION_ARGS)
 			elog(ERROR, "EXP-37 forwarded probe did not obtain the expected split");
 		if (wait)
 			WaitReadBuffers(&operation);
+		Exp37DeliverPin(buffers[0], ids[0]);
 		Exp37Finish(EXP37_CONSUME, ids[0], 0);
 		ReleaseBuffer(buffers[0]);
 		probe_buffer = buffers[1];

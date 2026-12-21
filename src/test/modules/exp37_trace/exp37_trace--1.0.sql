@@ -22,3 +22,5 @@ CREATE FUNCTION exp37_trace_paths(target regclass, temporary_target regclass) RE
 AS 'MODULE_PATHNAME', 'exp37_trace_paths' LANGUAGE C STRICT;
 CREATE FUNCTION exp37_trace_sync_seed(target regclass, start_block integer) RETURNS integer
 AS 'MODULE_PATHNAME', 'exp37_trace_sync_seed' LANGUAGE C STRICT;
+CREATE FUNCTION exp39_trace_hold(target regclass, block integer, milliseconds integer) RETURNS void
+AS 'MODULE_PATHNAME', 'exp39_trace_hold' LANGUAGE C STRICT;

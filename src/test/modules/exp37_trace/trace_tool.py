@@ -98,8 +98,8 @@ def segment(path, capture, producer, ordinal):
         raw = source.read(HEADER.size)
         require(len(raw) == HEADER.size, f"{path.name}: truncated header")
         magic, major, minor, marker, size, uid, proc, number = HEADER.unpack(raw)
-        require((magic, major, minor, marker, size) ==
-                (b"PGTRC002", 2, 4, ENDIAN, HEADER.size),
+        require((magic, major, marker, size) ==
+                (b"PGTRC002", 2, ENDIAN, HEADER.size) and minor in (4, 5),
                 f"{path.name}: unsupported segment header")
         require((uid, proc, number) == (capture.bytes, producer, ordinal),
                 f"{path.name}: unexpected capture, producer, or ordinal")
@@ -108,6 +108,12 @@ def segment(path, capture, producer, ordinal):
             kind, flags, length, sequence, ns, context, transaction, subtransaction = FRAME.unpack(raw)
             require(kind in LAYOUTS and flags == 0, f"unsupported event {kind}/{flags}")
             name, widths, keys = LAYOUTS[kind]
+            if name == "PIN" and minor == 5:
+                widths += "4441484"
+                keys += " spc db rel fork block generation temp_backend"
+            if name == "UNPIN" and minor == 5:
+                widths += "1"
+                keys += " cleanup"
             keys = keys.split()
             layout = struct.Struct("<" + "".join(WIDTH_FORMAT[width] for width in widths))
             field_bytes = layout.size
@@ -526,6 +532,10 @@ def validate(events, oracle=None):
             outcomes[request] = event
         elif event.kind == "PIN":
             require(request in requests, f"{event.key}: pin has no request")
+            if "generation" in fields:
+                require(all(fields[key] == requests[request].fields[key]
+                            for key in (*PAGE_FIELDS, "generation", "temp_backend")),
+                        f"{event.key}: native pin identity differs from its request")
             require(fields["stream_owned"] in (0, 1), f"{event.key}: invalid pin owner")
             require(fields["owner"] > 0, f"{event.key}: pin lacks a native owner")
             pins[event.key] = request, fields["owner"]

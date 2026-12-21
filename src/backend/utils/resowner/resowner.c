@@ -481,8 +481,8 @@ ResourceOwnerReleaseAll(ResourceOwner owner, ResourceReleasePhase phase,
 		else
 			owner->nhash = nitems;
 
-		resource_trace_release(owner, value, kind, true);
 		kind->ReleaseResource(resource_value(value, kind));
+		resource_trace_release(owner, value, kind, true);
 	}
 }
 
@@ -924,8 +924,8 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->narr--;
 			i--;
 
-			resource_trace_release(owner, value, kind, true);
 			kind->ReleaseResource(resource_value(value, kind));
+			resource_trace_release(owner, value, kind, true);
 		}
 	}
 
@@ -940,8 +940,8 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->hash[i].kind = NULL;
 			owner->nhash--;
 
-			resource_trace_release(owner, value, kind, true);
 			kind->ReleaseResource(resource_value(value, kind));
+			resource_trace_release(owner, value, kind, true);
 		}
 	}
 	owner->releasing = false;

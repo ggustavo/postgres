@@ -197,6 +197,7 @@ double		bgwriter_lru_multiplier = 2.0;
 bool		track_io_timing = false;
 char	   *clock_trace_dir = NULL;
 Exp37RecordHook exp37_record_hook = NULL;
+Exp37PinSpaceHook exp37_pin_space_hook = NULL;
 uint64 exp37_transaction = 0;
 bool exp37_transaction_recorded = false;
 Exp37GenerationHook exp37_generation_hook = NULL;
@@ -219,6 +220,7 @@ typedef struct Exp37PinEntry
 	uint64		request;
 	Buffer		buffer;
 	bool		pending;
+	bool		delivered;
 } Exp37PinEntry;
 
 static Exp37PinEntry exp37_pins[EXP37_TRACKED_PINS];
@@ -273,7 +275,7 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 {
 	int free_slot = -1;
 	uint64 owner_id = 0;
-	bool ambiguous = false;
+	uint64 parent_pin = 0;
 
 	if (!exp37_record_hook)
 		return;
@@ -293,29 +295,45 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 		{
 			Exp37PinEntry *entry = &exp37_pins[i];
 
-			if (entry->id && entry->owner == CurrentResourceOwner && entry->buffer == buffer)
+			if (entry->id > parent_pin && entry->buffer == buffer)
 			{
-				if (request && request != entry->request)
-					ambiguous = true;
+				/* Either live reference protects the same physical page. */
+				parent_pin = entry->id;
 				request = entry->request;
 			}
 		}
-		if (!request)
-			return;
 	}
 	if (free_slot < 0 && exp37_pin_high_water < EXP37_TRACKED_PINS)
 		free_slot = exp37_pin_high_water;
-	if (free_slot < 0 || ambiguous)
+	if (!request || free_slot < 0)
 	{
-		uint64 fields[] = {0, 1};
+		uint64 fields[] = {0, request ? 1 : 6};
 
 		Exp37Record(EXP37_ERROR, 0, fields, lengthof(fields));
 		return;
 	}
 
 	{
-		uint64 fields[] = {request, internal, owner_id ? owner_id : Exp37NewOrdinal()};
-		uint64 id = Exp37Record(EXP37_PIN, 0, fields, lengthof(fields));
+		RelFileLocatorBackend physical = {
+			.backend = BufferIsLocal(buffer) ? ProcNumberForTempRelations() : INVALID_PROC_NUMBER
+		};
+		ForkNumber fork;
+		BlockNumber block;
+		uint64 fields[10];
+		uint64 id;
+
+		BufferGetTag(buffer, &physical.locator, &fork, &block);
+		fields[0] = request;
+		fields[1] = internal;
+		fields[2] = owner_id ? owner_id : Exp37NewOrdinal();
+		fields[3] = physical.locator.spcOid;
+		fields[4] = physical.locator.dbOid;
+		fields[5] = physical.locator.relNumber;
+		fields[6] = fork;
+		fields[7] = block;
+		fields[8] = exp37_generation_hook ? exp37_generation_hook(physical, fork, block) : 0;
+		fields[9] = (uint32) physical.backend;
+		id = Exp37Record(EXP37_PIN, 0, fields, lengthof(fields));
 
 		if (!id)
 			return;
@@ -327,7 +345,7 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 			return;
 		}
 		exp37_pins[free_slot] = (Exp37PinEntry) {
-			CurrentResourceOwner, fields[2], id, request, buffer, internal
+			CurrentResourceOwner, fields[2], id, request, buffer, internal, false
 		};
 		if (free_slot == exp37_pin_high_water)
 			exp37_pin_high_water++;
@@ -356,11 +374,12 @@ Exp37DeliverPin(Buffer buffer, uint64 request)
 			match = entry;
 		}
 	}
-	if (match)
+	if (match && match->pending && !match->delivered)
 	{
 		uint64 fields[] = {match->id, request, match->owner_id};
 
-		Exp37Record(EXP37_PIN_DELIVER, 0, fields, lengthof(fields));
+		if (Exp37Record(EXP37_PIN_DELIVER, 0, fields, lengthof(fields)))
+			match->delivered = true;
 	}
 	else
 	{
@@ -374,7 +393,7 @@ void
 Exp37ReleasePin(unsigned slot, Buffer buffer, ResourceOwner owner, bool cleanup)
 {
 	Exp37PinEntry *entry;
-	uint64 fields[3];
+	uint64 fields[4];
 
 	if (!exp37_record_hook)
 		return;
@@ -392,6 +411,7 @@ Exp37ReleasePin(unsigned slot, Buffer buffer, ResourceOwner owner, bool cleanup)
 	fields[0] = entry->id;
 	fields[1] = entry->request;
 	fields[2] = entry->owner_id;
+	fields[3] = cleanup;
 	if (cleanup && entry->pending)
 		Exp37Finish(EXP37_DISCARD, entry->request, 3);
 	Exp37Record(EXP37_UNPIN, 0, fields, lengthof(fields));
@@ -889,7 +909,7 @@ static inline BufferDesc *BufferAlloc(SMgrRelation smgr,
 									  ForkNumber forkNum,
 									  BlockNumber blockNum,
 									  BufferAccessStrategy strategy,
-									  bool *foundPtr, IOContext io_context);
+									  bool *foundPtr, IOContext io_context, uint64 request, bool internal);
 static bool AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress);
 static void CheckReadBuffersOperation(ReadBuffersOperation *operation, bool is_complete);
 
@@ -1721,7 +1741,7 @@ PinBufferForBlock(Relation rel,
 				  BufferAccessStrategy strategy,
 				  IOObject io_object,
 				  IOContext io_context,
-				  bool *foundPtr)
+				  bool *foundPtr, uint64 request, bool internal)
 {
 	BufferDesc *bufHdr;
 
@@ -1739,10 +1759,14 @@ PinBufferForBlock(Relation rel,
 									   smgr->smgr_rlocator.backend);
 
 	if (persistence == RELPERSISTENCE_TEMP)
+	{
 		bufHdr = LocalBufferAlloc(smgr, forkNum, blockNum, foundPtr);
+		if (request)
+			Exp37Pin(BufferDescriptorGetBuffer(bufHdr), request, internal);
+	}
 	else
 		bufHdr = BufferAlloc(smgr, persistence, forkNum, blockNum,
-							 strategy, foundPtr, io_context);
+							 strategy, foundPtr, io_context, request, internal);
 
 	/* EXP-25 collector: one record per lookup of a shared buffer */
 	if (unlikely(clock_trace_dir != NULL && clock_trace_dir[0] != '\0') &&
@@ -1853,9 +1877,7 @@ read_buffer_impl(Relation rel, SMgrRelation smgr, char smgr_persistence,
 
 		buffer = PinBufferForBlock(rel, smgr, persistence,
 								   forkNum, blockNum, strategy,
-								   io_object, io_context, &found);
-		if (request)
-			Exp37Pin(buffer, request, false);
+								   io_object, io_context, &found, request, false);
 		ZeroAndLockBuffer(buffer, mode, found);
 		return buffer;
 	}
@@ -1880,7 +1902,6 @@ read_buffer_impl(Relation rel, SMgrRelation smgr, char smgr_persistence,
 		bool need_wait = StartReadBuffersTraced(&operation, &buffer, blockNum, &count,
 											  flags, false, &trace);
 
-		Exp37Pin(buffer, request, false);
 		if (need_wait)
 			wait_read_buffers_traced(&operation, attributed_error);
 	}
@@ -2042,9 +2063,8 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 										   blockNum + i,
 										   operation->strategy,
 										   io_object, io_context,
-										   &found);
-			if (trace && !trace->direct && trace->ids[i])
-				Exp37Pin(buffers[i], trace->ids[i], true);
+										   &found, trace ? trace->ids[i] : 0,
+										   trace && !trace->direct);
 		}
 
 		if (trace)
@@ -2915,7 +2935,7 @@ static pg_always_inline BufferDesc *
 BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 			BlockNumber blockNum,
 			BufferAccessStrategy strategy,
-			bool *foundPtr, IOContext io_context)
+			bool *foundPtr, IOContext io_context, uint64 request, bool internal)
 {
 	BufferTag	newTag;			/* identity of requested block */
 	uint32		newHash;		/* hash value for newTag */
@@ -2937,8 +2957,14 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	newHash = BufTableHashCode(&newTag);
 	newPartitionLock = BufMappingPartitionLock(newHash);
 
-	/* see if the block is in the buffer pool already */
-	LWLockAcquire(newPartitionLock, LW_SHARED);
+	/*
+	 * A traced lookup takes the partition lock exclusively so two traced
+	 * pins of the same page cannot record in reverse acquisition order.
+	 * Reserve trace space before taking the lock.
+	 */
+	if (request && exp37_pin_space_hook)
+		exp37_pin_space_hook();
+	LWLockAcquire(newPartitionLock, request ? LW_EXCLUSIVE : LW_SHARED);
 	existing_buf_id = BufTableLookup(&newTag, newHash);
 	if (existing_buf_id >= 0)
 	{
@@ -2953,6 +2979,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		buf = GetBufferDescriptor(existing_buf_id);
 
 		valid = PinBuffer(buf, strategy, false);
+		if (request)
+			Exp37Pin(BufferDescriptorGetBuffer(buf), request, internal);
 
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
@@ -2991,6 +3019,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	 * somebody else inserted another buffer for the tag, we'll release the
 	 * victim buffer we acquired and use the already inserted one.
 	 */
+	if (request && exp37_pin_space_hook)
+		exp37_pin_space_hook();
 	LWLockAcquire(newPartitionLock, LW_EXCLUSIVE);
 	existing_buf_id = BufTableInsert(&newTag, newHash, victim_buf_hdr->buf_id);
 	if (existing_buf_id >= 0)
@@ -3015,6 +3045,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		existing_buf_hdr = GetBufferDescriptor(existing_buf_id);
 
 		valid = PinBuffer(existing_buf_hdr, strategy, false);
+		if (request)
+			Exp37Pin(BufferDescriptorGetBuffer(existing_buf_hdr), request, internal);
 
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
@@ -3058,6 +3090,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	UnlockBufHdrExt(victim_buf_hdr, victim_buf_state,
 					set_bits, 0, 0);
 
+	if (request)
+		Exp37Pin(victim_buffer, request, internal);
 	LWLockRelease(newPartitionLock);
 
 	/*
@@ -3506,7 +3540,7 @@ ExtendBufferedRelCommon(BufferManagerRelation bmr,
 		first_block = ExtendBufferedRelShared(bmr, fork, strategy, flags,
 											  extend_by, extend_upto,
 											  buffers, &extend_by);
-	if (exp37_record_hook && extend_by > 0)
+	if (exp37_record_hook && bmr.relpersistence == RELPERSISTENCE_TEMP && extend_by > 0)
 	{
 		Exp37Batch origin = {.ordinal = Exp37NewOrdinal(), .length = extend_by};
 
@@ -3561,6 +3595,8 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 	BlockNumber first_block;
 	IOContext	io_context = IOContextForStrategy(strategy);
 	instr_time	io_start;
+	uint64 *requests = NULL;
+	Exp37Batch origin = {0};
 
 	LimitAdditionalPins(&extend_by);
 
@@ -3646,6 +3682,13 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 						relpath(BMR_GET_SMGR(bmr)->smgr_rlocator, fork).str,
 						MaxBlockNumber)));
 
+	if (exp37_record_hook)
+	{
+		requests = palloc0_array(uint64, extend_by);
+		origin.ordinal = Exp37NewOrdinal();
+		origin.length = extend_by;
+	}
+
 	/*
 	 * Insert buffers into buffer table, mark as IO_IN_PROGRESS.
 	 *
@@ -3660,6 +3703,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 		uint32		hash;
 		LWLock	   *partition_lock;
 		int			existing_id;
+		uint64		request = 0;
 
 		/* in case we need to pin an existing buffer below */
 		ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -3670,6 +3714,21 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 		hash = BufTableHashCode(&tag);
 		partition_lock = BufMappingPartitionLock(hash);
 
+		if (requests)
+		{
+			bool intermediate = extend_upto != InvalidBlockNumber &&
+				first_block + i != extend_upto - 1;
+
+			request = Exp37BeginRequest(BMR_GET_SMGR(bmr)->smgr_rlocator, fork,
+											first_block + i, bmr.relpersistence,
+											intermediate ? 257 : 256, 0, io_context,
+											GetAccessStrategyBufferCount(strategy),
+											Exp37RingId(strategy), &origin, i);
+			requests[i] = request;
+		}
+
+		if (request && exp37_pin_space_hook)
+			exp37_pin_space_hook();
 		LWLockAcquire(partition_lock, LW_EXCLUSIVE);
 
 		existing_id = BufTableInsert(&tag, hash, victim_buf_hdr->buf_id);
@@ -3697,6 +3756,8 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			 * preventing it from being evicted.
 			 */
 			valid = PinBuffer(existing_hdr, strategy, false);
+			if (request)
+				Exp37Pin(BufferDescriptorGetBuffer(existing_hdr), request, true);
 
 			LWLockRelease(partition_lock);
 			UnpinBuffer(victim_buf_hdr);
@@ -3753,6 +3814,8 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 							set_bits, 0,
 							0);
 
+			if (request)
+				Exp37Pin(victim_buf, request, true);
 			LWLockRelease(partition_lock);
 
 			/* XXX: could combine the locked operations in it with the above */
@@ -3807,6 +3870,19 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 
 		TerminateBufferIO(buf_hdr, false, BM_VALID, true, false);
+	}
+
+	if (requests)
+	{
+		for (uint32 i = 0; i < extend_by; i++)
+		{
+			bool intermediate = extend_upto != InvalidBlockNumber &&
+				first_block + i != extend_upto - 1;
+
+			Exp37Finish(intermediate ? EXP37_DISCARD : EXP37_CONSUME,
+						requests[i], intermediate ? 4 : 0);
+		}
+		pfree(requests);
 	}
 
 	pgBufferUsage.shared_blks_written += extend_by;
@@ -3999,7 +4075,7 @@ ReleaseAndReadBuffer(Buffer buffer,
 				{
 					uint64 request = Exp37BeginRequest(RelationGetSmgr(relation)->smgr_rlocator, forkNum,
 													   blockNum, relation->rd_rel->relpersistence,
-													   RBM_NORMAL, 0, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+													   EXP37_RBM_RETAINED, 0, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
 					Exp37Finish(EXP37_CONSUME, request, 0);
 				}
 				return buffer;
@@ -4018,7 +4094,7 @@ ReleaseAndReadBuffer(Buffer buffer,
 				{
 					uint64 request = Exp37BeginRequest(RelationGetSmgr(relation)->smgr_rlocator, forkNum,
 													   blockNum, relation->rd_rel->relpersistence,
-													   RBM_NORMAL, 0, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
+													   EXP37_RBM_RETAINED, 0, IOCONTEXT_NORMAL, 0, 0, NULL, 0);
 					Exp37Finish(EXP37_CONSUME, request, 0);
 				}
 				return buffer;
@@ -4244,8 +4320,8 @@ UnpinBuffer(BufferDesc *buf)
 {
 	Buffer		b = BufferDescriptorGetBuffer(buf);
 
-	ResourceOwnerForgetBuffer(CurrentResourceOwner, b);
 	UnpinBufferNoOwner(buf);
+	ResourceOwnerForgetBuffer(CurrentResourceOwner, b);
 }
 
 static void
@@ -6443,8 +6519,6 @@ UnlockReleaseBuffer(Buffer buffer)
 		return;
 	}
 
-	ResourceOwnerForgetBuffer(CurrentResourceOwner, buffer);
-
 	buf = GetBufferDescriptor(buffer - 1);
 
 	mode = BufferLockDisownInternal(buffer, buf);
@@ -6477,6 +6551,7 @@ UnlockReleaseBuffer(Buffer buffer)
 	/* wake up waiter for the pin release */
 	if (lockstate & BM_PIN_COUNT_WAITER)
 		WakePinCountWaiter(buf);
+	ResourceOwnerForgetBuffer(CurrentResourceOwner, buffer);
 
 	/*
 	 * Now okay to allow cancel/die interrupts again, which were held when the
