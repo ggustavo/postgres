@@ -405,9 +405,10 @@ Exp37DeliverPin(Buffer buffer, uint64 request)
 }
 
 /*
- * A new occupant can reserve the victim after the native release, but its
- * PIN publication must wait for the previous occupant's UNPIN.  This lock
- * is ordered after the mapping lock; the release path takes no mapping lock.
+ * Replay can choose a different victim than the native CLOCK. Serialize
+ * every shared PIN publication against every native shared release and its
+ * UNPIN, even when they refer to different buffers. This lock is ordered
+ * after the mapping lock; the release path takes no mapping lock.
  */
 LWLock *
 Exp37BeginUnpin(Buffer buffer)

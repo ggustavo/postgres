@@ -45,7 +45,6 @@ PG_MODULE_MAGIC;
 #define TRACE_GENERATIONS 1024
 #define TRACE_HEADER_BYTES 44
 #define TRACE_RECORD_BYTES 40
-#define TRACE_PIN_STRIPES 256
 
 typedef enum TracePhase
 {
@@ -192,7 +191,7 @@ static void
 trace_request_shmem(void *arg)
 {
 	ShmemRequestStruct(.name = "EXP-39 pin order",
-					   .size = TRACE_PIN_STRIPES * sizeof(LWLockPadded),
+					   .size = sizeof(LWLockPadded),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &trace_pin_order);
 	ShmemRequestStruct(.name = "EXP-37 trace",
@@ -205,8 +204,7 @@ trace_init_shmem(void *arg)
 {
 	int tranche = LWLockNewTrancheId("Exp39PinOrder");
 
-	for (int i = 0; i < TRACE_PIN_STRIPES; i++)
-		LWLockInitialize(&trace_pin_order[i].lock, tranche);
+	LWLockInitialize(&trace_pin_order->lock, tranche);
 	SpinLockInit(&trace->enroll_lock);
 	pg_atomic_init_u32(&trace->phase, TRACE_EMPTY);
 	pg_atomic_init_u64(&trace->last_event_ns, 0);
@@ -219,7 +217,7 @@ static LWLock *
 trace_pin_order_lock(Buffer buffer)
 {
 	Assert(buffer > 0);
-	return &trace_pin_order[(buffer - 1) % TRACE_PIN_STRIPES].lock;
+	return &trace_pin_order->lock;
 }
 
 static const ShmemCallbacks trace_callbacks = {
