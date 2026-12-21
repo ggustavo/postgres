@@ -880,7 +880,9 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 		(phase == TRACE_DRAINING && !trace_allowed_while_draining(kind, fields, count)))
 		return 0;
 
-	if (producer_compact && !trace_compact_allows(kind))
+	if (producer_compact &&
+		(!trace_compact_allows(kind) ||
+		 (kind == EXP37_ERROR && count == 2 && fields[0] == 0 && fields[1] == 5)))
 		return 0;
 
 	if (phase == TRACE_OPEN && kind != EXP37_CONTEXT && !exp37_transaction_recorded &&
