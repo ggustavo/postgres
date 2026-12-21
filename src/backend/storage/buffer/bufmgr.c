@@ -68,6 +68,7 @@
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
 #include "storage/standby.h"
+#include "utils/injection_point.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
@@ -198,6 +199,8 @@ bool		track_io_timing = false;
 char	   *clock_trace_dir = NULL;
 Exp37RecordHook exp37_record_hook = NULL;
 Exp37PinSpaceHook exp37_pin_space_hook = NULL;
+LWLock *(*exp37_pin_order_hook) (Buffer buffer) = NULL;
+
 uint64 exp37_transaction = 0;
 bool exp37_transaction_recorded = false;
 Exp37GenerationHook exp37_generation_hook = NULL;
@@ -321,6 +324,7 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 		BlockNumber block;
 		uint64 fields[10];
 		uint64 id;
+		LWLock *order;
 
 		BufferGetTag(buffer, &physical.locator, &fork, &block);
 		fields[0] = request;
@@ -333,7 +337,18 @@ Exp37Pin(Buffer buffer, uint64 request, bool internal)
 		fields[7] = block;
 		fields[8] = exp37_generation_hook ? exp37_generation_hook(physical, fork, block) : 0;
 		fields[9] = (uint32) physical.backend;
+		order = exp37_pin_order_hook && !BufferIsLocal(buffer) ?
+			exp37_pin_order_hook(buffer) : NULL;
+
+		if (order)
+		{
+			/* Mapping-locked callers have already reserved this space. */
+			exp37_pin_space_hook();
+			LWLockAcquire(order, LW_EXCLUSIVE);
+		}
 		id = Exp37Record(EXP37_PIN, 0, fields, lengthof(fields));
+		if (order)
+			LWLockRelease(order);
 
 		if (!id)
 			return;
@@ -387,6 +402,31 @@ Exp37DeliverPin(Buffer buffer, uint64 request)
 
 		Exp37Record(EXP37_ERROR, 0, failure, lengthof(failure));
 	}
+}
+
+/*
+ * A new occupant can reserve the victim after the native release, but its
+ * PIN publication must wait for the previous occupant's UNPIN.  This lock
+ * is ordered after the mapping lock; the release path takes no mapping lock.
+ */
+LWLock *
+Exp37BeginUnpin(Buffer buffer)
+{
+	LWLock *lock;
+
+	if (!exp37_record_hook || !exp37_pin_order_hook || BufferIsLocal(buffer))
+		return NULL;
+	exp37_pin_space_hook();
+	lock = exp37_pin_order_hook(buffer);
+	LWLockAcquire(lock, LW_EXCLUSIVE);
+	return lock;
+}
+
+void
+Exp37EndUnpin(LWLock *lock)
+{
+	if (lock)
+		LWLockRelease(lock);
 }
 
 void
@@ -2013,6 +2053,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 					origin.ordinal, origin.length, origin.position,
 					Exp37RingId(operation->strategy), blockNum + i};
 
+				INJECTION_POINT("exp39-before-forward", NULL);
 				Exp37Record(EXP37_FORWARD, 0, fields, lengthof(fields));
 			}
 			trace->active_request = trace->ids[i];
@@ -4319,9 +4360,13 @@ static void
 UnpinBuffer(BufferDesc *buf)
 {
 	Buffer		b = BufferDescriptorGetBuffer(buf);
+	LWLock	   *order = Exp37BeginUnpin(b);
 
 	UnpinBufferNoOwner(buf);
+	if (order)
+		INJECTION_POINT("exp39-before-unpin-record", NULL);
 	ResourceOwnerForgetBuffer(CurrentResourceOwner, b);
+	Exp37EndUnpin(order);
 }
 
 static void
@@ -6510,6 +6555,7 @@ UnlockReleaseBuffer(Buffer buffer)
 	PrivateRefCountEntry *ref;
 	uint64		sub;
 	uint64		lockstate;
+	LWLock	   *order;
 
 	Assert(BufferIsPinned(buffer));
 
@@ -6542,6 +6588,8 @@ UnlockReleaseBuffer(Buffer buffer)
 		ForgetPrivateRefCountEntry(ref);
 	}
 
+	order = Exp37BeginUnpin(buffer);
+
 	/* perform the lock and pin release in one atomic op */
 	lockstate = pg_atomic_sub_fetch_u64(&buf->state, sub);
 
@@ -6551,7 +6599,10 @@ UnlockReleaseBuffer(Buffer buffer)
 	/* wake up waiter for the pin release */
 	if (lockstate & BM_PIN_COUNT_WAITER)
 		WakePinCountWaiter(buf);
+	if (order)
+		INJECTION_POINT("exp39-before-unpin-record", NULL);
 	ResourceOwnerForgetBuffer(CurrentResourceOwner, buffer);
+	Exp37EndUnpin(order);
 
 	/*
 	 * Now okay to allow cancel/die interrupts again, which were held when the

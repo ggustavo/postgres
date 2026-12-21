@@ -47,6 +47,7 @@
 
 #include "storage/buf_internals.h"
 #include "storage/exp37_trace.h"
+#include "utils/injection_point.h"
 
 #include "common/hashfn.h"
 #include "common/int.h"
@@ -238,6 +239,19 @@ resource_trace_release(ResourceOwner owner, Datum stored, const ResourceOwnerDes
 		if (token)
 			Exp37ReleasePin(token, DatumGetInt32(stored), owner, cleanup);
 	}
+}
+
+static inline void
+resource_release(ResourceOwner owner, Datum stored, const ResourceOwnerDesc *kind)
+{
+	struct LWLock *order = kind == &buffer_resowner_desc ?
+		Exp37BeginUnpin(DatumGetInt32(stored)) : NULL;
+
+	kind->ReleaseResource(resource_value(stored, kind));
+	if (order)
+		INJECTION_POINT("exp39-before-unpin-record", NULL);
+	resource_trace_release(owner, stored, kind, true);
+	Exp37EndUnpin(order);
 }
 
 /*
@@ -481,8 +495,7 @@ ResourceOwnerReleaseAll(ResourceOwner owner, ResourceReleasePhase phase,
 		else
 			owner->nhash = nitems;
 
-		kind->ReleaseResource(resource_value(value, kind));
-		resource_trace_release(owner, value, kind, true);
+		resource_release(owner, value, kind);
 	}
 }
 
@@ -924,8 +937,7 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->narr--;
 			i--;
 
-			kind->ReleaseResource(resource_value(value, kind));
-			resource_trace_release(owner, value, kind, true);
+			resource_release(owner, value, kind);
 		}
 	}
 
@@ -940,8 +952,7 @@ ResourceOwnerReleaseAllOfKind(ResourceOwner owner, const ResourceOwnerDesc *kind
 			owner->hash[i].kind = NULL;
 			owner->nhash--;
 
-			kind->ReleaseResource(resource_value(value, kind));
-			resource_trace_release(owner, value, kind, true);
+			resource_release(owner, value, kind);
 		}
 	}
 	owner->releasing = false;

@@ -49,6 +49,10 @@ typedef uint64 (*Exp37RecordHook) (Exp37Kind kind, uint32 context,
 extern PGDLLIMPORT Exp37RecordHook exp37_record_hook;
 typedef void (*Exp37PinSpaceHook) (void);
 extern PGDLLIMPORT Exp37PinSpaceHook exp37_pin_space_hook;
+struct LWLock;
+extern PGDLLIMPORT struct LWLock *(*exp37_pin_order_hook) (Buffer buffer);
+extern struct LWLock *Exp37BeginUnpin(Buffer buffer);
+extern void Exp37EndUnpin(struct LWLock *lock);
 extern PGDLLIMPORT uint32 exp37_context;
 extern PGDLLIMPORT uint32 exp37_producer;
 extern PGDLLIMPORT uint32 exp37_parent_context;

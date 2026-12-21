@@ -22,6 +22,7 @@
 #include "storage/exp37_trace.h"
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
+#include "storage/lwlock.h"
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
 #include "port/atomics.h"
@@ -31,6 +32,7 @@
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/json.h"
+#include "utils/injection_point.h"
 #include "utils/uuid.h"
 #include "utils/rel.h"
 #include "varatt.h"
@@ -43,6 +45,7 @@ PG_MODULE_MAGIC;
 #define TRACE_GENERATIONS 1024
 #define TRACE_HEADER_BYTES 44
 #define TRACE_RECORD_BYTES 40
+#define TRACE_PIN_STRIPES 256
 
 typedef enum TracePhase
 {
@@ -183,9 +186,15 @@ static uint64 trace_now(void);
 StaticAssertDecl(sizeof(TraceShared) < 129 * 1024 * 1024,
 				 "capture storage must fit its fixed memory budget");
 
+static LWLockPadded *trace_pin_order;
+
 static void
 trace_request_shmem(void *arg)
 {
+	ShmemRequestStruct(.name = "EXP-39 pin order",
+					   .size = TRACE_PIN_STRIPES * sizeof(LWLockPadded),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &trace_pin_order);
 	ShmemRequestStruct(.name = "EXP-37 trace",
 					   .size = sizeof(TraceShared),
 					   .ptr = (void **) &trace);
@@ -194,12 +203,23 @@ trace_request_shmem(void *arg)
 static void
 trace_init_shmem(void *arg)
 {
+	int tranche = LWLockNewTrancheId("Exp39PinOrder");
+
+	for (int i = 0; i < TRACE_PIN_STRIPES; i++)
+		LWLockInitialize(&trace_pin_order[i].lock, tranche);
 	SpinLockInit(&trace->enroll_lock);
 	pg_atomic_init_u32(&trace->phase, TRACE_EMPTY);
 	pg_atomic_init_u64(&trace->last_event_ns, 0);
 	pg_atomic_init_u32(&trace->generation_count, 0);
 	for (int i = 0; i < TRACE_SLOTS; ++i)
 		pg_atomic_init_u32(&trace->slots[i].sealed, 0);
+}
+
+static LWLock *
+trace_pin_order_lock(Buffer buffer)
+{
+	Assert(buffer > 0);
+	return &trace_pin_order[(buffer - 1) % TRACE_PIN_STRIPES].lock;
 }
 
 static const ShmemCallbacks trace_callbacks = {
@@ -330,6 +350,7 @@ _PG_init(void)
 								 NULL, NULL, NULL);
 		MarkGUCPrefixReserved("exp37_trace");
 		RegisterShmemCallbacks(&trace_callbacks);
+		exp37_pin_order_hook = trace_pin_order_lock;
 		exp37_parallel_reserve_hook = trace_reserve_parallel;
 		exp37_parallel_join_hook = trace_join_parallel;
 		exp37_parallel_result_hook = trace_parallel_result;
@@ -429,6 +450,7 @@ trace_allowed_while_draining(Exp37Kind kind, const uint64 *fields, uint8 count)
 		case EXP37_UNPIN:
 		case EXP37_PIN_DELIVER:
 		case EXP37_AIO_PAGE:
+		case EXP37_FORWARD:
 		case EXP37_STREAM_ABORT:
 		case EXP37_END:
 			return true;
@@ -1963,6 +1985,44 @@ exp39_trace_hold(PG_FUNCTION_ARGS)
 	ReleaseBuffer(buffer);
 	table_close(rel, AccessShareLock);
 	PG_RETURN_VOID();
+}
+
+/* A one-slot native bulk-read ring for the release-order isolation test. */
+PG_FUNCTION_INFO_V1(exp39_trace_ring_probe);
+Datum
+exp39_trace_ring_probe(PG_FUNCTION_ARGS)
+{
+	Oid oid = PG_GETARG_OID(0);
+	int mode = PG_GETARG_INT32(1);
+	Relation rel;
+	BufferAccessStrategy strategy;
+	Buffer first;
+	Buffer second = InvalidBuffer;
+
+	trace_admin();
+	rel = table_open(oid, AccessShareLock);
+	strategy = GetAccessStrategyWithSize(BAS_BULKREAD, BLCKSZ / 1024);
+	first = ReadBufferExtended(rel, MAIN_FORKNUM, 7, RBM_NORMAL, strategy);
+	if (mode)
+		INJECTION_POINT("exp39-holder-pinned", NULL);
+	if (mode == 3)
+		elog(ERROR, "EXP-39 ring probe forces resource owner cleanup");
+	if (mode == 2)
+	{
+		LockBuffer(first, BUFFER_LOCK_SHARE);
+		UnlockReleaseBuffer(first);
+	}
+	else
+		ReleaseBuffer(first);
+	if (!mode)
+	{
+		INJECTION_POINT("exp39-ring-primed", NULL);
+		second = ReadBufferExtended(rel, MAIN_FORKNUM, 8, RBM_NORMAL, strategy);
+		ReleaseBuffer(second);
+	}
+	FreeAccessStrategy(strategy);
+	table_close(rel, AccessShareLock);
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d,%d", first, second)));
 }
 
 PG_FUNCTION_INFO_V1(exp37_trace_stream);
