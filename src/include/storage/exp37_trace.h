@@ -91,6 +91,8 @@ extern void Exp37Pin(Buffer buffer, uint64 request, bool internal);
 struct ResourceOwnerData;
 extern void Exp37ReleasePin(unsigned slot, Buffer buffer,
 							struct ResourceOwnerData *owner, bool cleanup);
+extern bool Exp37PinIsPending(unsigned slot, Buffer buffer,
+							  struct ResourceOwnerData *owner);
 extern void Exp37DeliverPin(Buffer buffer, uint64 request);
 extern int Exp37ProbeBufferPins(Buffer buffer);
 extern uint64 Exp37NativePinBalance(void);

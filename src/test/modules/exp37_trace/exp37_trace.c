@@ -35,6 +35,7 @@
 #include "utils/injection_point.h"
 #include "utils/uuid.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "varatt.h"
 
 PG_MODULE_MAGIC;
@@ -2055,6 +2056,103 @@ exp39_trace_ring_probe(PG_FUNCTION_ARGS)
 	FreeAccessStrategy(strategy);
 	table_close(rel, AccessShareLock);
 	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d,%d", first, second)));
+}
+
+/*
+ * Reproduce coexistence of a still-pending ReadStream pin and a normal pin
+ * on the same Buffer and ResourceOwner, releasing the normal pin before
+ * Exp37DeliverPin() runs on the pending ReadStream request.
+ */
+PG_FUNCTION_INFO_V1(exp39_trace_stream_overlap);
+Datum
+exp39_trace_stream_overlap(PG_FUNCTION_ARGS)
+{
+	Oid oid = PG_GETARG_OID(0);
+	bool use_hash = PG_GETARG_BOOL(1);
+	Relation rel;
+	ResourceOwner old_owner = CurrentResourceOwner;
+	ResourceOwner probe_owner;
+	Buffer pending_buf = InvalidBuffer;
+	Buffer normal_buf = InvalidBuffer;
+	Buffer dummies[32];
+	int ndummies = 0;
+	uint64 pending_id = 0;
+
+	trace_admin();
+	rel = table_open(oid, AccessShareLock);
+	if (RelationGetNumberOfBlocks(rel) < 42)
+		elog(ERROR, "EXP-39 stream overlap fixture has too few blocks");
+	probe_owner = ResourceOwnerCreate(old_owner, "exp39_stream_overlap");
+	PG_TRY();
+	{
+		ReadBuffersOperation operation = {
+			.rel = rel,
+			.smgr = RelationGetSmgr(rel),
+			.persistence = rel->rd_rel->relpersistence,
+			.forknum = MAIN_FORKNUM
+		};
+		Exp37Batch batch = {
+			.ids = &pending_id,
+			.ordinal = Exp37NewOrdinal(),
+			.length = 1
+		};
+		int length = 1;
+		bool wait;
+
+		CurrentResourceOwner = probe_owner;
+		if (!use_hash)
+			dummies[ndummies++] = ReadBuffer(rel, 1);
+		wait = StartReadBuffersTraced(&operation, &pending_buf, 7, &length,
+									  READ_BUFFERS_SYNCHRONOUSLY, true, &batch);
+		if (wait)
+			WaitReadBuffers(&operation);
+		if (!use_hash)
+			dummies[ndummies++] = ReadBuffer(rel, 2);
+		normal_buf = ReadBuffer(rel, 7);
+		if (normal_buf != pending_buf)
+			elog(ERROR, "EXP-39 stream overlap pins targeted different buffers");
+		if (use_hash)
+		{
+			/* Exceed RESOWNER_ARRAY_SIZE (32) so both entries move to hash. */
+			for (int i = 0; i < 32; ++i)
+				dummies[ndummies++] = ReadBuffer(rel, 10 + i);
+		}
+		else
+		{
+			/*
+			 * Releasing arr[0] swaps normal_buf from arr[3] into arr[0],
+			 * placing pending_buf (arr[1]) ahead of normal_buf in the
+			 * reverse scan performed by ResourceOwnerForget().
+			 */
+			ReleaseBuffer(dummies[0]);
+			dummies[0] = InvalidBuffer;
+		}
+
+		ReleaseBuffer(normal_buf);
+		normal_buf = InvalidBuffer;
+
+		Exp37DeliverPin(pending_buf, pending_id);
+		Exp37Finish(EXP37_CONSUME, pending_id, 0);
+
+		ReleaseBuffer(pending_buf);
+		pending_buf = InvalidBuffer;
+		for (int i = 0; i < ndummies; ++i)
+		{
+			if (BufferIsValid(dummies[i]))
+				ReleaseBuffer(dummies[i]);
+		}
+	}
+	PG_FINALLY();
+	{
+		CurrentResourceOwner = old_owner;
+		ResourceOwnerRelease(probe_owner, RESOURCE_RELEASE_BEFORE_LOCKS, false, true);
+		ResourceOwnerRelease(probe_owner, RESOURCE_RELEASE_LOCKS, false, true);
+		ResourceOwnerRelease(probe_owner, RESOURCE_RELEASE_AFTER_LOCKS, false, true);
+		ResourceOwnerDelete(probe_owner);
+	}
+	PG_END_TRY();
+	table_close(rel, AccessShareLock);
+	PG_RETURN_INT64((int64) pending_id);
 }
 
 PG_FUNCTION_INFO_V1(exp37_trace_stream);

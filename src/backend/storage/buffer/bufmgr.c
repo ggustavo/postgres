@@ -430,6 +430,19 @@ Exp37EndUnpin(LWLock *lock)
 		LWLockRelease(lock);
 }
 
+bool
+Exp37PinIsPending(unsigned slot, Buffer buffer, ResourceOwner owner)
+{
+	Exp37PinEntry *entry;
+
+	if (!exp37_record_hook || !slot)
+		return false;
+	Assert(slot <= EXP37_TRACKED_PINS);
+	entry = &exp37_pins[slot - 1];
+	return entry->id && entry->buffer == buffer &&
+		entry->owner == owner && entry->pending;
+}
+
 void
 Exp37ReleasePin(unsigned slot, Buffer buffer, ResourceOwner owner, bool cleanup)
 {

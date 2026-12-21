@@ -229,6 +229,19 @@ resource_value(Datum stored, const ResourceOwnerDesc *kind)
 	return kind == &buffer_resowner_desc ? Int32GetDatum(DatumGetInt32(stored)) : stored;
 }
 
+static inline bool
+resource_trace_is_pending(ResourceOwner owner, Datum stored, const ResourceOwnerDesc *kind)
+{
+	if (kind == &buffer_resowner_desc && exp37_record_hook)
+	{
+		unsigned token = (stored ^ resource_value(stored, kind)) >> 32;
+
+		if (token)
+			return Exp37PinIsPending(token, DatumGetInt32(stored), owner);
+	}
+	return false;
+}
+
 static inline void
 resource_trace_release(ResourceOwner owner, Datum stored, const ResourceOwnerDesc *kind, bool cleanup)
 {
@@ -658,6 +671,10 @@ ResourceOwnerRemember(ResourceOwner owner, Datum value, const ResourceOwnerDesc 
 void
 ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *kind)
 {
+	int			pending_arr = -1;
+	uint32		pending_hash = 0;
+	bool		has_pending_hash = false;
+
 	/*
 	 * Mustn't call this after we have already started releasing resources.
 	 * (Release callback functions are not allowed to release additional
@@ -667,12 +684,22 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 		elog(ERROR, "ResourceOwnerForget called for %s after release started", kind->name);
 	Assert(!owner->sorted);
 
-	/* Search through all items in the array first. */
+	/*
+	 * Search through all items in the array first.  For traced buffers, skip
+	 * still-pending internal pins (e.g. undelivered ReadStream pins) when a
+	 * non-pending pin for the same buffer exists in the owner.
+	 */
 	for (int i = owner->narr - 1; i >= 0; i--)
 	{
 		if (resource_value(owner->arr[i].item, kind) == value &&
 			owner->arr[i].kind == kind)
 		{
+			if (resource_trace_is_pending(owner, owner->arr[i].item, kind))
+			{
+				if (pending_arr < 0)
+					pending_arr = i;
+				continue;
+			}
 			resource_trace_release(owner, owner->arr[i].item, kind, false);
 			owner->arr[i] = owner->arr[owner->narr - 1];
 			owner->narr--;
@@ -696,6 +723,16 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 			if (resource_value(owner->hash[idx].item, kind) == value &&
 				owner->hash[idx].kind == kind)
 			{
+				if (resource_trace_is_pending(owner, owner->hash[idx].item, kind))
+				{
+					if (!has_pending_hash)
+					{
+						pending_hash = idx;
+						has_pending_hash = true;
+					}
+					idx = (idx + 1) & mask;
+					continue;
+				}
 				resource_trace_release(owner, owner->hash[idx].item, kind, false);
 				owner->hash[idx].item = (Datum) 0;
 				owner->hash[idx].kind = NULL;
@@ -708,6 +745,31 @@ ResourceOwnerForget(ResourceOwner owner, Datum value, const ResourceOwnerDesc *k
 			}
 			idx = (idx + 1) & mask;
 		}
+	}
+
+	/* Fall back to a pending match only if no non-pending pin exists. */
+	if (pending_arr >= 0)
+	{
+		resource_trace_release(owner, owner->arr[pending_arr].item, kind, false);
+		owner->arr[pending_arr] = owner->arr[owner->narr - 1];
+		owner->narr--;
+
+#ifdef RESOWNER_STATS
+		narray_lookups++;
+#endif
+		return;
+	}
+	if (has_pending_hash)
+	{
+		resource_trace_release(owner, owner->hash[pending_hash].item, kind, false);
+		owner->hash[pending_hash].item = (Datum) 0;
+		owner->hash[pending_hash].kind = NULL;
+		owner->nhash--;
+
+#ifdef RESOWNER_STATS
+		nhash_lookups++;
+#endif
+		return;
 	}
 
 	/*
