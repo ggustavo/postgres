@@ -46,6 +46,18 @@ PG_MODULE_MAGIC;
 #define TRACE_GENERATIONS 1024
 #define TRACE_HEADER_BYTES 44
 #define TRACE_RECORD_BYTES 40
+#define TRACE_ACTIVE_SCANS 4096
+
+typedef struct TraceActiveScan
+{
+	ResourceOwner owner;
+	uint64 scan;
+	uint64 cycle;
+	bool is_index;
+} TraceActiveScan;
+
+static TraceActiveScan active_scans[TRACE_ACTIVE_SCANS];
+static uint64 trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count);
 
 typedef enum TracePhase
 {
@@ -123,6 +135,7 @@ typedef struct TraceShared
 	bool streaming;
 	bool auto_mode;
 	bool compact;
+	bool predictive;
 	uint32 next_producer_id;
 	uint32 next_launch_id;
 	uint32 total_sealed;
@@ -152,15 +165,43 @@ static const char *const trace_settings[] = {
 
 static TraceShared *trace;
 static TraceSlot *producer;
+/* The release callback runs once per owner, including subtransaction owners. */
+static void
+trace_release_scans(ResourceReleasePhase phase, bool isCommit, bool isTopLevel, void *arg)
+{
+	(void) isTopLevel;
+	(void) arg;
+	if (phase != RESOURCE_RELEASE_BEFORE_LOCKS || producer == NULL)
+		return;
+	for (int i = 0; i < TRACE_ACTIVE_SCANS; ++i)
+	{
+		if (active_scans[i].owner != CurrentResourceOwner || !active_scans[i].owner)
+			continue;
+		if (!isCommit)
+		{
+			uint64 fields[] = {active_scans[i].scan, active_scans[i].cycle};
+
+			if (!trace_record(EXP37_END, 0, fields, lengthof(fields)))
+				producer->overflow = true;
+		}
+		else
+			producer->overflow = true;
+		active_scans[i].owner = NULL;
+	}
+}
+
+
 static int producer_index = -1;
 static int producer_fd = -1;
 static bool producer_streaming = false;
 static bool producer_compact = false;
+static bool producer_predictive = false;
 static bool auto_join_attempted = false;
 static char producer_output_dir[MAXPGPATH];
 static char *guc_output_dir = NULL;
 static char *guc_auto_join_database = NULL;
 static bool guc_compact = false;
+static bool guc_predictive = false;
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
@@ -350,6 +391,11 @@ _PG_init(void)
 								 PGC_SIGHUP,
 								 0,
 								 NULL, NULL, NULL);
+		DefineCustomBoolVariable("exp37_trace.predictive",
+								 "Preserve predictive scan events in compact captures.",
+								 "Retains progress, ranges, bitmap, edges, and stream aborts.",
+								 &guc_predictive, false, PGC_SIGHUP, 0,
+								 NULL, NULL, NULL);
 		MarkGUCPrefixReserved("exp37_trace");
 		RegisterShmemCallbacks(&trace_callbacks);
 		exp37_pin_order_hook = trace_pin_order_lock;
@@ -456,6 +502,9 @@ trace_allowed_while_draining(Exp37Kind kind, const uint64 *fields, uint8 count)
 		case EXP37_STREAM_ABORT:
 		case EXP37_END:
 			return true;
+		case EXP37_PROGRESS:
+			return producer_predictive && count == 6 &&
+				fields[2] == 2;
 		case EXP37_BITMAP:
 			/* Closing phases only: 5=EOF, 6=rescan, 7=cancel, 8=end, 9=error. */
 			return count >= 3 && fields[2] >= 5 && fields[2] <= 9;
@@ -498,6 +547,12 @@ trace_compact_allows(Exp37Kind kind)
 		case EXP37_LOCATOR_SWAP:
 		case EXP37_STORAGE_DELETE:
 			return true;
+		case EXP37_PROGRESS:
+		case EXP37_RANGE:
+		case EXP37_BITMAP:
+		case EXP37_EDGE:
+		case EXP37_STREAM_ABORT:
+			return producer_predictive;
 		default:
 			return false;
 	}
@@ -716,6 +771,7 @@ trace_write_capture_meta(const char *dir)
 	pg_uuid_t	cap_id;
 	bool		auto_mode;
 	bool		compact;
+	bool		predictive;
 	bool		is_final;
 	bool		truncated = false;
 	uint32		phase;
@@ -762,6 +818,7 @@ trace_write_capture_meta(const char *dir)
 	cap_id = trace->capture_id;
 	auto_mode = trace->auto_mode;
 	compact = trace->compact;
+	predictive = trace->predictive;
 	strlcpy(db_raw, trace->auto_join_database, sizeof(db_raw));
 	opened_ns = trace->origin;
 	stopped_ns = trace->stopped_ns;
@@ -786,6 +843,7 @@ trace_write_capture_meta(const char *dir)
 					 "  \"streaming\": true,\n"
 					 "  \"auto_mode\": %s,\n"
 					 "  \"compact\": %s,\n"
+					 "  \"predictive\": %s,\n"
 					 "  \"final\": %s,\n"
 					 "  \"phase\": %u,\n"
 					 "  \"auto_join_database\": %s,\n"
@@ -804,6 +862,7 @@ trace_write_capture_meta(const char *dir)
 					 uuid_str,
 					 auto_mode ? "true" : "false",
 					 compact ? "true" : "false",
+					 predictive ? "true" : "false",
 					 is_final ? "true" : "false",
 					 phase,
 					 db_esc,
@@ -970,13 +1029,45 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	uint32 phase = pg_atomic_read_membarrier_u32(&trace->phase);
 	uint64 sequence;
 	char *dst;
+	int scan_slot = -1;
+	int found = -1;
+
+	if (producer_predictive && count >= 2 &&
+		(kind == EXP37_END || kind == EXP37_PROGRESS || kind == EXP37_RESCAN))
+	{
+		for (int i = 0; i < TRACE_ACTIVE_SCANS; ++i)
+			if (active_scans[i].owner && active_scans[i].scan == fields[0] &&
+				(active_scans[i].cycle == fields[1] ||
+				 (kind == EXP37_RESCAN && active_scans[i].is_index &&
+				  fields[1] > 0 && active_scans[i].cycle == fields[1] - 1)))
+			{ found = i; break; }
+	}
 
 	if (producer->overflow || phase < TRACE_OPEN || phase == TRACE_FINALIZED ||
-		(phase == TRACE_DRAINING && !trace_allowed_while_draining(kind, fields, count)))
+		(phase == TRACE_DRAINING && !trace_allowed_while_draining(kind, fields, count) &&
+		 !(producer_predictive && kind == EXP37_RESCAN && found >= 0 &&
+		   active_scans[found].is_index)))
 		return 0;
 
 	if (producer_compact && !trace_compact_allows(kind))
 		return 0;
+
+	if (producer_predictive && ((kind == EXP37_END && found < 0) ||
+		(kind == EXP37_PROGRESS && count == 6 &&
+		 (fields[2] == 2 || fields[2] == 4) && found < 0)))
+		return 0;
+
+	if (producer_predictive && (kind == EXP37_SCAN_BEGIN || kind == EXP37_FLOW))
+	{
+		for (int i = 0; i < TRACE_ACTIVE_SCANS; ++i)
+			if (!active_scans[i].owner) { scan_slot = i; break; }
+		if (scan_slot < 0 || CurrentResourceOwner == NULL)
+		{
+			producer->overflow = true;
+			return 0;
+		}
+	}
+
 
 	if (phase == TRACE_OPEN && kind != EXP37_CONTEXT && !exp37_transaction_recorded &&
 		exp37_transaction && GetCurrentTransactionNestLevel() > 0)
@@ -1026,6 +1117,18 @@ trace_record(Exp37Kind kind, uint32 context, const uint64 *fields, uint8 count)
 	for (int i = 0; i < count; ++i)
 		write_word(&dst, fields[i], widths[i] - '0');
 	producer->used += length;
+	if (scan_slot >= 0)
+	{
+		active_scans[scan_slot].owner = CurrentResourceOwner;
+		active_scans[scan_slot].scan = fields[0];
+		active_scans[scan_slot].cycle = fields[1];
+		active_scans[scan_slot].is_index = kind == EXP37_FLOW;
+	}
+	else if (producer_predictive && kind == EXP37_END && found >= 0)
+		active_scans[found].owner = NULL;
+	else if (producer_predictive && kind == EXP37_RESCAN && found >= 0 &&
+			 active_scans[found].is_index)
+		active_scans[found].cycle = fields[1];
 	return sequence;
 }
 
@@ -1034,6 +1137,14 @@ trace_seal(int code, Datum arg)
 {
 	if (producer == NULL)
 		return;
+
+	for (int i = 0; i < TRACE_ACTIVE_SCANS; ++i)
+	{
+		if (active_scans[i].owner)
+			producer->overflow = true;
+		active_scans[i].owner = NULL;
+	}
+	UnregisterResourceReleaseCallback(trace_release_scans, NULL);
 
 	exp37_record_hook = NULL;
 	exp37_pin_space_hook = NULL;
@@ -1097,6 +1208,7 @@ trace_seal(int code, Datum arg)
 	producer_index = -1;
 	producer_streaming = false;
 	producer_compact = false;
+	producer_predictive = false;
 	producer_output_dir[0] = '\0';
 	exp37_producer = 0;
 }
@@ -1126,6 +1238,7 @@ exp37_trace_prepare(PG_FUNCTION_ARGS)
 	trace->capture_id = *PG_GETARG_UUID_P(0);
 	trace->auto_mode = false;
 	trace->compact = guc_compact;
+	trace->predictive = guc_predictive;
 	trace->next_producer_id = 1;
 	trace->next_launch_id = 1;
 	trace->auto_join_database[0] = '\0';
@@ -1294,6 +1407,7 @@ trace_activate_slot(void)
 	producer->start_pins = Exp37NativePinBalance();
 	producer->start_streams = Exp37StreamSlotsUsed();
 	producer_compact = trace->compact;
+	producer_predictive = trace->predictive;
 	if (producer_output_dir[0])
 	{
 		producer_streaming = true;
@@ -1302,6 +1416,7 @@ trace_activate_slot(void)
 	on_shmem_exit(trace_seal, 0);
 	exp37_producer = producer->producer_id;
 	exp37_transaction = GetCurrentTransactionNestLevel() > 0 ? 1 : 0;
+	RegisterResourceReleaseCallback(trace_release_scans, NULL);
 	RegisterXactCallback(trace_xact, NULL);
 	RegisterSubXactCallback(trace_subxact, NULL);
 	exp37_record_hook = trace_record;
@@ -1360,6 +1475,7 @@ trace_maybe_auto_join(void)
 		trace->streaming = true;
 		trace->auto_mode = true;
 		trace->compact = guc_compact;
+		trace->predictive = guc_predictive;
 		trace->next_producer_id = 1;
 		trace->next_launch_id = 1;
 		strlcpy(trace->output_dir, local_dir, sizeof(trace->output_dir));
@@ -1752,6 +1868,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 	bool		streaming;
 	bool		auto_mode;
 	bool		compact;
+	bool		predictive;
 	bool		sealed[TRACE_SLOTS] = {false};
 	bool		final;
 	bool		emitted_launch = false;
@@ -1776,6 +1893,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 	streaming = trace->streaming;
 	auto_mode = trace->auto_mode;
 	compact = trace->compact;
+	predictive = trace->predictive;
 	total_sealed = trace->total_sealed;
 	total_overflows = trace->total_overflows;
 	total_events = trace->total_events;
@@ -1808,7 +1926,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 	initStringInfo(&buf);
 	appendStringInfo(&buf, "{\"capture_id\":\"%s\",\"reserved_bytes\":%zu,\"expected\":%u,"
 					 "\"expected_clients\":%u,\"enrolled\":%u,\"final\":%s,\"phase\":%u,"
-					 "\"streaming\":%s,\"auto_mode\":%s,\"compact\":%s,"
+					 "\"streaming\":%s,\"auto_mode\":%s,\"compact\":%s,\"predictive\":%s,"
 					 "\"total_sealed\":%u,\"total_overflows\":%u,"
 					 "\"total_events\":" UINT64_FORMAT ",\"total_bytes\":" UINT64_FORMAT ","
 					 "\"opened_ns\":" UINT64_FORMAT ",\"stopped_ns\":" UINT64_FORMAT
@@ -1820,6 +1938,7 @@ exp37_trace_status(PG_FUNCTION_ARGS)
 					 streaming ? "true" : "false",
 					 auto_mode ? "true" : "false",
 					 compact ? "true" : "false",
+					 predictive ? "true" : "false",
 					 total_sealed, total_overflows,
 					 total_events, total_bytes,
 					 opened_ns, stopped_ns,
