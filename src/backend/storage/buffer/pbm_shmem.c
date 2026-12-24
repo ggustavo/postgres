@@ -113,6 +113,10 @@ PbmShmemInit(void *arg)
 	tranche = LWLockNewTrancheId("PbmIdxScansLock");
 	LWLockInitialize(&pbm->idxscans_lock, tranche);
 	pbm->tranche_idx_rel = LWLockNewTrancheId("PbmIndexScanStats");
+	tranche = LWLockNewTrancheId("PbmJanusCalendarLock");
+	LWLockInitialize(&pbm->calendar_lock, tranche);
+	tranche = LWLockNewTrancheId("PbmJanusLearnLock");
+	LWLockInitialize(&pbm->learn_lock, tranche);
 
 	/* Scan map: array of slots with a free list */
 	pg_atomic_init_u64(&pbm->next_scan_id, 1);

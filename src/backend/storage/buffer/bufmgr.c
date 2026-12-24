@@ -82,6 +82,9 @@
 #define LocalBufHdrGetBlock(bufHdr) \
 	LocalBufferBlockPointers[-((bufHdr)->buf_id + 2)]
 
+/* most pages the background writer cleans from the JANUS calendar at once */
+#define JANUS_BGWRITER_MAX			512
+
 /* Bits in SyncOneBuffer's return value */
 #define BUF_WRITTEN				0x01
 #define BUF_REUSABLE			0x02
@@ -638,7 +641,7 @@ static void PinBuffer_Locked(BufferDesc *buf);
 static void UnpinBuffer(BufferDesc *buf);
 static void UnpinBufferNoOwner(BufferDesc *buf);
 static void BufferSync(int flags);
-static int	SyncOneBuffer(int buf_id, bool skip_recently_used,
+static int	SyncOneBuffer(int buf_id, bool skip_recently_used, bool any_usage_count,
 						  WritebackContext *wb_context);
 static void WaitIO(BufferDesc *buf);
 static void AbortBufferIO(Buffer buffer);
@@ -2497,6 +2500,7 @@ retry:
 	LWLockRelease(oldPartitionLock);
 
 	/* PBM: the buffer has no page now (the PG19 has no free list) */
+	pbm_janus_forget(buf);
 	pbm_empty_push(buf);
 }
 
@@ -2510,7 +2514,7 @@ retry:
  * pinned by this backend and marked as invalid, false otherwise.
  */
 static bool
-InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost)
+InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost, bool was_dirty)
 {
 	uint64		buf_state;
 	uint32		hash;
@@ -2572,7 +2576,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost)
 	 * them), unless recycled from a private ring
 	 */
 	if (record_ghost)
-		pbm_janus_on_victim(buf_hdr, hash);
+		pbm_janus_on_victim(buf_hdr, hash, was_dirty);
 	pbm_on_evict(buf_hdr);
 
 	ClearBufferTag(&buf_hdr->tag);
@@ -2587,6 +2591,9 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost)
 	BufTableDelete(&tag, hash);
 
 	LWLockRelease(partition_lock);
+
+	/* PBM: off the calendar (no header lock held, the buffer still pinned) */
+	pbm_janus_forget(buf_hdr);
 
 	buf_state = pg_atomic_read_u64(&buf_hdr->state);
 	Assert(!(buf_state & (BM_DIRTY | BM_VALID | BM_TAG_VALID)));
@@ -2603,6 +2610,7 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	Buffer		buf;
 	uint64		buf_state;
 	bool		from_ring;
+	bool		was_dirty;
 
 	/*
 	 * Ensure, before we pin a victim buffer, that there's a free refcount
@@ -2625,6 +2633,9 @@ again:
 	 * We shouldn't have any other pins for this buffer.
 	 */
 	CheckBufferIsPinnedOnce(buf);
+
+	/* PBM: JANUS learns apart the pages that had to be written */
+	was_dirty = (buf_state & BM_DIRTY) != 0;
 
 	/*
 	 * If the buffer was dirty, try to write it out.  There is a race
@@ -2718,7 +2729,7 @@ again:
 	 * can fail because another backend could have pinned or dirtied the
 	 * buffer.
 	 */
-	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr, !from_ring))
+	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr, !from_ring, was_dirty))
 	{
 		UnpinBuffer(buf_hdr);
 		goto again;
@@ -3853,7 +3864,7 @@ BufferSync(int flags)
 		 */
 		if (pg_atomic_read_u64(&bufHdr->state) & BM_CHECKPOINT_NEEDED)
 		{
-			if (SyncOneBuffer(buf_id, false, &wb_context) & BUF_WRITTEN)
+			if (SyncOneBuffer(buf_id, false, false, &wb_context) & BUF_WRITTEN)
 			{
 				TRACE_POSTGRESQL_BUFFER_SYNC_WRITTEN(buf_id);
 				PendingCheckpointerStats.buffers_written++;
@@ -3921,7 +3932,6 @@ bool
 BgBufferSync(WritebackContext *wb_context)
 {
 	/* info obtained from freelist.c */
-	int			strategy_buf_id;
 	uint32		recent_alloc;
 
 	/* Moving average of allocation rate */
@@ -3934,18 +3944,17 @@ BgBufferSync(WritebackContext *wb_context)
 	int			upcoming_alloc_est;
 	int			min_scan_buffers;
 
-	/* Variables for the scanning loop proper */
-	PbmJanusWalk walk;
-	int			buf_id;
-	bool		in_scan;
+	/* Variables for the writing loop proper */
+	static int	scan_next = 0;	/* where the look at the scan region goes on */
+	int			ids[JANUS_BGWRITER_MAX];
+	int			nids;
 	int			num_victims;
 	int			num_written;
 
 	/*
-	 * Find out where the clock-sweep currently is, and how many buffer
-	 * allocations have happened since our last call.
+	 * Find out how many buffer allocations have happened since our last call.
 	 */
-	strategy_buf_id = StrategySyncStart(NULL, &recent_alloc);
+	(void) StrategySyncStart(NULL, &recent_alloc);
 
 	/* Report buffer alloc counts to pgstat */
 	PendingBgWriterStats.buf_alloc += recent_alloc;
@@ -3995,39 +4004,45 @@ BgBufferSync(WritebackContext *wb_context)
 
 	/*
 	 * Now write out the dirty buffers among the next victims of the
-	 * replacement policy (see pbm_janus.c), working forward from the strategy
-	 * point, until we have seen enough victims to match our estimate of the
-	 * next cycle's allocation requirements, or gone around the whole pool, or
-	 * hit the bgwriter_lru_maxpages limit.  We start over from the strategy
-	 * point every time, as which pages are the next victims changes with the
-	 * accesses.
+	 * replacement policy: those of the calendar of the point region (see
+	 * pbm_janus.c), until we have seen enough victims to match our estimate of
+	 * the next cycle's allocation requirements or hit the
+	 * bgwriter_lru_maxpages limit.  The list is copied first, so that nothing
+	 * is written with the calendar lock held.
 	 */
-	num_victims = 0;
 	num_written = 0;
-	pbm_janus_walk_init(&walk, strategy_buf_id);
-
-	while (num_victims < upcoming_alloc_est &&
-		   (buf_id = pbm_janus_next_victim(&walk, &in_scan)) >= 0)
+	nids = pbm_janus_clean_list(ids, Min(bgwriter_lru_maxpages, JANUS_BGWRITER_MAX),
+								upcoming_alloc_est, &num_victims);
+	for (int i = 0; i < nids; i++)
 	{
-		int			sync_state = SyncOneBuffer(buf_id, true, wb_context);
+		if (SyncOneBuffer(ids[i], true, true, wb_context) & BUF_WRITTEN)
+			num_written++;
+	}
 
-		if (!in_scan)
-			num_victims++;
-
-		if ((sync_state & BUF_WRITTEN) &&
-			++num_written >= bgwriter_lru_maxpages)
+	/*
+	 * The scan region takes its victims at random: clean its pages as they
+	 * come, going around the pool.
+	 */
+	if (pbm_janus_s_pages() > 0)
+	{
+		for (int i = 0; i < Min(upcoming_alloc_est, NBuffers) &&
+			 num_written < bgwriter_lru_maxpages; i++)
 		{
-			PendingBgWriterStats.maxwritten_clean++;
-			break;
+			scan_next = (scan_next + 1) % NBuffers;
+			if (pbm_janus_is_s(scan_next) &&
+				(SyncOneBuffer(scan_next, true, false, wb_context) & BUF_WRITTEN))
+				num_written++;
 		}
 	}
+	if (num_written >= bgwriter_lru_maxpages)
+		PendingBgWriterStats.maxwritten_clean++;
 
 	PendingBgWriterStats.buf_written_clean += num_written;
 
 #ifdef BGW_DEBUG
-	elog(DEBUG1, "bgwriter: recent_alloc=%u smoothed=%.2f upcoming_est=%d scanned=%d victims=%d wrote=%d",
+	elog(DEBUG1, "bgwriter: recent_alloc=%u smoothed=%.2f upcoming_est=%d victims=%d wrote=%d",
 		 recent_alloc, smoothed_alloc, upcoming_alloc_est,
-		 NBuffers - walk.left, num_victims, num_written);
+		 num_victims, num_written);
 #endif
 
 	/* Return true if OK to hibernate */
@@ -4038,7 +4053,9 @@ BgBufferSync(WritebackContext *wb_context)
  * SyncOneBuffer -- process a single buffer during syncing.
  *
  * If skip_recently_used is true, we don't write currently-pinned buffers, nor
- * buffers marked recently used, as these are not replacement candidates.
+ * buffers marked recently used, as these are not replacement candidates.  With
+ * any_usage_count, only the pinned ones are skipped: the calendar of JANUS does
+ * not use the usage_count.
  *
  * Returns a bitmask containing the following flag bits:
  *	BUF_WRITTEN: we wrote the buffer.
@@ -4049,7 +4066,8 @@ BgBufferSync(WritebackContext *wb_context)
  * after locking it, but we don't care all that much.)
  */
 static int
-SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
+SyncOneBuffer(int buf_id, bool skip_recently_used, bool any_usage_count,
+			  WritebackContext *wb_context)
 {
 	BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
 	int			result = 0;
@@ -4076,7 +4094,8 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	{
 		result |= BUF_REUSABLE;
 	}
-	else if (skip_recently_used)
+	else if (skip_recently_used &&
+			 !(any_usage_count && BUF_STATE_GET_REFCOUNT(buf_state) == 0))
 	{
 		/* Caller told us not to write recently-used buffers */
 		UnlockBufHdr(bufHdr);
@@ -7910,7 +7929,7 @@ EvictUnpinnedBufferInternal(BufferDesc *desc, bool *buffer_flushed)
 	}
 
 	/* This will return false if it becomes dirty or someone else pins it. */
-	result = InvalidateVictimBuffer(desc, true);
+	result = InvalidateVictimBuffer(desc, true, *buffer_flushed);
 
 	UnpinBuffer(desc);
 

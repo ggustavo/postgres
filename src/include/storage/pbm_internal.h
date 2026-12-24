@@ -37,6 +37,10 @@
  *	buffer mapping partition lock (LWLock, bufmgr)
  *	  -> PbmBlocksLock, PbmIdxScansLock (LWLocks; taken by pbm_on_new_buffer
  *	     while the partition lock is held)
+ *	  -> JANUS learn_lock (only conditionally), then calendar_lock (LWLocks;
+ *	     pbm_on_new_buffer)
+ *	JANUS calendar_lock (LWLock)
+ *	  -> buffer header lock (only waited for), the spinlock of the demoted pages
  *	PbmBlocksLock (block group map), PbmScansLock (scan map and the initial
  *	speed), PbmIdxScansLock (map of index scan entries), PbmIdxRel.lock (the
  *	index scans of one relation): leaf LWLocks, nothing but memory accesses and
@@ -85,30 +89,17 @@
  * empty buffers first.
  *
  * JANUS (pbm_janus.c) applies that rule to the scan region and has its own
- * fixed parameters: the reused pages compared by the point region, the initial
- * target of the scan region (percent of the buffers), the weight of a ghost
- * hit of the scan region against one of the point region, and how far a draw
- * of the scan rule walks from a random buffer to find a page of the region.
+ * fixed parameters here: the initial target of the scan region (percent of the
+ * buffers), the weight of a ghost hit of the scan region against one of the
+ * point region, and how far a draw of the scan rule walks from a random buffer
+ * to find a page of the region.  Those of the point region are in pbm_janus.c.
  */
 #define PBM_EVICT_NUM_SAMPLES		10
 #define PBM_BG_NAEST_MAX_AGE_NS		(10 * PBM_NS_PER_SEC)
 
-#define PBM_JANUS_WINDOW			16
 #define PBM_JANUS_TARGET_PCT		10
 #define PBM_JANUS_SCAN_WEIGHT		0.25
 #define PBM_JANUS_DRAW_WALK			256
-/* admissions to P after a page within which an access is not a second visit */
-#define PBM_JANUS_BURST				16
-/*
- * Weights of the reused pages: groups of tables, step of a weight (1 / 2^shift),
- * limit of a weight (log2 of the age), step of the mean rate of early returns (1
- * / 2^shift), and how early a return is early (NBuffers / this, in evictions)
- */
-#define PBM_JANUS_WEIGHT_SLOTS		256
-#define PBM_JANUS_WEIGHT_STEP_SHIFT	6
-#define PBM_JANUS_WEIGHT_LIMIT		2
-#define PBM_JANUS_RATE_SHIFT		11
-#define PBM_JANUS_EARLY_DIV			4
 
 /* Minimum number of average accesses per block to track an index scan */
 #define PBM_IDX_MIN_BLOCK_ACCESSES	1.0f
@@ -426,6 +417,8 @@ typedef struct PbmShared
 	pg_atomic_uint32 janus_s_count;	/* pages of the scan region */
 	pg_atomic_uint64 janus_target_x16;	/* target of the scan region, 1/16 buffer */
 	pg_atomic_uint64 janus_evict_count[2];	/* evictions by region: 0 = P, 1 = S */
+	LWLock		calendar_lock;	/* the calendar of the point region */
+	LWLock		learn_lock;		/* one at a time recomputes the curves */
 } PbmShared;
 
 /* Shared areas (pointers set by the shmem machinery in every process) */

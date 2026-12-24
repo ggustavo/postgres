@@ -32,65 +32,72 @@
  *
  * Any other page read without a ring goes to the point region.
  *
- * Rule of the point region: a page is "seen once" or "reused".
+ * Rule of the point region: each page of P has a day on a calendar, the load
+ * of P at which it should leave if nothing uses it before.  The time of P is
+ * the number of pages loaded into it, so a hit takes neither a lock nor the
+ * clock.
  *
- *	1. A new page enters seen once.  Accesses while the next PBM_JANUS_BURST
- *	   pages are admitted belong to the same burst and do not count; the first
- *	   one after that makes the page reused.
+ *	1. A new page (a new block of a relation too) enters seen once.  Accesses
+ *	   within the next burst = max(16, NBuffers / 256) loads are one.
  *	2. A page that comes back soon after its eviction from P (a ghost of P, see
- *	   below) enters reused.
- *	3. To free a buffer, the page admitted K = max(1, NBuffers / 64) admissions
- *	   ago is tried first: it goes if it is still seen once, clean, unpinned and
- *	   with a usage_count of at most 1.
- *	4. Otherwise the hand of CLOCK moves.  The first page seen once (or empty
- *	   buffer) with usage_count 0 goes.  If PBM_JANUS_WINDOW reused pages with
- *	   usage_count 0 are found before one, the one with the highest score goes:
- *
- *			log2(age) + weight[table][class of uses]
- *
- *	   The age is the number of admissions since the last access.  A weight of 1
- *	   makes a page look twice as old (it goes earlier), -1 half as old.
+ *	   below) enters reused, with half of its uses, plus one.
+ *	3. What is learned: for the pages of each table, of the same kind and class
+ *	   of uses, at which age they are used again, counting those that had already
+ *	   left.  From that, the score of each age: minus the logarithm of the best
+ *	   rate of hits per time that keeping the page until a later age can give.  A
+ *	   page leaves when the score of its age reaches the level of the calendar,
+ *	   which follows the number of pages due.
+ *	4. A victim is, in this order: a page on no day with usage_count 0 found by
+ *	   the two round robin checks; the first page whose day has come, or a better
+ *	   one of five pages that entered P NBuffers / 256, 64, 16, 4 and 1 loads ago
+ *	   and were not used since (the queues take dirty pages); if no day has
+ *	   come, the best of those five and of the first four pages to come.
  *
  * All the state of a page of P is one 64-bit word, janus_word[buf_id]:
  *
- *	(n << 4)		seen once, admission number n (0 = not in the ring of the
- *					admissions: empty buffer, extension, private strategy ring,
- *					page of S)
- *	(c << 4) | (u << 1) | 1		reused, c = number of admissions, plus one, at
- *					its last access; u = uses, from 0 to 4
+ *	(zone << 48) | (n << 6)				seen once, load number n
+ *	(zone << 48) | (c << 6) | (u << 1) | 1	reused, c = loads, plus one, at its
+ *										last access; u = uses, up to 31
  *
- * A use is an access at least PBM_JANUS_BURST admissions after the previous one
- * (any access, if there was none yet).  The classes are 0, 1, 2 to 3, and 4 or
- * more uses.
+ * 0 = no page of P, or a page of a private strategy ring, which gets a word on
+ * its first hit and no day.  The zone is how far the block was from the end of
+ * its table (within NBuffers, NBuffers / 8, NBuffers / 64) and how many of the
+ * two blocks on each side of it were in P, as a map of bits of the blocks of P
+ * says (blocks of other 64 and collisions of the map only change the zone).
+ * The kind of a page is its zone and whether it is dirty; its class of uses is
+ * seen once, up to 1 use, 2 to 3, 4 to 9, or more.
  *
- * So the clock of the point region is the number of admissions, and a hit takes
- * neither a lock nor the time.  The word is written when the page is loaded and
- * on its hits (pin held) and cleared when the page leaves the pool (buffer
- * header lock held, no other pin).  A ring of K buffer ids holds the last
- * admissions.  It only holds hints: the word, checked under the buffer header
- * lock, says whether the buffer still holds that page, and seen once.
- *
- * Weights: one for each group of tables (a hash of the relation) and class of
- * uses, between -2 and 2, 0 at the start.  They are learned from the pages that
- * come back: the eviction of a reused page raises the weight of its class by a
- * small step times the mean rate of early returns, and a reused page that comes
- * back within NBuffers / PBM_JANUS_EARLY_DIV evictions from P lowers it by one
- * step.  In balance every class loses the same share of its pages too early.
- * Nothing of this runs on a hit.
+ * The curves of each of the 64 groups of tables (a hash of the relation) are
+ * recomputed from the counts of the pages used again and of those forgotten,
+ * one table at a time, by whoever loads a page and gets learn_lock; the others
+ * go on.  A new table is computed at its first load.
  *
  * Target of S: the policy leaves a ghost of every page it evicts (one entry per
- * hash slot and region: a fingerprint of the tag, how the page left P and the
- * eviction count of the region).  A miss on a ghost no older than NBuffers
- * evictions of its region says that region was too small: the target moves
- * towards it.  A ghost of S counts only if the page would have fit: the pages of
- * S plus the evictions since it left are at most NBuffers.
+ * hash slot and region: a fingerprint of the tag and the eviction count of the
+ * region).  A miss on a ghost no older than NBuffers evictions of its region
+ * says that region was too small: the target moves towards it.  A ghost of S
+ * counts only if the page would have fit: the pages of S plus the evictions
+ * since it left are at most NBuffers.  Beside the ghosts of P, what the page
+ * was when it left, until it comes back or another page takes the slot: it
+ * teaches the curves.
  *
- * Background writer: it cleans the pages that the hand of rule 4 would evict
- * next, found by rehearsing that rule without changing anything
- * (pbm_janus_next_victim(), used by BgBufferSync()), and the pages of S with
- * usage_count 0 that it meets on the way.  Cleaning every page with usage_count
- * 0, as for CLOCK, would mostly write reused pages that stay in the pool and
- * are dirtied again: the hand takes one in PBM_JANUS_WINDOW of them.
+ * Concurrency of the calendar (pbm->calendar_lock):
+ *
+ *	1. A hit never takes it.  A page demoted from S by a hit is put in a queue
+ *	   under a spinlock, and whoever next takes the lock gives it its day.
+ *	2. One calendar, one lock.
+ *	3. Order: calendar lock first, then buffer header, never the other way.  So a
+ *	   page leaves the calendar after its header lock is released
+ *	   (pbm_janus_forget()); until then, or until the buffer is reused, its word
+ *	   is 0 and it is dropped from the calendar when met.
+ *	4. No I/O under it: the background writer copies a short list of pages.
+ *	5. A victim is pinned, not taken out: if it is not evicted after all, it is
+ *	   still on the calendar.
+ *	6. The curves are recomputed outside it.
+ *
+ * Background writer: it cleans the dirty pages among the next ones of the
+ * calendar (pbm_janus_clean_list()), whatever their usage_count, which the
+ * calendar does not use.
  *
  * src/backend/storage/buffer/pbm_janus.c
  *
@@ -99,11 +106,13 @@
 #include "postgres.h"
 
 #include "common/hashfn.h"
+#include "miscadmin.h"
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "storage/bufmgr.h"
 #include "storage/pbm_internal.h"
 #include "storage/shmem.h"
+#include "storage/spin.h"
 
 #include <math.h>
 
@@ -111,63 +120,164 @@ pg_atomic_uint32 *janus_is_s = NULL;
 
 /*
  * Ghosts: NBuffers entries for each region.  From the highest bit: fingerprint
- * (28 bits), a bit always set (an entry is never 0, the empty one), whether the
- * page left P reused, its class of uses (2 bits), and the stamp (32 bits).
+ * (28 bits), a bit always set (an entry is never 0, the empty one), 3 bits not
+ * used, and the stamp (32 bits).
  */
 static pg_atomic_uint64 *janus_ghost = NULL;
 
 #define JANUS_GHOST_SET			(UINT64CONST(1) << 35)
-#define JANUS_GHOST_REUSED		(UINT64CONST(1) << 34)
-#define JANUS_GHOST_CLASS_SHIFT	32
 #define JANUS_GHOST_TAG_MASK	(UINT64CONST(0xFFFFFFF8) << 32)
 
 #define JANUS_GHOST_SEED	UINT64CONST(0x4A414E5553)
 
-/*
- * Admissions to P: their count (the n-th one is admission number n) and the
- * ring of the buffer ids (buf_id + 1, 0 = none) of the last K, the n-th one at
- * (n - 1) % K.  The count is read on every hit of P, so it does not share its
- * cache line with the ring.
- */
-typedef struct JanusFirst
-{
-	pg_atomic_uint64 count;
-	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint64)];
-	pg_atomic_uint32 ids[FLEXIBLE_ARRAY_MEMBER];
-} JanusFirst;
-
-static JanusFirst *janus_first = NULL;
-
 /* State of the page of each buffer in P (see the top of the file) */
 static pg_atomic_uint64 *janus_word = NULL;
 
-#define JANUS_FIRST_K	((uint32) Max(1, NBuffers / 64))
-
-#define JANUS_MAX_USES			4
-#define JANUS_WORD_ONCE(n)		((uint64) (n) << 4)
-#define JANUS_WORD_REUSED(c, u)	(((uint64) (c) << 4) | ((uint64) (u) << 1) | 1)
+#define JANUS_MAX_USES			31
+#define JANUS_WORD_SHIFT		6
+#define JANUS_WORD_ZONE_SHIFT	48
+#define JANUS_WORD_ONCE(n)		((uint64) (n) << JANUS_WORD_SHIFT)
+#define JANUS_WORD_REUSED(c, u)	(JANUS_WORD_ONCE(c) | ((uint64) (u) << 1) | 1)
 #define JANUS_IS_REUSED(word)	(((word) & 1) != 0)
-#define JANUS_WORD_NUMBER(word) ((word) >> 4)
-#define JANUS_WORD_USES(word)	((int) (((word) >> 1) & 7))
+#define JANUS_WORD_NUMBER(word) \
+	(((word) & ((UINT64CONST(1) << JANUS_WORD_ZONE_SHIFT) - 1)) >> JANUS_WORD_SHIFT)
+#define JANUS_WORD_ZONE(word)	((int) ((word) >> JANUS_WORD_ZONE_SHIFT))
+#define JANUS_WORD_USES(word)	((int) (((word) >> 1) & 31))
+
+/* The calendar: days, and how far ahead a page can be written */
+#define JANUS_DAYS				4096
+#define JANUS_DAYS_AHEAD		(JANUS_DAYS / 2)
+#define JANUS_TURNS_AHEAD		8	/* those days are so many turns of the pool */
+#define JANUS_DUE				256 /* pages due that the level aims at */
+#define JANUS_DUE_DIV			8	/* or 1/8 of P, if P is small */
+#define JANUS_LEVEL_STEP		16	/* of the level, for each page more or less */
+#define JANUS_LEVEL_STEP_MAX	(JANUS_UNIT / 64)
+#define JANUS_CHECKS			2	/* pages per victim whose day is computed
+									 * again */
+#define JANUS_DUE_MAX			64	/* pages due looked at per victim */
+#define JANUS_EARLY_MAX			4	/* pages compared when no day has come */
+#define JANUS_CLEAN_LOOK		4096	/* pages the background writer looks at */
 
 /*
- * Weights of the reused pages (int32) and mean rate of early returns by
- * eviction, both in units of 2^-20
+ * The curves.  An age is a number of loads of P: age 0 is up to 1/64 of the
+ * pool, then 4 ages for each power of 2.  The scores are in units of 2^-20.
  */
-#define JANUS_CLASSES			4
+#define JANUS_AGES				40
 #define JANUS_UNIT_SHIFT		20
 #define JANUS_UNIT				(1 << JANUS_UNIT_SHIFT)
+#define JANUS_AGE_SHIFT			(JANUS_UNIT_SHIFT - 2)
+#define JANUS_TABLES			64
+#define JANUS_LEARN_DIV			8	/* each table learns up to 8 times while the
+									 * pool is replaced */
+#define JANUS_LEARN_NEWS		512 /* with so many pages used again or
+									 * forgotten since, */
+#define JANUS_NEWS_DIV			32	/* or 1/32 of a smaller pool */
+#define JANUS_LEARN_KEEP		0.98	/* the past, each time */
+#define JANUS_LEARN_PAGES		0.5f	/* a kind with fewer has no curve of
+										 * its own */
+#define JANUS_PRIOR_PAGES		8	/* with no data: as many pages, that come
+									 * back */
+#define JANUS_PRIOR_SHARE		0.2 /* in the same share at each age, as in an
+									 * LRU */
 
-typedef struct JanusWeights
+#define JANUS_BURST				16	/* loads; more in a big pool */
+#define JANUS_BURST_DIV			256
+#define JANUS_FIRST_DIV			64	/* age 0 of the curves, in NBuffers */
+
+/*
+ * Kinds of page: the zone (4 distances to the end of the table by 4 numbers of
+ * neighbours in P) and clean or dirty.  Classes of uses: up to 1, 2 to 3, 4 to
+ * 9, more, and seen once.
+ */
+#define JANUS_DISTANCES			4
+#define JANUS_ZONES				(4 * JANUS_DISTANCES)
+#define JANUS_KINDS				(2 * JANUS_ZONES)
+#define JANUS_CLASS_ONCE		4
+#define JANUS_USE_CLASSES		5
+
+/* the two blocks on each side, seen from the first of them */
+#define JANUS_BESIDE			0x1B
+#define JANUS_MAP_DIV			4	/* words of the map of P: 1/4 of the pool */
+
+/* what one kind of page of one group of tables did (back, lost: floats) */
+typedef struct JanusAges
 {
-	pg_atomic_uint32 rate;
-	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint32)];
-	pg_atomic_uint32 weight[PBM_JANUS_WEIGHT_SLOTS][JANUS_CLASSES];
-} JanusWeights;
+	pg_atomic_uint32 back[JANUS_AGES],	/* pages used again at this age */
+				lost[JANUS_AGES],	/* pages not used until this age, then
+									 * forgotten */
+				score[JANUS_AGES];	/* int32; higher: leaves first */
+} JanusAges;
 
-static JanusWeights *janus_weights = NULL;
+/* since its last use, a page of P that left; the ghost has its tag */
+#define JANUS_LIFE_KNOWN		(UINT64CONST(1) << 63)
+#define JANUS_LIFE(number, slot, class, uses) \
+	((uint64) (uint32) (number) | (uint64) (slot) << 32 | \
+	 (uint64) (class) << 40 | (uint64) (uses) << 48)
+#define JANUS_LIFE_NUMBER(life) ((uint32) (life))
+#define JANUS_LIFE_SLOT(life)	((int) (((life) >> 32) & 0xFF))
+#define JANUS_LIFE_CLASS(life)	((int) (((life) >> 40) & 0xFF))
+#define JANUS_LIFE_USES(life)	((int) (((life) >> 48) & 0xFF))
 
-static bool janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring);
+/* the place of a buffer in the lists of the calendar */
+typedef struct JanusLink
+{
+	int32		next,
+				prev;			/* under calendar_lock, as next */
+	pg_atomic_uint32 day;		/* list the buffer is in, -1: none */
+} JanusLink;
+
+typedef struct JanusShared
+{
+	/* loads of P; read on every hit of P, so alone in its cache line */
+	pg_atomic_uint64 loads;
+	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint64)];
+
+	/* the calendar (calendar_lock): lists of buffers, one for each day */
+	int32		first[JANUS_DAYS],
+				last[JANUS_DAYS];
+	uint32		count[JANUS_DAYS];
+	uint64		oldest,			/* no page is on an earlier day */
+				today;
+	int64		due,			/* pages on the days up to today */
+				level;			/* the score at which a page should leave */
+	uint32		check;			/* the last buffer checked */
+
+	/* set at the start */
+	uint64		day_loads,		/* loads that a day lasts */
+				age_start[JANUS_AGES];
+	double		age_loads[JANUS_AGES];	/* that an age lasts */
+
+	/* the curves */
+	pg_atomic_uint64 learn_at;	/* loads at which the next table learns */
+	int			learn_next;		/* that table (learn_lock) */
+	pg_atomic_uint32 news[JANUS_TABLES];	/* pages that came back or were
+											 * forgotten */
+	pg_atomic_uint32 seen[JANUS_TABLES];
+	pg_atomic_uint32 last_block[JANUS_TABLES];	/* of those seen */
+
+	/* buffers demoted from S, waiting for their day: a ring */
+	slock_t		demoted_lock;
+	pg_atomic_uint32 ndemoted;
+	uint32		demoted_head;
+} JanusShared;
+
+static JanusShared *janus = NULL;
+static JanusLink *janus_link = NULL;	/* NBuffers */
+static JanusAges *janus_ages = NULL;	/* tables * kinds * classes */
+static pg_atomic_uint64 *janus_lives = NULL;	/* NBuffers, as the ghosts of P */
+static pg_atomic_uint64 *janus_map = NULL;	/* JANUS_MAP_WORDS */
+static pg_atomic_uint32 *janus_first_ids = NULL;	/* ring of the last NBuffers
+													 * loads of P: buf_id + 1 */
+static int32 *janus_demoted_ids = NULL; /* NBuffers (demoted_lock) */
+static uint8 *janus_demoted_queued = NULL;	/* NBuffers (demoted_lock) */
+
+#define JANUS_FIRST_K		((uint32) Max(1, NBuffers / JANUS_FIRST_DIV))
+#define JANUS_MAP_WORDS		((uint32) Max(1, NBuffers / JANUS_MAP_DIV))
+#define JANUS_TABLE_AGES	(JANUS_KINDS * JANUS_USE_CLASSES)
+
+static bool janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring,
+						  int *p_uses);
+static int	janus_age(uint64 loads);
 
 void
 pbm_janus_shmem_request(void)
@@ -180,40 +290,624 @@ pbm_janus_shmem_request(void)
 					   .size = mul_size(2 * sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_ghost);
-	ShmemRequestStruct(.name = "PBM JANUS First Visits",
-					   .size = add_size(offsetof(JanusFirst, ids),
-										mul_size(sizeof(pg_atomic_uint32), JANUS_FIRST_K)),
+	ShmemRequestStruct(.name = "PBM JANUS State",
+					   .size = sizeof(JanusShared),
 					   .alignment = PG_CACHE_LINE_SIZE,
-					   .ptr = (void **) &janus_first);
+					   .ptr = (void **) &janus);
 	ShmemRequestStruct(.name = "PBM JANUS Page Words",
 					   .size = mul_size(sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_word);
-	ShmemRequestStruct(.name = "PBM JANUS Weights",
-					   .size = sizeof(JanusWeights),
+	ShmemRequestStruct(.name = "PBM JANUS Calendar",
+					   .size = mul_size(sizeof(JanusLink), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
-					   .ptr = (void **) &janus_weights);
+					   .ptr = (void **) &janus_link);
+	ShmemRequestStruct(.name = "PBM JANUS Curves",
+					   .size = mul_size(sizeof(JanusAges),
+										JANUS_TABLES * JANUS_TABLE_AGES),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_ages);
+	ShmemRequestStruct(.name = "PBM JANUS Departed Pages",
+					   .size = mul_size(sizeof(pg_atomic_uint64), NBuffers),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_lives);
+	ShmemRequestStruct(.name = "PBM JANUS Map",
+					   .size = mul_size(sizeof(pg_atomic_uint64), JANUS_MAP_WORDS),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_map);
+	ShmemRequestStruct(.name = "PBM JANUS First Visits",
+					   .size = mul_size(sizeof(pg_atomic_uint32), NBuffers),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_first_ids);
+	ShmemRequestStruct(.name = "PBM JANUS Demoted",
+					   .size = mul_size(sizeof(int32) + sizeof(uint8), NBuffers),
+					   .alignment = PG_CACHE_LINE_SIZE,
+					   .ptr = (void **) &janus_demoted_ids);
 }
 
 void
 pbm_janus_shmem_init(void)
 {
+	uint64		loads = 0;
+
 	for (int i = 0; i < NBuffers; i++)
 		pg_atomic_init_u32(&janus_is_s[i], 0);
 	for (int64 i = 0; i < 2 * (int64) NBuffers; i++)
 		pg_atomic_init_u64(&janus_ghost[i], 0);
-	pg_atomic_init_u64(&janus_first->count, 0);
-	for (uint32 i = 0; i < JANUS_FIRST_K; i++)
-		pg_atomic_init_u32(&janus_first->ids[i], 0);
+
+	memset(janus, 0, sizeof(JanusShared));
+	pg_atomic_init_u64(&janus->loads, 0);
+	for (int i = 0; i < JANUS_DAYS; i++)
+		janus->first[i] = janus->last[i] = -1;
+	janus->day_loads = Max(1, JANUS_TURNS_AHEAD * (uint64) NBuffers / JANUS_DAYS_AHEAD);
+	/* the least number of loads of each age: double, then halve the step */
+	for (int age = 1; age < JANUS_AGES; age++)
+	{
+		uint64		step = 1;
+
+		while (janus_age(loads + step) < age)
+			step *= 2;
+		for (; step > 0; step /= 2)
+			if (janus_age(loads + step) < age)
+				loads += step;
+		janus->age_start[age] = loads + 1;
+	}
+	for (int i = 0; i < JANUS_AGES; i++)
+		janus->age_loads[i] = JANUS_FIRST_K *
+			(i == 0 ? 1 : exp2((i - 1) / 4) / 4);
+	pg_atomic_init_u64(&janus->learn_at, 0);
+	for (int i = 0; i < JANUS_TABLES; i++)
+	{
+		pg_atomic_init_u32(&janus->news[i], 0);
+		pg_atomic_init_u32(&janus->seen[i], 0);
+		pg_atomic_init_u32(&janus->last_block[i], 0);
+	}
+	SpinLockInit(&janus->demoted_lock);
+	pg_atomic_init_u32(&janus->ndemoted, 0);
+
 	for (int i = 0; i < NBuffers; i++)
+	{
 		pg_atomic_init_u64(&janus_word[i], 0);
-	pg_atomic_init_u32(&janus_weights->rate, JANUS_UNIT / 10);
-	for (int i = 0; i < PBM_JANUS_WEIGHT_SLOTS; i++)
-		for (int c = 0; c < JANUS_CLASSES; c++)
-			pg_atomic_init_u32(&janus_weights->weight[i][c], 0);
+		janus_link[i].next = janus_link[i].prev = -1;
+		pg_atomic_init_u32(&janus_link[i].day, (uint32) -1);
+		pg_atomic_init_u64(&janus_lives[i], 0);
+		pg_atomic_init_u32(&janus_first_ids[i], 0);
+	}
+	for (int64 i = 0; i < (int64) JANUS_TABLES * JANUS_TABLE_AGES; i++)
+		for (int age = 0; age < JANUS_AGES; age++)
+		{
+			pg_atomic_init_u32(&janus_ages[i].back[age], 0);
+			pg_atomic_init_u32(&janus_ages[i].lost[age], 0);
+			pg_atomic_init_u32(&janus_ages[i].score[age], 0);
+		}
+	for (uint32 i = 0; i < JANUS_MAP_WORDS; i++)
+		pg_atomic_init_u64(&janus_map[i], 0);
+	janus_demoted_queued = (uint8 *) (janus_demoted_ids + NBuffers);
+	memset(janus_demoted_queued, 0, NBuffers);
+
 	pg_atomic_write_u64(&pbm->janus_target_x16,
 						(uint64) NBuffers * 16 * PBM_JANUS_TARGET_PCT / 100);
 }
+
+/*-------------------------------------------------------------------------
+ * The word of a page of P, its zone, and the curves
+ *-------------------------------------------------------------------------
+ */
+
+static inline int
+janus_table_slot(RelFileNumber relNumber)
+{
+	return murmurhash32(relNumber) % JANUS_TABLES;
+}
+
+/* the word of the map for the 64 blocks around this one */
+static inline pg_atomic_uint64 *
+janus_map_word(const BufferTag *tag)
+{
+	uint64		h = ((uint64) tag->relNumber << 32 | tag->blockNum / 64) *
+		UINT64CONST(0x9E3779B97F4A7C15);
+
+	return &janus_map[((h >> 32) * JANUS_MAP_WORDS) >> 32];
+}
+
+/* The page enters P or leaves it (main fork only) */
+static inline void
+janus_map_set(const BufferTag *tag, bool in_p)
+{
+	uint64		bit = UINT64CONST(1) << (tag->blockNum % 64);
+
+	if (tag->forkNum != MAIN_FORKNUM)
+		return;
+	if (in_p)
+		pg_atomic_fetch_or_u64(janus_map_word(tag), bit);
+	else
+		pg_atomic_fetch_and_u64(janus_map_word(tag), ~bit);
+}
+
+/*
+ * The zone of a page, at the place it has in the word: how far the block is
+ * from the end of its table (the highest block seen of its group of tables) and
+ * how many of the blocks beside it are in P; those of another word of the map
+ * count as out.
+ */
+static uint64
+janus_zone(const BufferTag *tag)
+{
+	pg_atomic_uint32 *last_block;
+	uint32		last;
+	uint32		distance;
+	uint32		bit;
+	uint64		map;
+	int			zone;
+	int			beside;
+
+	if (tag->forkNum != MAIN_FORKNUM)
+		return 0;
+	last_block = &janus->last_block[janus_table_slot(tag->relNumber)];
+	last = pg_atomic_read_u32(last_block);
+	while (tag->blockNum > last)
+	{
+		if (pg_atomic_compare_exchange_u32(last_block, &last, tag->blockNum))
+			last = tag->blockNum;
+	}
+	distance = last - tag->blockNum;
+	zone = (distance < (uint32) NBuffers) + (distance < (uint32) NBuffers / 8) +
+		(distance < (uint32) NBuffers / 64);
+	map = pg_atomic_read_u64(janus_map_word(tag));
+	bit = tag->blockNum % 64;
+	beside = pg_popcount64((bit >= 2 ? map >> (bit - 2) : map << (2 - bit)) &
+						   JANUS_BESIDE);
+	zone += Min(beside, 3) * JANUS_DISTANCES;
+	return (uint64) zone << JANUS_WORD_ZONE_SHIFT;
+}
+
+/* the curve a page with this word belongs to, within its group of tables */
+static inline int
+janus_class(uint64 word, bool dirty)
+{
+	int			uses = JANUS_WORD_USES(word);
+
+	return ((dirty ? JANUS_ZONES : 0) + JANUS_WORD_ZONE(word)) * JANUS_USE_CLASSES +
+		(!JANUS_IS_REUSED(word) ? JANUS_CLASS_ONCE :
+		 (uses >= 2) + (uses >= 4) + (uses >= 10));
+}
+
+static inline bool
+janus_is_dirty(int buf_id)
+{
+	return (pg_atomic_read_u64(&GetBufferDescriptor(buf_id)->state) & BM_DIRTY) != 0;
+}
+
+static inline JanusAges *
+janus_curve(int slot, int class)
+{
+	return &janus_ages[slot * JANUS_TABLE_AGES + class];
+}
+
+/* log2(x) in units of 2^-20, x > 0; linear between powers of 2 (error < 0.09) */
+static inline int64
+janus_log2(uint64 x)
+{
+	int			e = pg_leftmost_one_pos64(x);
+	uint64		fraction = e <= JANUS_UNIT_SHIFT ?
+		x << (JANUS_UNIT_SHIFT - e) : x >> (e - JANUS_UNIT_SHIFT);
+
+	return ((int64) e << JANUS_UNIT_SHIFT) +
+		(int64) (fraction & (JANUS_UNIT - 1));
+}
+
+/* the age of a page not used for 'loads' loads of P */
+static int
+janus_age(uint64 loads)
+{
+	const uint64 first = JANUS_FIRST_K;
+	int64		age;
+
+	if (loads <= first)
+		return 0;
+	age = ((janus_log2(loads) - janus_log2(first)) >> JANUS_AGE_SHIFT) + 1;
+	return age < JANUS_AGES ? (int) age : JANUS_AGES - 1;
+}
+
+/* the floats of the curves are kept in 32-bit atomics */
+static inline float
+janus_float(uint32 bits)
+{
+	float		f;
+
+	memcpy(&f, &bits, sizeof(f));
+	return f;
+}
+
+static inline uint32
+janus_bits(float f)
+{
+	uint32		bits;
+
+	memcpy(&bits, &f, sizeof(bits));
+	return bits;
+}
+
+/* add to a float kept in a 32-bit atomic */
+static inline void
+janus_count_one(pg_atomic_uint32 *count)
+{
+	uint32		old = pg_atomic_read_u32(count);
+
+	while (!pg_atomic_compare_exchange_u32(count, &old,
+										   janus_bits(janus_float(old) + 1.0f)))
+		;
+}
+
+/* take a count to learn from it, and forget a little of the past */
+static inline float
+janus_count_take(pg_atomic_uint32 *count)
+{
+	uint32		old = pg_atomic_read_u32(count);
+
+	while (old != 0 &&
+		   !pg_atomic_compare_exchange_u32(count, &old,
+										   janus_bits(janus_float(old) *
+															(float) JANUS_LEARN_KEEP)))
+		;
+	return janus_float(old);
+}
+
+/* A page of P is used again */
+static void
+janus_came_back(int slot, int class, uint64 loads)
+{
+	janus_count_one(&janus_curve(slot, class)->back[janus_age(loads)]);
+	pg_atomic_fetch_add_u32(&janus->news[slot], 1);
+}
+
+/* minus the logarithm of the rate, straight between powers of 2: only the order counts */
+static inline int32
+janus_rate_score(double rate)
+{
+	float		f = (float) rate;
+	int32		bits;
+
+	memcpy(&bits, &f, sizeof(bits));
+	return (127 << JANUS_UNIT_SHIFT) - (bits >> (23 - JANUS_UNIT_SHIFT));
+}
+
+/*
+ * The scores of one kind of page.  Of the pages that got to an age, some were
+ * used again there ('back'); what became of the forgotten ones ('lost') after
+ * they were forgotten does not count against it.  From each age on, a page kept
+ * until a later one gives some hits for some time: the best rate of the two is
+ * what it is worth.  'expected' is the share to assume with little data.
+ *
+ * With the time and the hits from each age to the last one as a point, the rate
+ * between two ages is the slope between their points.  The best one from an age
+ * goes to the next corner of the hull of the later points.
+ */
+static void
+janus_learn_ages(const float *back, const float *lost, const double *expected,
+				 int32 *score)
+{
+	double		share[JANUS_AGES],	/* used again at this age, of those that got
+									 * to it */
+				hits[JANUS_AGES + 1],	/* from this age on, for each page at
+										 * the last one */
+				time[JANUS_AGES + 1],
+				left = 1,
+				got_here = 0;
+	int			corner[JANUS_AGES + 1],
+				n = 0;
+
+	for (int i = JANUS_AGES - 1; i >= 0; i--)
+	{
+		got_here += back[i] + lost[i];
+		share[i] = (back[i] + JANUS_PRIOR_PAGES * expected[i]) /
+			(got_here - lost[i] / 2 + JANUS_PRIOR_PAGES);
+	}
+	hits[JANUS_AGES] = time[JANUS_AGES] = 0;
+	corner[n++] = JANUS_AGES;
+	for (int i = JANUS_AGES - 1; i >= 0; i--)
+	{
+		left /= 1 - share[i];
+		hits[i] = hits[i + 1] + left * share[i];
+		time[i] = time[i + 1] + left * janus->age_loads[i] * (1 - share[i] / 2);
+		while (n > 1 &&
+			   (hits[i] - hits[corner[n - 1]]) * (time[i] - time[corner[n - 2]]) <=
+			   (hits[i] - hits[corner[n - 2]]) * (time[i] - time[corner[n - 1]]))
+			n--;
+		score[i] = janus_rate_score((hits[i] - hits[corner[n - 1]]) /
+									(time[i] - time[corner[n - 1]]));
+		corner[n++] = i;
+	}
+}
+
+/*
+ * The curves of a group of tables (learn_lock held): a kind of page with little
+ * data does as the whole group of the same class of uses.
+ */
+static void
+janus_learn_table(int slot)
+{
+	for (int class = 0; class < JANUS_USE_CLASSES; class++)
+	{
+		double		expected[JANUS_AGES];
+		double		got_here = 0;
+		float		pages[JANUS_KINDS] = {0};
+		float		none[JANUS_AGES] = {0};
+		int32		table[JANUS_AGES];	/* the curve of the whole group */
+
+		for (int i = JANUS_AGES - 1; i >= 0; i--)
+		{
+			double		back = 0,
+						lost = 0;
+
+			for (int kind = 0; kind < JANUS_KINDS; kind++)
+			{
+				JanusAges  *a = janus_curve(slot, kind * JANUS_USE_CLASSES + class);
+				float		b = janus_float(pg_atomic_read_u32(&a->back[i]));
+				float		l = janus_float(pg_atomic_read_u32(&a->lost[i]));
+
+				back += b;
+				lost += l;
+				pages[kind] += b + l;
+			}
+			got_here += back + lost;
+			expected[i] = (back + JANUS_PRIOR_PAGES * JANUS_PRIOR_SHARE) /
+				(got_here - lost / 2 + JANUS_PRIOR_PAGES);
+		}
+		janus_learn_ages(none, none, expected, table);
+		for (int kind = 0; kind < JANUS_KINDS; kind++)
+		{
+			JanusAges  *a = janus_curve(slot, kind * JANUS_USE_CLASSES + class);
+			float		back[JANUS_AGES],
+						lost[JANUS_AGES];
+			int32		score[JANUS_AGES];
+			const int32 *from = table;
+
+			if (pages[kind] >= JANUS_LEARN_PAGES)
+			{
+				for (int i = 0; i < JANUS_AGES; i++)
+				{
+					back[i] = janus_count_take(&a->back[i]);
+					lost[i] = janus_count_take(&a->lost[i]);
+				}
+				janus_learn_ages(back, lost, expected, score);
+				from = score;
+			}
+			for (int i = 0; i < JANUS_AGES; i++)
+				pg_atomic_write_u32(&a->score[i], (uint32) from[i]);
+		}
+	}
+}
+
+/*
+ * After a load of P, outside the calendar lock: a new group of tables at once,
+ * then one group at a time.  Who does not get learn_lock goes on.
+ */
+static void
+janus_learn(int slot)
+{
+	uint64		loads;
+	int			next;
+
+	if (pg_atomic_read_u32(&janus->seen[slot]) == 0 &&
+		LWLockConditionalAcquire(&pbm->learn_lock, LW_EXCLUSIVE))
+	{
+		if (pg_atomic_read_u32(&janus->seen[slot]) == 0)
+		{
+			pg_atomic_write_u32(&janus->seen[slot], 1);
+			janus_learn_table(slot);
+		}
+		LWLockRelease(&pbm->learn_lock);
+	}
+
+	loads = pg_atomic_read_u64(&janus->loads);
+	if (loads < pg_atomic_read_u64(&janus->learn_at) ||
+		!LWLockConditionalAcquire(&pbm->learn_lock, LW_EXCLUSIVE))
+		return;
+	if (loads >= pg_atomic_read_u64(&janus->learn_at))
+	{
+		pg_atomic_write_u64(&janus->learn_at, loads +
+							NBuffers / (JANUS_LEARN_DIV * JANUS_TABLES));
+		next = janus->learn_next;
+		janus->learn_next = (next + 1) % JANUS_TABLES;
+		if (pg_atomic_read_u32(&janus->news[next]) >=
+			(uint32) Min(NBuffers / JANUS_NEWS_DIV, JANUS_LEARN_NEWS))
+		{
+			pg_atomic_write_u32(&janus->news[next], 0);
+			janus_learn_table(next);
+		}
+	}
+	LWLockRelease(&pbm->learn_lock);
+}
+
+/* the score of a page of P at 'loads' loads of P: the highest one goes first */
+static inline int64
+janus_score(int buf_id, uint64 word, uint64 loads)
+{
+	int64		age = (int64) (loads + 1 - JANUS_WORD_NUMBER(word));
+	JanusAges  *a;
+
+	/* not pinned: a torn tag only gives the curve of another group */
+	a = janus_curve(janus_table_slot(GetBufferDescriptor(buf_id)->tag.relNumber),
+					janus_class(word, janus_is_dirty(buf_id)));
+	return (int32) pg_atomic_read_u32(&a->score[janus_age(age > 0 ? (uint64) age : 0)]);
+}
+
+/*-------------------------------------------------------------------------
+ * The calendar (calendar_lock held, but by pbm_janus_forget() at its start)
+ *-------------------------------------------------------------------------
+ */
+
+static inline int32
+janus_day_of(int buf_id)
+{
+	return (int32) pg_atomic_read_u32(&janus_link[buf_id].day);
+}
+
+static void
+janus_calendar_unlink(int buf_id)
+{
+	int32		day = janus_day_of(buf_id);
+	int32		next = janus_link[buf_id].next;
+	int32		prev = janus_link[buf_id].prev;
+
+	if (day < 0)
+		return;
+	if (prev >= 0)
+		janus_link[prev].next = next;
+	else
+		janus->first[day] = next;
+	if (next >= 0)
+		janus_link[next].prev = prev;
+	else
+		janus->last[day] = prev;
+	janus->count[day]--;
+	if (((uint64) day - janus->oldest) % JANUS_DAYS <= janus->today - janus->oldest)
+		janus->due--;
+	pg_atomic_write_u32(&janus_link[buf_id].day, (uint32) -1);
+}
+
+/* write the page at the end of the day of this load, or of the nearest day there is */
+static void
+janus_calendar_put(int buf_id, uint64 load)
+{
+	uint64		day = load / janus->day_loads;
+	int32		place;
+
+	Assert(janus_day_of(buf_id) < 0);
+	if (day < janus->oldest)
+		day = janus->oldest;
+	if (day >= janus->today + JANUS_DAYS_AHEAD)
+		day = janus->today + JANUS_DAYS_AHEAD - 1;
+	if (day <= janus->today)
+		janus->due++;
+	place = (int32) (day % JANUS_DAYS);
+	janus_link[buf_id].next = -1;
+	janus_link[buf_id].prev = janus->last[place];
+	if (janus->last[place] >= 0)
+		janus_link[janus->last[place]].next = buf_id;
+	else
+		janus->first[place] = buf_id;
+	janus->last[place] = buf_id;
+	janus->count[place]++;
+	pg_atomic_write_u32(&janus_link[buf_id].day, (uint32) place);
+}
+
+/* the days that have come since the last time */
+static void
+janus_calendar_advance(void)
+{
+	while (janus->today < pg_atomic_read_u64(&janus->loads) / janus->day_loads)
+	{
+		janus->today++;
+		janus->due += janus->count[janus->today % JANUS_DAYS];
+		if (janus->today - janus->oldest < JANUS_DAYS_AHEAD)
+			continue;
+		/* no room for another day: its pages, all of them in use, go to today */
+		for (int32 id; (id = janus->first[janus->oldest % JANUS_DAYS]) >= 0;)
+		{
+			janus_calendar_unlink(id);
+			janus_calendar_put(id, pg_atomic_read_u64(&janus->loads));
+		}
+		janus->oldest++;
+	}
+	while (janus->oldest < janus->today &&
+		   janus->count[janus->oldest % JANUS_DAYS] == 0)
+		janus->oldest++;
+}
+
+/* the load at which the page gets to the level, if it is not used before */
+static uint64
+janus_leaves_at(int buf_id)
+{
+	const uint64 now = pg_atomic_read_u64(&janus->loads);
+	const uint64 word = pg_atomic_read_u64(&janus_word[buf_id]);
+	const uint64 number = JANUS_WORD_NUMBER(word);
+	JanusAges  *a;
+	int			age;
+
+	a = janus_curve(janus_table_slot(GetBufferDescriptor(buf_id)->tag.relNumber),
+					janus_class(word, janus_is_dirty(buf_id)));
+	age = janus_age(now + 1 > number ? now + 1 - number : 0);
+	if ((int32) pg_atomic_read_u32(&a->score[age]) >=
+		janus->level)
+		return now;
+	while (++age < JANUS_AGES)
+		if ((int32) pg_atomic_read_u32(&a->score[age]) >=
+			janus->level)
+			return number + janus->age_start[age];
+	return PG_UINT64_MAX;
+}
+
+static void
+janus_calendar_add(int buf_id)
+{
+	janus_calendar_advance();
+	janus_calendar_unlink(buf_id);
+	janus_calendar_put(buf_id, janus_leaves_at(buf_id));
+}
+
+/* give their day to the pages that hits demoted from S */
+static void
+janus_calendar_drain(void)
+{
+	while (pg_atomic_read_u32(&janus->ndemoted) > 0)
+	{
+		int32		id;
+
+		SpinLockAcquire(&janus->demoted_lock);
+		id = janus_demoted_ids[janus->demoted_head];
+		janus->demoted_head = (janus->demoted_head + 1) % NBuffers;
+		janus_demoted_queued[id] = 0;
+		pg_atomic_fetch_sub_u32(&janus->ndemoted, 1);
+		SpinLockRelease(&janus->demoted_lock);
+
+		/* it may have left the pool, or left P again, since */
+		if (!pbm_janus_is_s(id) && pg_atomic_read_u64(&janus_word[id]) != 0)
+			janus_calendar_add(id);
+	}
+}
+
+/* a hit demoted this buffer: without the calendar lock */
+static void
+janus_demoted_push(int buf_id)
+{
+	SpinLockAcquire(&janus->demoted_lock);
+	if (!janus_demoted_queued[buf_id])
+	{
+		uint32		n = pg_atomic_read_u32(&janus->ndemoted);
+
+		janus_demoted_ids[(janus->demoted_head + n) % NBuffers] = buf_id;
+		janus_demoted_queued[buf_id] = 1;
+		pg_atomic_fetch_add_u32(&janus->ndemoted, 1);
+	}
+	SpinLockRelease(&janus->demoted_lock);
+}
+
+/*
+ * The page that was in this buffer left the pool (the buffer header lock is no
+ * longer held): take the buffer off the calendar, unless it has a new page of P
+ * already.  Only the one who loads a page gives a buffer a day, so a buffer
+ * seen on no day needs no lock.
+ */
+void
+pbm_janus_forget(BufferDesc *buf)
+{
+	int			id = buf->buf_id;
+
+	if (janus_day_of(id) < 0)
+		return;
+	LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
+	janus_calendar_drain();
+	if (pg_atomic_read_u64(&janus_word[id]) == 0)
+		janus_calendar_unlink(id);
+	LWLockRelease(&pbm->calendar_lock);
+}
+
+/*-------------------------------------------------------------------------
+ * Hooks
+ *-------------------------------------------------------------------------
+ */
 
 /*
  * A page is about to be read into the pool (no lock held): choose its region,
@@ -227,6 +921,7 @@ pbm_janus_before_load(PbmLoad *load, const BufferTag *tag, uint32 hashcode,
 	load->group = pbm_bg_get_or_create(tag);
 	load->to_scan = false;
 	load->p_return = false;
+	load->p_uses = 0;
 
 	/* VACUUM and bulk writes always keep their ring */
 	load->private_ring = (io_context == IOCONTEXT_VACUUM ||
@@ -243,14 +938,15 @@ pbm_janus_before_load(PbmLoad *load, const BufferTag *tag, uint32 hashcode,
 	/* a bulk read keeps its ring unless another scan needs the page soon */
 	load->private_ring = (io_context == IOCONTEXT_BULKREAD && !load->to_scan);
 
-	load->p_return = janus_on_miss(tag, hashcode, load->private_ring);
+	load->p_return = janus_on_miss(tag, hashcode, load->private_ring,
+								   &load->p_uses);
 }
 
 /*
  * A page was just loaded (pinned).  'load' is what pbm_janus_before_load() said
- * of it, or NULL for a new block of the relation (extension).  A new block or a
- * page of a private strategy ring stays out of S and of the ring of admissions
- * (number 0).  Any other page of P gets the next admission number; one that
+ * of it, or NULL for a new block of the relation (extension).  A page of a
+ * private strategy ring stays out of S and of the calendar (word 0).  Any other
+ * page of P, a new block too, gets the next load number and a day; one that
  * comes back soon after its eviction from P is already reused.
  */
 void
@@ -260,9 +956,9 @@ pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
 
 	Assert(!pbm_janus_is_s(buf->buf_id));
 
-	if (load == NULL || load->private_ring)
+	if (load != NULL && load->private_ring)
 		pg_atomic_write_u64(word, 0);
-	else if (load->to_scan)
+	else if (load != NULL && load->to_scan)
 	{
 		pg_atomic_write_u64(word, 0);
 		pbm_janus_set_s(buf->buf_id, true);
@@ -270,53 +966,73 @@ pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
 	}
 	else
 	{
-		uint64		n = pg_atomic_fetch_add_u64(&janus_first->count, 1) + 1;
+		uint64		n = pg_atomic_fetch_add_u64(&janus->loads, 1) + 1;
+		uint64		zone;
 
-		pg_atomic_write_u64(word, load->p_return ?
-							JANUS_WORD_REUSED(n, 0) : JANUS_WORD_ONCE(n));
-		pg_atomic_write_u32(&janus_first->ids[(n - 1) % JANUS_FIRST_K],
+		janus_learn(janus_table_slot(buf->tag.relNumber));
+		zone = janus_zone(&buf->tag);
+		pg_atomic_write_u64(word, zone | (load != NULL && load->p_return ?
+										  JANUS_WORD_REUSED(n, load->p_uses) :
+										  JANUS_WORD_ONCE(n)));
+		janus_map_set(&buf->tag, true);
+		pg_atomic_write_u32(&janus_first_ids[(n - 1) % NBuffers],
 							(uint32) buf->buf_id + 1);
+
+		LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
+		janus_calendar_drain();
+		janus_calendar_add(buf->buf_id);
+		LWLockRelease(&pbm->calendar_lock);
 	}
 }
 
 /*
- * A hit on a page of P (pinned).  A page seen once with fewer than
- * PBM_JANUS_BURST admissions after it is still in its first burst, and nothing
- * changes; an old value of the count just looks like that.  Otherwise the page
- * is reused as of now, with one more use unless its last access was less than
- * PBM_JANUS_BURST admissions ago (the first use always counts).  The pin keeps
- * the page in the buffer, so a plain write is enough: concurrent hits can only
- * lose a use.  It is skipped when the word would not change, to leave its cache
- * line shared.
+ * A hit on a page of P (pinned).  A page seen once with fewer than a burst of
+ * loads after it is still in its first visit, and nothing changes; an old value
+ * of the count just looks like that.  Otherwise the page is reused as of now,
+ * with one more use unless its last access was less than a burst ago (the first
+ * use always counts).  The pin keeps the page in the buffer, so a plain write
+ * is enough: concurrent hits can only lose a use.  It is skipped when the word
+ * would not change, to leave its cache line shared.
  */
 static void
-janus_point_hit(int buf_id)
+janus_point_hit(BufferDesc *buf)
 {
-	uint64		word = pg_atomic_read_u64(&janus_word[buf_id]);
-	uint64		count = pg_atomic_read_u64(&janus_first->count);
+	uint64		word = pg_atomic_read_u64(&janus_word[buf->buf_id]);
+	uint64		count = pg_atomic_read_u64(&janus->loads);
+	const uint64 burst = Max(JANUS_BURST, NBuffers / JANUS_BURST_DIV);
 	int			uses;
 	uint64		reused;
 
+	if (word != 0 && count + 1 >= JANUS_WORD_NUMBER(word) + burst)
+		janus_came_back(janus_table_slot(buf->tag.relNumber),
+						janus_class(word, janus_is_dirty(buf->buf_id)),
+						count + 1 - JANUS_WORD_NUMBER(word));
 	if (word == 0)
+	{
+		/* a private ring brought it */
 		uses = 0;
+		janus_map_set(&buf->tag, true);
+	}
 	else if (!JANUS_IS_REUSED(word))
 	{
-		if (count < JANUS_WORD_NUMBER(word) + PBM_JANUS_BURST)
+		if (count < JANUS_WORD_NUMBER(word) + burst)
 			return;
 		uses = 1;
 	}
 	else
 	{
 		uses = JANUS_WORD_USES(word);
+		if (uses > 0 && count + 1 < JANUS_WORD_NUMBER(word) + burst)
+			return;
 		if (uses == 0 ||
 			(uses < JANUS_MAX_USES &&
-			 count + 1 >= JANUS_WORD_NUMBER(word) + PBM_JANUS_BURST))
+			 count + 1 >= JANUS_WORD_NUMBER(word) + burst))
 			uses++;
 	}
 
-	reused = JANUS_WORD_REUSED(count + 1, uses);
+	reused = janus_zone(&buf->tag) | JANUS_WORD_REUSED(count + 1, uses);
 	if (word != reused)
-		pg_atomic_write_u64(&janus_word[buf_id], reused);
+		pg_atomic_write_u64(&janus_word[buf->buf_id], reused);
 }
 
 /*
@@ -329,11 +1045,12 @@ pbm_janus_on_hit(BufferDesc *buf)
 {
 	PbmBufferMeta *meta;
 	PbmBlockGroup *group;
+	uint64		zone;
 	bool		demoted = false;
 
 	if (!pbm_janus_is_s(buf->buf_id))
 	{
-		janus_point_hit(buf->buf_id);
+		janus_point_hit(buf);
 		return;
 	}
 
@@ -343,12 +1060,13 @@ pbm_janus_on_hit(BufferDesc *buf)
 		pg_atomic_read_u32(&group->nscans) != 0)
 		return;
 
+	zone = janus_zone(&buf->tag);
 	SpinLockAcquire(&meta->slock);
 	if (pbm_janus_is_s(buf->buf_id))
 	{
 		/* the word first: whoever sees the page in P sees it reused */
-		pg_atomic_write_u64(&janus_word[buf->buf_id],
-							JANUS_WORD_REUSED(pg_atomic_read_u64(&janus_first->count) + 1, 0));
+		pg_atomic_write_u64(&janus_word[buf->buf_id], zone |
+							JANUS_WORD_REUSED(pg_atomic_read_u64(&janus->loads) + 1, 0));
 		pg_write_barrier();
 		pbm_janus_set_s(buf->buf_id, false);
 		demoted = true;
@@ -356,13 +1074,22 @@ pbm_janus_on_hit(BufferDesc *buf)
 	SpinLockRelease(&meta->slock);
 
 	if (demoted)
+	{
+		janus_map_set(&buf->tag, true);
 		pg_atomic_fetch_sub_u32(&pbm->janus_s_count, 1);
+		janus_demoted_push(buf->buf_id);
+	}
 }
 
-/* The page leaves the pool (buffer header lock held) */
+/*
+ * The page leaves the pool (buffer header lock held, so no calendar lock: the
+ * caller calls pbm_janus_forget() afterwards)
+ */
 void
 pbm_janus_on_remove(BufferDesc *buf)
 {
+	if (pg_atomic_read_u64(&janus_word[buf->buf_id]) != 0)
+		janus_map_set(&buf->tag, false);
 	pg_atomic_write_u64(&janus_word[buf->buf_id], 0);
 
 	if (pbm_janus_is_s(buf->buf_id))
@@ -382,91 +1109,47 @@ janus_ghost_fingerprint(const BufferTag *tag)
 	return ((uint64) (fp & 0xFFFFFFF0) << 32) | JANUS_GHOST_SET;
 }
 
-/* Class of uses of a reused page: 0, 1, 2 to 3, 4 or more */
-static inline int
-janus_class(uint64 word)
-{
-	int			uses = JANUS_WORD_USES(word);
-
-	return uses < 2 ? uses : uses < 4 ? 2 : 3;
-}
-
-static inline pg_atomic_uint32 *
-janus_weight(RelFileNumber relNumber, int class)
-{
-	return &janus_weights->weight[murmurhash32(relNumber) %
-								  PBM_JANUS_WEIGHT_SLOTS][class];
-}
-
-/* Move a weight by 'delta' units, within its limits */
-static void
-janus_adjust_weight(pg_atomic_uint32 *weight, int32 delta)
-{
-	const int32 limit = PBM_JANUS_WEIGHT_LIMIT * JANUS_UNIT;
-	uint32		old = pg_atomic_read_u32(weight);
-	uint32		new;
-
-	do
-	{
-		new = (uint32) Max(-limit, Min(limit, (int32) old + delta));
-	} while (new != old &&
-			 !pg_atomic_compare_exchange_u32(weight, &old, new));
-}
-
-/* log2(x) in units of 2^-20, x > 0; linear between powers of 2 (error < 0.09) */
-static inline int64
-janus_log2(uint64 x)
-{
-	int			e = pg_leftmost_one_pos64(x);
-	uint64		fraction = e <= JANUS_UNIT_SHIFT ?
-		x << (JANUS_UNIT_SHIFT - e) : x >> (e - JANUS_UNIT_SHIFT);
-
-	return ((int64) e << JANUS_UNIT_SHIFT) +
-		(int64) (fraction & (JANUS_UNIT - 1));
-}
-
-/*
- * Score of a reused page of P when 'count' pages were admitted: the highest one
- * goes first.  The word can be newer than the count: the age is at least 1.
- */
-static inline int64
-janus_score(uint64 word, RelFileNumber relNumber, uint64 count)
-{
-	int64		age = (int64) (count + 1 - JANUS_WORD_NUMBER(word));
-
-	return janus_log2((uint64) Max(age, 1)) +
-		(int32) pg_atomic_read_u32(janus_weight(relNumber, janus_class(word)));
-}
-
 /*
  * The page is being evicted by the replacement policy (header lock held).  The
  * word is read here, before pbm_on_evict() clears it: see
- * InvalidateVictimBuffer().
+ * InvalidateVictimBuffer().  'was_dirty': whether the victim had to be written.
+ * A page of P is remembered beside its ghost; one remembered there before, and
+ * not asked for since, is forgotten: it teaches that it was not used.
  */
 void
-pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode)
+pbm_janus_on_victim(BufferDesc *buf, uint32 hashcode, bool was_dirty)
 {
 	int			region = pbm_janus_is_s(buf->buf_id) ? 1 : 0;
-	uint64		word = pg_atomic_read_u64(&janus_word[buf->buf_id]);
-	uint64		left = 0;
 	uint32		stamp;
 
-	if (region == 0 && JANUS_IS_REUSED(word))
+	if (region == 0)
 	{
-		int			class = janus_class(word);
-		uint32		rate = pg_atomic_read_u32(&janus_weights->rate);
+		uint64		word = pg_atomic_read_u64(&janus_word[buf->buf_id]);
+		uint64		life = 0;
+		uint64		old;
 
-		left = JANUS_GHOST_REUSED | (uint64) class << JANUS_GHOST_CLASS_SHIFT;
-		janus_adjust_weight(janus_weight(buf->tag.relNumber, class),
-							(int32) (rate >> PBM_JANUS_WEIGHT_STEP_SHIFT));
-		pg_atomic_fetch_sub_u32(&janus_weights->rate,
-								rate >> PBM_JANUS_RATE_SHIFT);
+		if (word != 0)
+			life = JANUS_LIFE_KNOWN |
+				JANUS_LIFE(JANUS_WORD_NUMBER(word),
+						   janus_table_slot(buf->tag.relNumber),
+						   janus_class(word, was_dirty),
+						   JANUS_WORD_USES(word));
+		old = pg_atomic_exchange_u64(&janus_lives[hashcode % NBuffers], life);
+		if (old & JANUS_LIFE_KNOWN)
+		{
+			int			slot = JANUS_LIFE_SLOT(old);
+			uint32		loads = (uint32) pg_atomic_read_u64(&janus->loads) -
+				JANUS_LIFE_NUMBER(old);
+
+			janus_count_one(&janus_curve(slot, JANUS_LIFE_CLASS(old))->lost[janus_age(loads)]);
+			pg_atomic_fetch_add_u32(&janus->news[slot], 1);
+		}
 	}
 
 	stamp = (uint32) pg_atomic_fetch_add_u64(&pbm->janus_evict_count[region], 1);
 	pg_atomic_write_u64(&janus_ghost[(int64) region * NBuffers +
 									 hashcode % NBuffers],
-						janus_ghost_fingerprint(&buf->tag) | left | stamp);
+						janus_ghost_fingerprint(&buf->tag) | stamp);
 }
 
 /* Move the target of S by 'delta' sixteenths of a buffer, within 1% and 99% */
@@ -491,11 +1174,12 @@ janus_adjust_target(int64 delta)
  * neither grants nor cancels it).  S grows only for a page that would have fit
  * in the pool with the present pages of S.  A page read into the ring of a bulk
  * read does not enter P, so its ghost of P stays; its ghost of S counts: it is
- * how the last of the scans that share a page says that S was too small.  A page
- * that left P reused and comes back early lowers the weight of its class.
+ * how the last of the scans that share a page says that S was too small.  A
+ * page that comes back to P teaches at which age, and *p_uses is what it keeps
+ * of its uses.
  */
 static bool
-janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
+janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring, int *p_uses)
 {
 	uint64		fp = janus_ghost_fingerprint(tag);
 	bool		p_return = false;
@@ -509,6 +1193,24 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 
 		if ((entry & JANUS_GHOST_TAG_MASK) != fp)
 			continue;
+		if (region == 0)
+		{
+			pg_atomic_uint64 *lives = &janus_lives[hashcode % NBuffers];
+			uint64		life = pg_atomic_read_u64(lives);
+
+			/* only the one who takes it counts it */
+			if ((life & JANUS_LIFE_KNOWN) != 0 &&
+				pg_atomic_compare_exchange_u64(lives, &life,
+											   life & ~JANUS_LIFE_KNOWN))
+			{
+				uint32		loads = (uint32) pg_atomic_read_u64(&janus->loads) +
+					1 - JANUS_LIFE_NUMBER(life);
+
+				janus_came_back(JANUS_LIFE_SLOT(life), JANUS_LIFE_CLASS(life),
+								loads);
+				*p_uses = JANUS_LIFE_USES(life) / 2 + 1;
+			}
+		}
 		age = (uint32) pg_atomic_read_u64(&pbm->janus_evict_count[region]) -
 			(uint32) entry;
 		/* only the one who empties the entry counts the hit */
@@ -520,16 +1222,6 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 		{
 			p_return = true;
 			janus_adjust_target(-16);
-			if ((entry & JANUS_GHOST_REUSED) != 0 &&
-				age <= (uint32) (NBuffers / PBM_JANUS_EARLY_DIV))
-			{
-				int			class = (entry >> JANUS_GHOST_CLASS_SHIFT) & 3;
-
-				janus_adjust_weight(janus_weight(tag->relNumber, class),
-									-(JANUS_UNIT >> PBM_JANUS_WEIGHT_STEP_SHIFT));
-				pg_atomic_fetch_add_u32(&janus_weights->rate,
-										JANUS_UNIT >> PBM_JANUS_RATE_SHIFT);
-			}
 		}
 		else if ((uint64) pg_atomic_read_u32(&pbm->janus_s_count) + age <=
 				 (uint64) NBuffers)
@@ -538,250 +1230,285 @@ janus_on_miss(const BufferTag *tag, uint32 hashcode, bool ring)
 	return p_return;
 }
 
-/*
- * The page admitted to P K admissions ago, pinned (not tracked) if it is still
- * there, valid, clean, not in I/O, unpinned, in P, seen once and with a
- * usage_count of 0 or 1; NULL otherwise.  The ring only gives a hint: the word
- * of the buffer, checked under its header lock, says both whether the buffer
- * still holds that page and whether it was seen once.  Nothing is changed when
- * the page is refused.
+/*-------------------------------------------------------------------------
+ * Victims
+ *-------------------------------------------------------------------------
  */
-static BufferDesc *
-janus_first_visit(uint64 *buf_state)
-{
-	uint32		k = JANUS_FIRST_K;
-	uint64		total = pg_atomic_read_u64(&janus_first->count);
-	uint32		id;
-	BufferDesc *buf;
-	uint64		state;
-	uint64		old_state;
-	bool		ok;
-
-	if (total < k)
-		return NULL;
-	id = pg_atomic_read_u32(&janus_first->ids[total % k]);
-	if (id == 0 || id > (uint32) NBuffers)
-		return NULL;
-	buf = GetBufferDescriptor(id - 1);
-
-	state = LockBufHdr(buf);
-	ok = BUF_STATE_GET_REFCOUNT(state) == 0 &&
-		(state & (BM_TAG_VALID | BM_VALID)) == (BM_TAG_VALID | BM_VALID) &&
-		(state & (BM_DIRTY | BM_IO_IN_PROGRESS)) == 0 &&
-		BUF_STATE_GET_USAGECOUNT(state) <= 1 &&
-		!pbm_janus_is_s(buf->buf_id) &&
-		pg_atomic_read_u64(&janus_word[buf->buf_id]) == JANUS_WORD_ONCE(total - k + 1);
-	if (!ok)
-	{
-		UnlockBufHdr(buf);
-		return NULL;
-	}
-
-	/* pin it, as pbm_try_pin() does */
-	old_state = UnlockBufHdrExt(buf, state, 0, 0, 1);
-	*buf_state = (old_state & ~BM_LOCKED) + BUF_REFCOUNT_ONE;
-	return buf;
-}
 
 /*
- * Victim of the point region, pinned but not tracked, or NULL when a whole
- * turn of the hand finds no candidate: the page admitted K admissions ago, then
- * the clock hand.  The hand stops at the first page seen once (or empty buffer)
- * with usage_count 0.  Of the reused pages with usage_count 0 only the one with
- * the highest score is kept (the first one, if equal); it goes when
- * PBM_JANUS_WINDOW of them were found, or after 64 * PBM_JANUS_WINDOW positions.
+ * Pin the buffer if it holds a valid page and nobody holds it, in one atomic
+ * step (not tracked: the caller of pbm_get_victim() does it).
  */
-BufferDesc *
-pbm_janus_get_point(uint64 *buf_state)
+static bool
+janus_pin(BufferDesc *buf, uint64 *buf_state)
 {
-	BufferDesc *best = NULL;
-	BufferTag	best_tag;
-	int64		best_score = 0;
-	uint64		count;
-	int			nreused = 0;	/* reused pages found since the last restart */
-	int			npos = 0;		/* positions since the last restart */
-	int			trycounter = NBuffers;
-	BufferDesc *buf;
-
-	buf = janus_first_visit(buf_state);
-	if (buf != NULL)
-		return buf;
-	count = pg_atomic_read_u64(&janus_first->count);
+	uint64		old_state = pg_atomic_read_u64(&buf->state);
 
 	for (;;)
 	{
-		uint32		id = StrategyClockTick();
-		bool		stop = false;
+		uint64		state = old_state;
 
-		buf = GetBufferDescriptor(id);
-		npos++;
-
-		if (pbm_janus_is_s(id))
-			stop = (--trycounter <= 0);
-		else
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
+			(state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID))
+			return false;
+		if (unlikely(state & BM_LOCKED))
 		{
-			uint64		old_state = pg_atomic_read_u64(&buf->state);
+			old_state = WaitBufHdrUnlocked(buf);
+			continue;
+		}
+		state += BUF_REFCOUNT_ONE;
+		if (pg_atomic_compare_exchange_u64(&buf->state, &old_state, state))
+		{
+			*buf_state = state;
+			return true;
+		}
+	}
+}
 
-			/* the same steps as the clock sweep of StrategyGetBuffer() */
-			for (;;)
+/*
+ * A page on no day, met by the checks: with usage_count 0 it goes (pinned),
+ * otherwise it gets one less, as under the clock hand.
+ */
+static bool
+janus_take_dayless(BufferDesc *buf, uint64 *buf_state)
+{
+	uint64		old_state = pg_atomic_read_u64(&buf->state);
+
+	for (;;)
+	{
+		uint64		state = old_state;
+
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
+			(state & (BM_TAG_VALID | BM_VALID)) != (BM_TAG_VALID | BM_VALID))
+			return false;
+		if (unlikely(state & BM_LOCKED))
+		{
+			old_state = WaitBufHdrUnlocked(buf);
+			continue;
+		}
+		if (BUF_STATE_GET_USAGECOUNT(state) == 0)
+		{
+			state += BUF_REFCOUNT_ONE;
+			if (pg_atomic_compare_exchange_u64(&buf->state, &old_state, state))
 			{
-				uint64		state = old_state;
-				uint64		word;
-				BufferTag	tag;
-				int64		score;
-
-				if (BUF_STATE_GET_REFCOUNT(state) != 0)
-				{
-					stop = (--trycounter <= 0);
-					break;
-				}
-				if (unlikely(state & BM_LOCKED))
-				{
-					old_state = WaitBufHdrUnlocked(buf);
-					continue;
-				}
-				if (BUF_STATE_GET_USAGECOUNT(state) != 0)
-				{
-					state -= BUF_USAGECOUNT_ONE;
-					if (pg_atomic_compare_exchange_u64(&buf->state, &old_state,
-													   state))
-					{
-						trycounter = NBuffers;
-						break;
-					}
-					continue;
-				}
-
-				word = pg_atomic_read_u64(&janus_word[id]);
-				if (!JANUS_IS_REUSED(word))
-				{
-					/* seen once, or empty: pin it if nothing changed */
-					state += BUF_REFCOUNT_ONE;
-					if (pg_atomic_compare_exchange_u64(&buf->state, &old_state,
-													   state))
-					{
-						*buf_state = state;
-						return buf;
-					}
-					continue;
-				}
-
-				nreused++;
-				/* not pinned: a torn tag only makes pbm_try_pin() fail */
-				tag = buf->tag;
-				score = janus_score(word, tag.relNumber, count);
-				if (best == NULL || score > best_score)
-				{
-					best = buf;
-					best_score = score;
-					best_tag = tag;
-				}
-				stop = (--trycounter <= 0);
-				break;
+				*buf_state = state;
+				return true;
 			}
 		}
-
-		if (best != NULL &&
-			(stop || nreused >= PBM_JANUS_WINDOW || npos >= 64 * PBM_JANUS_WINDOW))
+		else
 		{
-			if (pbm_try_pin(best, &best_tag, buf_state))
-				return best;
-			/* someone else took it: start over */
-			best = NULL;
-			nreused = 0;
-			npos = 0;
+			state -= BUF_USAGECOUNT_ONE;
+			if (pg_atomic_compare_exchange_u64(&buf->state, &old_state, state))
+				return false;
 		}
-		if (stop)
-			return NULL;
 	}
 }
 
-/* Rehearse the hand of the point region from buffer 'start', for one turn */
-void
-pbm_janus_walk_init(PbmJanusWalk *walk, int start)
-{
-	walk->next = start;
-	walk->left = NBuffers;
-	walk->count = pg_atomic_read_u64(&janus_first->count);
-	walk->best = -1;
-	walk->best_score = 0;
-	walk->nreused = 0;
-	walk->npos = 0;
-}
-
 /*
- * The next buffer that the hand of pbm_janus_get_point() would choose, or -1
- * at the end of the turn (a window still open there is left undecided).  The
- * two must follow the same rule and the same limits.  A dirty page of S with
- * usage_count 0 found on the way is also returned, with *in_scan set: it is not
- * a victim of the hand, and the rehearsal goes on as if it was not returned.
- *
- * Nothing is locked, pinned or changed: no usage_count goes down and the hand
- * does not move.  An old value only makes the caller clean the wrong page.
+ * The pages that entered P a given number of loads ago, at five ages, and were
+ * not used since.  A page that just became a bad one is found at once.  The
+ * best of them, -1: none.  Only hints: no lock.
  */
-int
-pbm_janus_next_victim(PbmJanusWalk *walk, bool *in_scan)
+static int
+janus_queues(uint64 total)
 {
-	int			id;
+	static const int parts[] = {256, 64, 16, 4, 1};
+	int			best = -1;
+	int64		best_score = 0;
 
-	*in_scan = false;
-
-	for (;;)
+	for (int i = 0; i < lengthof(parts); i++)
 	{
+		uint32		k = NBuffers / parts[i];
+		uint32		id;
 		uint64		state;
 		uint64		word;
 		int64		score;
 
-		if (walk->best >= 0 &&
-			(walk->nreused >= PBM_JANUS_WINDOW ||
-			 walk->npos >= 64 * PBM_JANUS_WINDOW))
-		{
-			id = walk->best;
-			break;
-		}
-
-		if (walk->left <= 0)
-			return -1;
-		walk->left--;
-		walk->npos++;
-		id = walk->next;
-		if (++walk->next >= NBuffers)
-			walk->next = 0;
-
+		if (k == 0 || total < k)
+			continue;
+		id = pg_atomic_read_u32(&janus_first_ids[(total - k) % NBuffers]);
+		if (id == 0 || id > (uint32) NBuffers)
+			continue;
+		id--;
 		state = pg_atomic_read_u64(&GetBufferDescriptor(id)->state);
-		if (BUF_STATE_GET_REFCOUNT(state) != 0 ||
-			BUF_STATE_GET_USAGECOUNT(state) != 0)
-			continue;
-
-		if (pbm_janus_is_s(id))
-		{
-			if (state & BM_DIRTY)
-			{
-				*in_scan = true;
-				return id;
-			}
-			continue;
-		}
-
 		word = pg_atomic_read_u64(&janus_word[id]);
-		if (!JANUS_IS_REUSED(word))
-			break;				/* seen once, or empty */
-
-		walk->nreused++;
-		score = janus_score(word, GetBufferDescriptor(id)->tag.relNumber,
-							walk->count);
-		if (walk->best < 0 || score > walk->best_score)
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 || !(state & BM_VALID) ||
+			pbm_janus_is_s(id) || JANUS_WORD_NUMBER(word) != total - k + 1)
+			continue;
+		score = janus_score(id, word, total);
+		if (best < 0 || score > best_score)
 		{
-			walk->best = id;
-			walk->best_score = score;
+			best = id;
+			best_score = score;
 		}
 	}
+	return best;
+}
 
-	/* a victim: the hand starts over at the next position */
-	walk->best = -1;
-	walk->nreused = 0;
-	walk->npos = 0;
-	return id;
+/*
+ * A victim of the calendar, pinned, or NULL if every page of P is in use or P
+ * is empty (calendar_lock held).  'queued' is what the queues offer, or -1.
+ */
+static BufferDesc *
+janus_calendar_victim(int queued, uint64 *buf_state)
+{
+	const uint64 now = pg_atomic_read_u64(&janus->loads);
+	int64		target;
+	int64		step;
+	int			best = queued;
+	int64		best_score = queued < 0 ? PG_INT64_MIN :
+		janus_score(queued, pg_atomic_read_u64(&janus_word[queued]), now);
+	int			nearly = 0;
+
+	janus_calendar_drain();
+	janus_calendar_advance();
+
+	/* too few pages to choose from: ask less of them; too many: ask more */
+	target = (NBuffers - (int64) pg_atomic_read_u32(&pbm->janus_s_count)) / JANUS_DUE_DIV;
+	if (target > JANUS_DUE)
+		target = JANUS_DUE;
+	step = (janus->due - target) * JANUS_LEVEL_STEP;
+	janus->level += Max(-JANUS_LEVEL_STEP_MAX, Min(JANUS_LEVEL_STEP_MAX, step));
+
+	/*
+	 * The level and the curves change, so some page may be due before its day.
+	 * A page of a private ring, on no day, is found here too.
+	 */
+	for (int i = 0; i < JANUS_CHECKS; i++)
+	{
+		int			id;
+
+		janus->check = (janus->check + 1) % NBuffers;
+		id = janus->check;
+		if (janus_day_of(id) >= 0)
+		{
+			if (pg_atomic_read_u64(&janus_word[id]) == 0)
+				janus_calendar_unlink(id);	/* it left the pool */
+			else
+			{
+				uint64		load = janus_leaves_at(id);
+
+				janus_calendar_unlink(id);
+				janus_calendar_put(id, load);
+			}
+		}
+		else if (!pbm_janus_is_s(id) &&
+				 janus_take_dayless(GetBufferDescriptor(id), buf_state))
+			return GetBufferDescriptor(id);
+	}
+
+	for (int i = 0; i < JANUS_DUE_MAX && janus->due > 0; i++)
+	{
+		int			id;
+		uint64		word;
+		uint64		load;
+
+		while (janus->count[janus->oldest % JANUS_DAYS] == 0)
+			janus->oldest++;
+		id = janus->first[janus->oldest % JANUS_DAYS];
+		word = pg_atomic_read_u64(&janus_word[id]);
+		if (word == 0)
+		{
+			janus_calendar_unlink(id);	/* it left the pool */
+			continue;
+		}
+		load = janus_leaves_at(id);
+		if (load <= now &&
+			BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&GetBufferDescriptor(id)->state)) == 0)
+		{
+			int			chosen = best >= 0 &&
+				best_score >= janus_score(id, word, now) ? best : id;
+
+			if (janus_pin(GetBufferDescriptor(chosen), buf_state))
+				return GetBufferDescriptor(chosen);
+			if (chosen == best)
+			{
+				best = -1;		/* just taken: look at this day again */
+				best_score = PG_INT64_MIN;
+				continue;
+			}
+		}
+		janus_calendar_unlink(id);
+		janus_calendar_put(id, load > now ? load : now + janus->day_loads);
+	}
+
+	/* no day has come: the best of the first pages to come */
+	for (uint64 day = janus->today + 1;
+		 day < janus->today + JANUS_DAYS_AHEAD && nearly < JANUS_EARLY_MAX; day++)
+		for (int32 id = janus->first[day % JANUS_DAYS];
+			 id >= 0 && nearly < JANUS_EARLY_MAX; id = janus_link[id].next)
+		{
+			uint64		word = pg_atomic_read_u64(&janus_word[id]);
+			int64		score;
+
+			if (word == 0 ||
+				BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&GetBufferDescriptor(id)->state)) != 0)
+				continue;
+			nearly++;
+			score = janus_score(id, word, now);
+			if (score > best_score)
+			{
+				best = id;
+				best_score = score;
+			}
+		}
+	if (best >= 0 && janus_pin(GetBufferDescriptor(best), buf_state))
+		return GetBufferDescriptor(best);
+	return NULL;
+}
+
+/* Victim of the point region, pinned but not tracked, or NULL if there is none */
+BufferDesc *
+pbm_janus_get_point(uint64 *buf_state)
+{
+	BufferDesc *buf;
+	int			queued;
+
+	queued = janus_queues(pg_atomic_read_u64(&janus->loads));
+
+	LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
+	buf = janus_calendar_victim(queued, buf_state);
+	LWLockRelease(&pbm->calendar_lock);
+
+	if (buf == NULL)
+		janus_adjust_target(-16);	/* nothing to give up here: S is too large */
+	return buf;
+}
+
+/*
+ * For the background writer: the dirty pages among the next ones of the
+ * calendar.  Fills 'ids' with up to 'max_ids' buffers and returns how many;
+ * stops after 'max_victims' pages that could be evicted, clean ones included,
+ * whose number goes to *nvictims.  Nothing is changed.
+ */
+int
+pbm_janus_clean_list(int *ids, int max_ids, int max_victims, int *nvictims)
+{
+	int			n = 0;
+	int			victims = 0;
+	int			looked = 0;
+
+	LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
+	for (uint64 day = janus->oldest;
+		 day < janus->today + JANUS_DAYS_AHEAD && looked < JANUS_CLEAN_LOOK &&
+		 victims < max_victims && n < max_ids; day++)
+		for (int32 id = janus->first[day % JANUS_DAYS];
+			 id >= 0 && looked < JANUS_CLEAN_LOOK &&
+			 victims < max_victims && n < max_ids; id = janus_link[id].next)
+		{
+			uint64		state = pg_atomic_read_u64(&GetBufferDescriptor(id)->state);
+
+			looked++;
+			if (BUF_STATE_GET_REFCOUNT(state) != 0 || !(state & BM_VALID))
+				continue;
+			victims++;
+			if (state & BM_DIRTY)
+				ids[n++] = id;
+		}
+	LWLockRelease(&pbm->calendar_lock);
+
+	*nvictims = victims;
+	return n;
 }
 
 /*
@@ -837,28 +1564,30 @@ pbm_janus_get_any(uint64 *buf_state)
 	}
 }
 
-/* What the weights learned, for the LOG of a checkpoint */
+/* Buffers of the scan region */
+uint32
+pbm_janus_s_pages(void)
+{
+	return pg_atomic_read_u32(&pbm->janus_s_count);
+}
+
+/* The state of the calendar, for the LOG of a checkpoint */
 void
 pbm_janus_log_state(void)
 {
-	const int32 limit = PBM_JANUS_WEIGHT_LIMIT * JANUS_UNIT;
-	int			above = 0;
-	int			below = 0;
-	int			at_limit = 0;
+	int64		due;
+	int64		level;
+	int64		pages = 0;
 
-	for (int i = 0; i < PBM_JANUS_WEIGHT_SLOTS; i++)
-		for (int c = 0; c < JANUS_CLASSES; c++)
-		{
-			int32		w = (int32) pg_atomic_read_u32(&janus_weights->weight[i][c]);
-
-			above += w > JANUS_UNIT / 2;
-			below += w < -JANUS_UNIT / 2;
-			at_limit += w == limit || w == -limit;
-		}
+	LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
+	due = janus->due;
+	level = janus->level;
+	for (int i = 0; i < JANUS_DAYS; i++)
+		pages += janus->count[i];
+	LWLockRelease(&pbm->calendar_lock);
 
 	ereport(LOG,
-			(errmsg_internal("JANUS: early return rate = %.4f, of %d weights %d above +0.5, %d below -0.5, %d at the limit",
-							 (double) pg_atomic_read_u32(&janus_weights->rate) / JANUS_UNIT,
-							 PBM_JANUS_WEIGHT_SLOTS * JANUS_CLASSES,
-							 above, below, at_limit)));
+			(errmsg_internal("JANUS: %lld pages on the calendar, %lld due, level %.4f",
+							 (long long) pages, (long long) due,
+							 (double) level / JANUS_UNIT)));
 }

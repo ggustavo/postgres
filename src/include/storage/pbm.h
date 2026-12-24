@@ -55,6 +55,7 @@ typedef struct PbmLoad
 	bool		to_scan;		/* goes to the scan region of JANUS */
 	bool		private_ring;	/* stays in the buffer ring of its strategy */
 	bool		p_return;		/* evicted from the point region not long ago */
+	int			p_uses;			/* uses a page that returns to P keeps */
 } PbmLoad;
 
 extern void pbm_on_new_buffer(struct BufferDesc *buf, const PbmLoad *load);
@@ -74,17 +75,20 @@ extern struct BufferDesc *pbm_get_victim(uint64 *buf_state);
 
 /*
  * JANUS (pbm_janus.c): the buffer pool is split in a scan region (S), handled
- * by the PBM-G rule, and a point region (P), handled by a CLOCK that prefers
- * the pages seen once.
+ * by the PBM-G rule, and a point region (P), handled by a calendar of the load
+ * at which each page should leave.
  * janus_is_s[buf_id] != 0 marks the pages of S (pbm_janus_is_s()).
  *
  * pbm_janus_on_hit: a shared buffer was found in the pool (pin held).
  * pbm_janus_before_load: a page is about to be read (BufferAlloc, no lock
  * held); fills 'load'.  io_context is the IOContext of the read.
  * pbm_janus_on_victim: a page is evicted (InvalidateVictimBuffer, header lock).
- * pbm_janus_walk_init, pbm_janus_next_victim: the next victims of the point
- * region, for BgBufferSync(); they change nothing but the PbmJanusWalk.
- * pbm_janus_log_state: one LOG line with the learned weights (checkpoint).
+ * pbm_janus_forget: after pbm_on_evict(), once the header lock is released.
+ * pbm_janus_clean_list: the dirty pages among the next of the calendar, for
+ * BgBufferSync(); it changes nothing.
+ * pbm_janus_s_pages: how many buffers the scan region has.
+ * pbm_janus_log_state: one LOG line with the state of the calendar
+ * (checkpoint).
  */
 extern PGDLLIMPORT pg_atomic_uint32 *janus_is_s;
 
@@ -104,23 +108,13 @@ pbm_janus_set_s(int buf_id, bool is_s)
 extern void pbm_janus_on_hit(struct BufferDesc *buf);
 extern void pbm_janus_before_load(PbmLoad *load, const struct buftag *tag,
 								  uint32 hashcode, int io_context);
-extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode);
+extern void pbm_janus_on_victim(struct BufferDesc *buf, uint32 hashcode,
+								bool was_dirty);
+extern void pbm_janus_forget(struct BufferDesc *buf);
+extern int	pbm_janus_clean_list(int *ids, int max_ids, int max_victims,
+								 int *nvictims);
+extern uint32 pbm_janus_s_pages(void);
 extern void pbm_janus_log_state(void);
-
-/* Rehearsal of the hand of the point region */
-typedef struct PbmJanusWalk
-{
-	int			next;			/* next buffer to look at */
-	int			left;			/* positions left in the turn */
-	uint64		count;			/* admissions to P at the start */
-	int			best;			/* reused page of highest score, -1 = none */
-	int64		best_score;
-	int			nreused;		/* reused pages and positions since the last */
-	int			npos;			/* victim */
-} PbmJanusWalk;
-
-extern void pbm_janus_walk_init(PbmJanusWalk *walk, int start);
-extern int	pbm_janus_next_victim(PbmJanusWalk *walk, bool *in_scan);
 
 /*
  * Scans.  The shared state lives in the PBM scan map; the scan descriptor of
