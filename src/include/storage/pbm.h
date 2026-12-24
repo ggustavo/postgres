@@ -115,6 +115,7 @@ extern int	pbm_janus_clean_list(int *ids, int max_ids, int max_victims,
 								 int *nvictims);
 extern uint32 pbm_janus_s_pages(void);
 extern void pbm_janus_log_state(void);
+extern void pbm_janus_check(void); /* debug/janus only */
 
 /*
  * Scans.  The shared state lives in the PBM scan map; the scan descriptor of

@@ -4380,6 +4380,7 @@ CheckPointBuffers(int flags)
 	BufferSync(flags);
 	if (log_checkpoints)
 		pbm_janus_log_state();
+	pbm_janus_check();
 }
 
 /*

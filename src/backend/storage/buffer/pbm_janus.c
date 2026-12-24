@@ -133,6 +133,19 @@ static pg_atomic_uint64 *janus_ghost = NULL;
 /* State of the page of each buffer in P (see the top of the file) */
 static pg_atomic_uint64 *janus_word = NULL;
 
+/*
+ * debug/janus only, never measured: which buffers hold a page that a private
+ * ring brought (it may have no day), and how often the concurrent paths ran.
+ */
+static pg_atomic_uint32 *janus_debug_ring = NULL;
+static pg_atomic_uint64 *janus_debug_count = NULL;
+enum
+{
+	JD_FORGET, JD_DEMOTED, JD_CLEAN_LIST, JD_VICTIM, JD_NO_VICTIM, JD_GET_ANY,
+	JD_COUNTS
+};
+#define JANUS_COUNT(n) pg_atomic_fetch_add_u64(&janus_debug_count[n], 1)
+
 #define JANUS_MAX_USES			31
 #define JANUS_WORD_SHIFT		6
 #define JANUS_WORD_ZONE_SHIFT	48
@@ -298,6 +311,12 @@ pbm_janus_shmem_request(void)
 					   .size = mul_size(sizeof(pg_atomic_uint64), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
 					   .ptr = (void **) &janus_word);
+	ShmemRequestStruct(.name = "JANUS debug rings",
+					   .size = NBuffers * sizeof(pg_atomic_uint32),
+					   .ptr = (void **) &janus_debug_ring);
+	ShmemRequestStruct(.name = "JANUS debug counts",
+					   .size = JD_COUNTS * sizeof(pg_atomic_uint64),
+					   .ptr = (void **) &janus_debug_count);
 	ShmemRequestStruct(.name = "PBM JANUS Calendar",
 					   .size = mul_size(sizeof(JanusLink), NBuffers),
 					   .alignment = PG_CACHE_LINE_SIZE,
@@ -363,6 +382,8 @@ pbm_janus_shmem_init(void)
 		pg_atomic_init_u32(&janus->last_block[i], 0);
 	}
 	SpinLockInit(&janus->demoted_lock);
+	for (int i = 0; i < JD_COUNTS; i++)
+		pg_atomic_init_u64(&janus_debug_count[i], 0);
 	pg_atomic_init_u32(&janus->ndemoted, 0);
 
 	for (int i = 0; i < NBuffers; i++)
@@ -372,6 +393,7 @@ pbm_janus_shmem_init(void)
 		pg_atomic_init_u32(&janus_link[i].day, (uint32) -1);
 		pg_atomic_init_u64(&janus_lives[i], 0);
 		pg_atomic_init_u32(&janus_first_ids[i], 0);
+		pg_atomic_init_u32(&janus_debug_ring[i], 0);
 	}
 	for (int64 i = 0; i < (int64) JANUS_TABLES * JANUS_TABLE_AGES; i++)
 		for (int age = 0; age < JANUS_AGES; age++)
@@ -872,6 +894,7 @@ janus_calendar_drain(void)
 static void
 janus_demoted_push(int buf_id)
 {
+	JANUS_COUNT(JD_DEMOTED);
 	SpinLockAcquire(&janus->demoted_lock);
 	if (!janus_demoted_queued[buf_id])
 	{
@@ -897,6 +920,7 @@ pbm_janus_forget(BufferDesc *buf)
 
 	if (janus_day_of(id) < 0)
 		return;
+	JANUS_COUNT(JD_FORGET);
 	LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
 	janus_calendar_drain();
 	if (pg_atomic_read_u64(&janus_word[id]) == 0)
@@ -955,6 +979,8 @@ pbm_janus_on_load(BufferDesc *buf, const PbmLoad *load)
 	pg_atomic_uint64 *word = &janus_word[buf->buf_id];
 
 	Assert(!pbm_janus_is_s(buf->buf_id));
+	pg_atomic_write_u32(&janus_debug_ring[buf->buf_id],
+						load != NULL && load->private_ring);
 
 	if (load != NULL && load->private_ring)
 		pg_atomic_write_u64(word, 0);
@@ -1470,6 +1496,7 @@ pbm_janus_get_point(uint64 *buf_state)
 	buf = janus_calendar_victim(queued, buf_state);
 	LWLockRelease(&pbm->calendar_lock);
 
+	JANUS_COUNT(buf == NULL ? JD_NO_VICTIM : JD_VICTIM);
 	if (buf == NULL)
 		janus_adjust_target(-16);	/* nothing to give up here: S is too large */
 	return buf;
@@ -1507,6 +1534,7 @@ pbm_janus_clean_list(int *ids, int max_ids, int max_victims, int *nvictims)
 		}
 	LWLockRelease(&pbm->calendar_lock);
 
+	JANUS_COUNT(JD_CLEAN_LIST);
 	*nvictims = victims;
 	return n;
 }
@@ -1520,6 +1548,7 @@ pbm_janus_get_any(uint64 *buf_state)
 {
 	int			trycounter = NBuffers;
 
+	JANUS_COUNT(JD_GET_ANY);
 	for (;;)
 	{
 		BufferDesc *buf = GetBufferDescriptor(StrategyClockTick());
@@ -1590,4 +1619,94 @@ pbm_janus_log_state(void)
 			(errmsg_internal("JANUS: %lld pages on the calendar, %lld due, level %.4f",
 							 (long long) pages, (long long) due,
 							 (double) level / JANUS_UNIT)));
+}
+
+/*
+ * debug/janus only: is every page of P on the calendar exactly once, and no
+ * other buffer?  Meaningful only with the server quiet: a CHECKPOINT after the
+ * clients stopped.
+ */
+void
+pbm_janus_check(void)
+{
+	uint8	   *seen = palloc0(NBuffers);
+	int			on_calendar = 0, twice = 0, broken = 0, empty = 0, in_s = 0,
+				no_word = 0, lost = 0, ring = 0, p_pages = 0, s_pages = 0;
+	int			s_count_off = 0;	/* not atomic with the S bits */
+	int64		due = 0;
+
+	LWLockAcquire(&pbm->calendar_lock, LW_EXCLUSIVE);
+	janus_calendar_drain();
+	for (int place = 0; place < JANUS_DAYS; place++)
+	{
+		int32		prev = -1;
+		int			n = 0;
+
+		for (int32 id = janus->first[place]; id >= 0 && n <= NBuffers;
+			 id = janus_link[id].next)
+		{
+			if (seen[id]++)
+				twice++;
+			if (janus_day_of(id) != place || janus_link[id].prev != prev)
+				broken++;
+			prev = id;
+			n++;
+		}
+		if (n != janus->count[place] || janus->last[place] != prev)
+			broken++;
+		on_calendar += n;
+		if (((uint64) place - janus->oldest) % JANUS_DAYS <=
+			janus->today - janus->oldest)
+			due += n;
+	}
+	if (due != janus->due)
+		broken++;
+
+	for (int id = 0; id < NBuffers; id++)
+	{
+		uint64		state = pg_atomic_read_u64(&GetBufferDescriptor(id)->state);
+		bool		page = (state & BM_TAG_VALID) != 0;
+		bool		s = pbm_janus_is_s(id);
+
+		if (s)
+			s_pages++;
+		if (page && !s)
+			p_pages++;
+		if (!seen[id] && janus_day_of(id) >= 0)
+			broken++;
+		if (seen[id])
+		{
+			if (!page)
+				empty++;
+			if (s)
+				in_s++;
+			if (pg_atomic_read_u64(&janus_word[id]) == 0)
+				no_word++;
+		}
+		else if (page && !s)
+		{
+			if (pg_atomic_read_u32(&janus_debug_ring[id]))
+				ring++;
+			else
+				lost++;
+		}
+	}
+	if (s_pages != (int) pg_atomic_read_u32(&pbm->janus_s_count))
+		s_count_off = 1;
+	LWLockRelease(&pbm->calendar_lock);
+	pfree(seen);
+
+	ereport(LOG,
+			(errmsg_internal("JANUS check: errors=%d twice=%d empty=%d in_s=%d no_word=%d lost=%d broken=%d s_count_off=%d | p=%d s=%d calendar=%d ring_no_day=%d",
+							 twice + empty + in_s + no_word + lost + broken + s_count_off,
+							 twice, empty, in_s, no_word, lost, broken, s_count_off,
+							 p_pages, s_pages, on_calendar, ring)));
+	ereport(LOG,
+			(errmsg_internal("JANUS counts: victim=%llu no_victim=%llu get_any=%llu forget=%llu demoted=%llu clean_list=%llu",
+							 (unsigned long long) pg_atomic_read_u64(&janus_debug_count[JD_VICTIM]),
+							 (unsigned long long) pg_atomic_read_u64(&janus_debug_count[JD_NO_VICTIM]),
+							 (unsigned long long) pg_atomic_read_u64(&janus_debug_count[JD_GET_ANY]),
+							 (unsigned long long) pg_atomic_read_u64(&janus_debug_count[JD_FORGET]),
+							 (unsigned long long) pg_atomic_read_u64(&janus_debug_count[JD_DEMOTED]),
+							 (unsigned long long) pg_atomic_read_u64(&janus_debug_count[JD_CLEAN_LIST]))));
 }
