@@ -25,8 +25,8 @@
 #include "nodes/primnodes.h"
 #include "storage/bufpage.h"
 #include "storage/dsm.h"
+#include "storage/janus.h"
 #include "storage/lockdefs.h"
-#include "storage/pbm.h"
 #include "storage/read_stream.h"
 #include "storage/shm_toc.h"
 #include "utils/relcache.h"
@@ -98,11 +98,8 @@ typedef struct HeapScanDescData
 	 */
 	ParallelBlockTableScanWorkerData *rs_parallelworkerdata;
 
-	/*
-	 * PBM: registration of this scan (rs_pbm.scan == NULL when not
-	 * registered).
-	 */
-	PbmLocalScan rs_pbm;
+	/* what the replacement policy knows of this scan */
+	JanusLocalScan rs_janus;
 
 	/* Current heap block's corresponding page in the visibility map */
 	Buffer		rs_vmbuffer;
@@ -355,15 +352,13 @@ typedef struct PruneFreezeResult
  */
 
 
-extern void heap_pbm_register_parallel(TableScanDesc sscan, int nworkers);
-extern void heap_pbm_register_seq_rescan(TableScanDesc sscan);
-extern void heap_pbm_unregister_bitmap(TableScanDesc sscan);
-extern void heap_pbm_register_bitmap(TableScanDesc sscan, struct TIDBitmap *tbm,
-									 struct dsa_area *dsa, bool parallel);
 extern TableScanDesc heap_beginscan(Relation relation, Snapshot snapshot,
 									int nkeys, ScanKey key,
 									ParallelTableScanDesc parallel_scan,
 									uint32 flags);
+extern void heap_follow_parallel_scan(TableScanDesc sscan);
+extern void heap_follow_bitmap_scan(TableScanDesc sscan, struct TIDBitmap *tbm,
+									struct dsa_area *dsa, bool parallel);
 extern void heap_setscanlimits(TableScanDesc sscan, BlockNumber startBlk,
 							   BlockNumber numBlks);
 extern void heap_prepare_pagescan(TableScanDesc sscan);

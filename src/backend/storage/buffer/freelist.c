@@ -19,8 +19,7 @@
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
-#include "storage/pbm.h"
-#include "storage/pbm_internal.h"
+#include "storage/janus.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
@@ -168,16 +167,6 @@ ClockSweepTick(void)
 }
 
 /*
- * The clock hand of the JANUS point region: it is the same hand, so that
- * StrategySyncStart() tells the bgwriter where the next victims are.
- */
-uint32
-StrategyClockTick(void)
-{
-	return ClockSweepTick();
-}
-
-/*
  * StrategyGetBuffer
  *
  *	Called by the bufmgr to get the next candidate buffer to use in
@@ -197,6 +186,7 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 {
 	BufferDesc *buf;
 	int			bgwprocno;
+	int			trycounter;
 
 	*from_ring = false;
 
@@ -247,17 +237,97 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	 */
 	pg_atomic_fetch_add_u32(&StrategyControl->numBufferAllocs, 1);
 
-	/*
-	 * PBM/JANUS: choose the victim with the policy (pbm_evict.c).  The
-	 * buffer comes back pinned; track the pin and add it to the ring like the
-	 * clock sweep does.
-	 */
-	buf = pbm_get_victim(buf_state);
-	if (strategy != NULL)
-		AddBufferToRing(strategy, buf);
-	TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+	/* The victim is chosen by the replacement policy, see janus.c */
+	buf = janus_get_victim(buf_state);
+	if (buf != NULL)
+	{
+		if (strategy != NULL)
+			AddBufferToRing(strategy, buf);
+		TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+		return buf;
+	}
 
-	return buf;
+	/*
+	 * All the buffers that it compared are in use: as the last resort, use the
+	 * "clock sweep" algorithm to find a free buffer
+	 */
+	trycounter = NBuffers;
+	for (;;)
+	{
+		uint64		old_buf_state;
+		uint64		local_buf_state;
+
+		buf = GetBufferDescriptor(ClockSweepTick());
+
+		/*
+		 * Check whether the buffer can be used and pin it if so. Do this
+		 * using a CAS loop, to avoid having to lock the buffer header.
+		 */
+		old_buf_state = pg_atomic_read_u64(&buf->state);
+		for (;;)
+		{
+			local_buf_state = old_buf_state;
+
+			/*
+			 * If the buffer is pinned or has a nonzero usage_count, we cannot
+			 * use it; decrement the usage_count (unless pinned) and keep
+			 * scanning.
+			 */
+
+			if (BUF_STATE_GET_REFCOUNT(local_buf_state) != 0)
+			{
+				if (--trycounter == 0)
+				{
+					/*
+					 * We've scanned all the buffers without making any state
+					 * changes, so all the buffers are pinned (or were when we
+					 * looked at them). We could hope that someone will free
+					 * one eventually, but it's probably better to fail than
+					 * to risk getting stuck in an infinite loop.
+					 */
+					elog(ERROR, "no unpinned buffers available");
+				}
+				break;
+			}
+
+			/* See equivalent code in PinBuffer() */
+			if (unlikely(local_buf_state & BM_LOCKED))
+			{
+				old_buf_state = WaitBufHdrUnlocked(buf);
+				continue;
+			}
+
+			if (BUF_STATE_GET_USAGECOUNT(local_buf_state) != 0)
+			{
+				local_buf_state -= BUF_USAGECOUNT_ONE;
+
+				if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
+												   local_buf_state))
+				{
+					trycounter = NBuffers;
+					break;
+				}
+			}
+			else
+			{
+				/* pin the buffer if the CAS succeeds */
+				local_buf_state += BUF_REFCOUNT_ONE;
+
+				if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
+												   local_buf_state))
+				{
+					/* Found a usable buffer */
+					if (strategy != NULL)
+						AddBufferToRing(strategy, buf);
+					*buf_state = local_buf_state;
+
+					TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
+
+					return buf;
+				}
+			}
+		}
+	}
 }
 
 /*
@@ -603,10 +673,12 @@ GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
 		 * since our own previous usage of the ring element would have left it
 		 * there, but it might've been decremented by clock-sweep since then).
 		 * A higher usage_count indicates someone else has touched the buffer,
-		 * so we shouldn't re-use it.
+		 * so we shouldn't re-use it.  Neither if its page competes with the
+		 * others now: the uses of those are not in the usage_count.
 		 */
 		if (BUF_STATE_GET_REFCOUNT(local_buf_state) != 0
-			|| BUF_STATE_GET_USAGECOUNT(local_buf_state) > 1)
+			|| BUF_STATE_GET_USAGECOUNT(local_buf_state) > 1
+			|| janus_competes(bufnum - 1))
 			break;
 
 		/* See equivalent code in PinBuffer() */

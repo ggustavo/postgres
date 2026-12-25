@@ -48,7 +48,6 @@
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "storage/lmgr.h"
-#include "storage/pbm.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
@@ -248,125 +247,6 @@ AssertHasSnapshotForToast(Relation rel)
  *						 heap support routines
  * ----------------------------------------------------------------
  */
-
-/*
- * PBM: unregister the scan if it is registered.  With 'shared_valid' the
- * leader of a parallel scan also clears the registration in the shared
- * descriptor; at the end of the scan the shared memory may be gone already
- * (ExecEndGather detaches it before the scan node ends).
- */
-static void
-heap_pbm_unregister(HeapScanDesc scan, bool shared_valid)
-{
-	if (scan->rs_pbm.scan == NULL)
-		return;
-
-	if (shared_valid && scan->rs_base.rs_parallel != NULL)
-		((ParallelBlockTableScanDesc) scan->rs_base.rs_parallel)->pbm_scan = NULL;
-	pbm_unregister_scan(&scan->rs_pbm);
-}
-
-/*
- * PBM: the leader of a parallel sequential scan registers the scan (called
- * from the executor after the shared descriptor is set up).
- */
-void
-heap_pbm_register_parallel(TableScanDesc sscan, int nworkers)
-{
-	HeapScanDesc scan = (HeapScanDesc) sscan;
-
-	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
-		!(sscan->rs_flags & SO_TYPE_SEQSCAN) || sscan->rs_parallel == NULL)
-		return;
-
-	Assert(scan->rs_pbm.scan == NULL);
-	pbm_register_parallel_seq_scan(sscan->rs_rd,
-								   (ParallelBlockTableScanDesc) sscan->rs_parallel,
-								   nworkers, &scan->rs_pbm);
-}
-
-/*
- * PBM: the executor restarted a (non-parallel) sequential scan: register it
- * again (the rescan unregistered it), as the original does in
- * ExecReScanSeqScan.
- */
-void
-heap_pbm_register_seq_rescan(TableScanDesc sscan)
-{
-	HeapScanDesc scan = (HeapScanDesc) sscan;
-
-	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
-		!(sscan->rs_flags & SO_TYPE_SEQSCAN) || sscan->rs_parallel != NULL)
-		return;
-
-	Assert(scan->rs_pbm.scan == NULL);
-	pbm_register_seq_scan(sscan->rs_rd, scan->rs_startblock, scan->rs_nblocks,
-						  &scan->rs_pbm);
-}
-
-/*
- * PBM: the executor found the end of a bitmap scan: unregister it (original:
- * end of BitmapHeapNext).  Does nothing if the scan is not registered.
- */
-void
-heap_pbm_unregister_bitmap(TableScanDesc sscan)
-{
-	HeapScanDesc scan = (HeapScanDesc) sscan;
-
-	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
-		!(sscan->rs_flags & SO_TYPE_BITMAPSCAN))
-		return;
-
-	heap_pbm_unregister(scan, false);
-}
-
-/*
- * PBM: register a bitmap scan once the bitmap is known (called from the
- * executor; 'dsa' and 'parallel' tell how to iterate the bitmap).
- */
-void
-heap_pbm_register_bitmap(TableScanDesc sscan, struct TIDBitmap *tbm,
-						 struct dsa_area *dsa, bool parallel)
-{
-	HeapScanDesc scan = (HeapScanDesc) sscan;
-
-	if (sscan->rs_rd->rd_rel->relam != HEAP_TABLE_AM_OID ||
-		!(sscan->rs_flags & SO_TYPE_BITMAPSCAN))
-		return;
-
-	/* the previous registration ended at the rescan */
-	Assert(scan->rs_pbm.scan == NULL);
-	pbm_register_bitmap_scan(sscan->rs_rd, tbm, dsa, parallel, &scan->rs_pbm);
-}
-
-/*
- * PBM: this participant of a registered parallel scan moves from block 'prev'
- * to block 'cur' (InvalidBlockNumber at the end).  The first block only
- * starts the participant's progress; later moves are reported when they enter
- * a new block group or jump to another chunk (original
- * PBM_ParallelWorker_ReportSeqScanPosition).
- */
-static inline void
-heap_pbm_report_parallel(HeapScanDesc scan, BlockNumber prev, BlockNumber cur)
-{
-	ParallelBlockTableScanDesc pbscan =
-		(ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
-	ParallelBlockTableScanWorker pw = scan->rs_parallelworkerdata;
-
-	if (pbscan->pbm_scan == NULL)
-		return;
-
-	if (!pw->pbm_inited)
-	{
-		if (cur != InvalidBlockNumber)
-			pbm_parallel_participant_init(&scan->rs_pbm, pbscan, pw, cur);
-		return;
-	}
-
-	if ((prev >> PBM_BLOCK_GROUP_SHIFT) != (pw->pbm_last_reported_pos >> PBM_BLOCK_GROUP_SHIFT) ||
-		cur != prev + 1 || cur == InvalidBlockNumber)
-		pbm_parallel_report_internal(&scan->rs_pbm, pbscan, pw, prev, cur);
-}
 
 /*
  * Streaming read API callback for parallel sequential scans. Returns the next
@@ -637,20 +517,13 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 		pgstat_count_heap_scan(scan->rs_base.rs_rd);
 
 	/*
-	 * PBM: register the sequential scan at its start; the start block is
-	 * known now.  Like the original (table_beginscan and
-	 * table_beginscan_strat), this registers neither the scans of the catalogs
-	 * (table_beginscan_catalog sets SO_TEMP_SNAPSHOT) nor the rescans: those
-	 * are registered by the executor (heap_pbm_register_seq_rescan).  The
-	 * parallel scans are registered by the leader.
+	 * The replacement policy follows the scans of large tables.  The leader of
+	 * a parallel one calls heap_follow_parallel_scan().
 	 */
-	Assert(scan->rs_pbm.scan == NULL);
-	if (!keep_startblock &&
-		(scan->rs_base.rs_flags & SO_TYPE_SEQSCAN) &&
-		!(scan->rs_base.rs_flags & SO_TEMP_SNAPSHOT) &&
+	if ((scan->rs_base.rs_flags & SO_TYPE_SEQSCAN) &&
 		scan->rs_base.rs_parallel == NULL)
-		pbm_register_seq_scan(scan->rs_base.rs_rd, scan->rs_startblock,
-							  scan->rs_nblocks, &scan->rs_pbm);
+		janus_scan_begin(scan->rs_base.rs_rd, scan->rs_startblock,
+						 scan->rs_nblocks, &scan->rs_janus);
 
 	if (scan->rs_read_stream == NULL)
 	{
@@ -720,6 +593,72 @@ heap_setscanlimits(TableScanDesc sscan, BlockNumber startBlk, BlockNumber numBlk
 
 	scan->rs_startblock = startBlk;
 	scan->rs_numblocks = numBlks;
+
+	/* the replacement policy only knows whole scans */
+	if (startBlk != 0 || numBlks != InvalidBlockNumber)
+		janus_scan_end(&scan->rs_janus);
+}
+
+/*
+ * heap_follow_parallel_scan - tell the replacement policy of a parallel
+ * sequential scan; done by its leader, once the shared state is set up
+ */
+void
+heap_follow_parallel_scan(TableScanDesc sscan)
+{
+	HeapScanDesc scan = (HeapScanDesc) sscan;
+
+	/* the one before, if it starts again */
+	janus_scan_end(&scan->rs_janus);
+	if (sscan->rs_rd->rd_rel->relam == HEAP_TABLE_AM_OID)
+		janus_scan_begin_parallel(sscan->rs_rd,
+								  (ParallelBlockTableScanDesc) sscan->rs_parallel,
+								  &scan->rs_janus);
+}
+
+/*
+ * heap_follow_bitmap_scan - the same for a bitmap scan; done by the process that
+ * has built the bitmap
+ */
+void
+heap_follow_bitmap_scan(TableScanDesc sscan, TIDBitmap *tbm, dsa_area *dsa,
+						bool parallel)
+{
+	HeapScanDesc scan = (HeapScanDesc) sscan;
+
+	if (sscan->rs_rd->rd_rel->relam == HEAP_TABLE_AM_OID)
+		janus_scan_begin_bitmap(sscan->rs_rd, tbm, dsa, parallel, &scan->rs_janus);
+}
+
+/*
+ * heap_report_position - tell the replacement policy that the scan came to
+ * scan->rs_cblock (its stream may be some blocks ahead)
+ */
+static inline void
+heap_report_position(HeapScanDesc scan)
+{
+	const BlockNumber block = scan->rs_cblock;
+
+	if (scan->rs_base.rs_parallel == NULL)
+	{
+		/* a cursor that goes back reads in no known order */
+		if (unlikely(!ScanDirectionIsForward(scan->rs_dir)))
+			janus_scan_end(&scan->rs_janus);
+		else
+			janus_scan_at(&scan->rs_janus, block);
+	}
+	else
+	{
+		ParallelBlockTableScanDesc pbscan = (ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
+		ParallelBlockTableScanWorker worker = scan->rs_parallelworkerdata;
+
+		if (pbscan->janus_scan == NULL)
+			return;
+		if (block != worker->janus_last_block + 1 ||
+			JANUS_GROUP(block) != JANUS_GROUP(worker->janus_last_block))
+			janus_scan_share_moved(pbscan, worker, block);
+		worker->janus_last_block = block;
+	}
 }
 
 /*
@@ -917,8 +856,6 @@ heap_prepare_pagescan(TableScanDesc sscan)
 static inline void
 heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 {
-	BlockNumber prev_block;
-
 	Assert(scan->rs_read_stream);
 
 	/* release previous scan buffer, if any */
@@ -949,22 +886,11 @@ heap_fetch_next_buffer(HeapScanDesc scan, ScanDirection dir)
 
 	scan->rs_dir = dir;
 
-	prev_block = scan->rs_cblock;
 	scan->rs_cbuf = read_stream_next_buffer(scan->rs_read_stream, NULL);
 	if (BufferIsValid(scan->rs_cbuf))
 	{
 		scan->rs_cblock = BufferGetBlockNumber(scan->rs_cbuf);
-
-		/* PBM: the scan consumed this block (not the stream, which reads ahead) */
-		if (scan->rs_base.rs_parallel != NULL)
-			heap_pbm_report_parallel(scan, prev_block, scan->rs_cblock);
-		else
-			pbm_report_seq_position(&scan->rs_pbm, scan->rs_cblock);
-	}
-	else if (scan->rs_base.rs_parallel != NULL && prev_block != InvalidBlockNumber)
-	{
-		/* PBM: the share of this participant ended; reported even then */
-		heap_pbm_report_parallel(scan, prev_block, InvalidBlockNumber);
+		heap_report_position(scan);
 	}
 }
 
@@ -1422,7 +1348,7 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	else
 		scan = (HeapScanDesc) palloc_object(HeapScanDescData);
 
-	memset(&scan->rs_pbm, 0, sizeof(scan->rs_pbm));
+	memset(&scan->rs_janus, 0, sizeof(scan->rs_janus));
 	scan->rs_base.rs_rd = relation;
 	scan->rs_base.rs_snapshot = snapshot;
 	scan->rs_base.rs_nkeys = nkeys;
@@ -1545,13 +1471,17 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 		scan->rs_vmbuffer = InvalidBuffer;
 	}
 
-	/* PBM: unregister the scan, initscan() registers it again */
-	heap_pbm_unregister(scan, true);
-
 	/*
 	 * SO_TYPE_BITMAPSCAN would be cleaned up here, but it does not hold any
 	 * additional data vs a normal HeapScan
 	 */
+
+	/*
+	 * It starts again.  A parallel scan does so in heap_follow_parallel_scan(),
+	 * which may have been called already.
+	 */
+	if (scan->rs_base.rs_parallel == NULL)
+		janus_scan_end(&scan->rs_janus);
 
 	/*
 	 * reinitialize scan descriptor
@@ -1575,8 +1505,7 @@ heap_endscan(TableScanDesc sscan)
 	if (BufferIsValid(scan->rs_vmbuffer))
 		ReleaseBuffer(scan->rs_vmbuffer);
 
-	/* PBM: unregister the scan */
-	heap_pbm_unregister(scan, false);
+	janus_scan_end(&scan->rs_janus);
 
 	/*
 	 * Must free the read stream before freeing the BufferAccessStrategy.

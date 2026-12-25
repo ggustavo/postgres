@@ -5,11 +5,7 @@ backend_sources += files(
   'buf_table.c',
   'bufmgr.c',
   'freelist.c',
+  'janus.c',
+  'janus_scan.c',
   'localbuf.c',
-  'pbm.c',
-  'pbm_evict.c',
-  'pbm_index.c',
-  'pbm_janus.c',
-  'pbm_scan.c',
-  'pbm_shmem.c',
 )

@@ -28,6 +28,7 @@
 #include "optimizer/plancat.h"
 #include "port/pg_bitutils.h"
 #include "storage/bufmgr.h"
+#include "storage/janus.h"
 #include "storage/shmem.h"
 #include "storage/smgr.h"
 
@@ -425,11 +426,8 @@ table_block_parallelscan_initialize(Relation rel, ParallelTableScanDesc pscan)
 	bpscan->phs_startblock = InvalidBlockNumber;
 	bpscan->phs_numblock = InvalidBlockNumber;
 	pg_atomic_init_u64(&bpscan->phs_nallocated, 0);
-	bpscan->pbm_scan = NULL;
-	bpscan->pbm_scan_id = 0;
-	pg_atomic_init_u32(&bpscan->pbm_nscanned, 0);
-	SpinLockInit(&bpscan->pbm_speed_lk);
-	bpscan->pbm_est_scan_speed = 0.0f;
+	bpscan->janus_scan = NULL;
+	bpscan->janus_scan_id = 0;
 
 	return sizeof(ParallelBlockTableScanDescData);
 }
@@ -654,6 +652,10 @@ table_block_parallelscan_nextpage(Relation rel,
 		 * calls from this worker continue on with this chunk until it's done.
 		 */
 		pbscanwork->phsw_chunk_remaining = pbscanwork->phsw_chunk_size - 1;
+
+		if (pbscan->janus_scan != NULL)
+			janus_scan_share_taken(pbscan, pbscanwork, nallocated,
+								   nallocated + pbscanwork->phsw_chunk_size);
 	}
 
 	/* Check if we've run out of blocks to scan */

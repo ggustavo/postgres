@@ -46,7 +46,6 @@
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/condition_variable.h"
-#include "storage/pbm.h"
 #include "utils/dsa.h"
 #include "utils/rel.h"
 #include "utils/spccache.h"
@@ -164,14 +163,10 @@ BitmapTableScanSetup(BitmapHeapScanState *node)
 
 	node->ss.ss_currentScanDesc->st.rs_tbmiterator = tbmiterator;
 
-	/*
-	 * PBM: register the scan.  In a parallel scan only the participant that
-	 * built the bitmap has it, and registers (the others do not report).
-	 */
+	/* only the process that built the bitmap has it */
 	if (node->tbm != NULL)
-		heap_pbm_register_bitmap(node->ss.ss_currentScanDesc, node->tbm, dsa,
-								 pstate != NULL);
-
+		heap_follow_bitmap_scan(node->ss.ss_currentScanDesc, node->tbm, dsa,
+								pstate != NULL);
 	node->initialized = true;
 }
 
@@ -227,10 +222,6 @@ BitmapHeapNext(BitmapHeapScanState *node)
 	/*
 	 * if we get here it means we are at the end of the scan..
 	 */
-
-	/* PBM: the bitmap scan is over: unregister it (as the original does here) */
-	heap_pbm_unregister_bitmap(node->ss.ss_currentScanDesc);
-
 	return ExecClearTuple(slot);
 }
 

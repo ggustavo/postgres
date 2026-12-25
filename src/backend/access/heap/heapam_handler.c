@@ -38,7 +38,6 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
-#include "storage/pbm.h"
 #include "storage/bufpage.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
@@ -2550,9 +2549,7 @@ BitmapHeapScanNextBlock(TableScanDesc scan,
 	*recheck = tbmres->recheck;
 
 	block = hscan->rs_cblock = tbmres->blockno;
-
-	/* PBM: the scan consumed this block (not the stream, which reads ahead) */
-	pbm_report_bitmap_position(&hscan->rs_pbm, block);
+	janus_scan_at(&hscan->rs_janus, block);
 	buffer = hscan->rs_cbuf;
 	snapshot = scan->rs_snapshot;
 

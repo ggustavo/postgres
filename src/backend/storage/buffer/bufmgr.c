@@ -57,8 +57,8 @@
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
+#include "storage/janus.h"
 #include "storage/lmgr.h"
-#include "storage/pbm.h"
 #include "storage/proc.h"
 #include "storage/proclist.h"
 #include "storage/procsignal.h"
@@ -82,12 +82,11 @@
 #define LocalBufHdrGetBlock(bufHdr) \
 	LocalBufferBlockPointers[-((bufHdr)->buf_id + 2)]
 
-/* most pages the background writer cleans from the JANUS calendar at once */
-#define JANUS_BGWRITER_MAX			512
-
 /* Bits in SyncOneBuffer's return value */
 #define BUF_WRITTEN				0x01
-#define BUF_REUSABLE			0x02
+
+/* The most dirty buffers that BgBufferSync() lists at a time */
+#define BGWRITER_MAX_VICTIMS		1000
 
 #define RELS_BSEARCH_THRESHOLD		20
 
@@ -641,7 +640,7 @@ static void PinBuffer_Locked(BufferDesc *buf);
 static void UnpinBuffer(BufferDesc *buf);
 static void UnpinBufferNoOwner(BufferDesc *buf);
 static void BufferSync(int flags);
-static int	SyncOneBuffer(int buf_id, bool skip_recently_used, bool any_usage_count,
+static int	SyncOneBuffer(int buf_id, bool skip_pinned,
 						  WritebackContext *wb_context);
 static void WaitIO(BufferDesc *buf);
 static void AbortBufferIO(Buffer buffer);
@@ -869,6 +868,7 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 		{
 			if (BufferTagsEqual(&tag, &bufHdr->tag))
 			{
+				janus_on_hit(bufHdr, false);
 				pgBufferUsage.shared_blks_hit++;
 				return true;
 			}
@@ -1258,17 +1258,6 @@ PinBufferForBlock(Relation rel,
 	else
 		bufHdr = BufferAlloc(smgr, persistence, forkNum, blockNum,
 							 strategy, foundPtr, io_context);
-
-	/* PBM: an access to a shared buffer */
-	if (persistence != RELPERSISTENCE_TEMP)
-	{
-		/* scan region: the time of the access, hit or miss */
-		if (pbm_janus_is_s(bufHdr->buf_id))
-			pbm_on_access(bufHdr);
-		/* JANUS: a second visit, or a scan page that moves to the point region */
-		if (*foundPtr)
-			pbm_janus_on_hit(bufHdr);
-	}
 
 	if (*foundPtr)
 		TrackBufferHit(io_object, io_context, rel, persistence, smgr, forkNum, blockNum);
@@ -2226,7 +2215,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	BufferDesc *victim_buf_hdr;
 	uint64		victim_buf_state;
 	uint64		set_bits = 0;
-	PbmLoad		load;
+	bool		use_ring;
 
 	/* Make sure we will have room to remember the buffer pin */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -2259,6 +2248,8 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
 
+		janus_on_hit(buf, strategy != NULL);
+
 		*foundPtr = true;
 
 		if (!valid)
@@ -2281,19 +2272,17 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	LWLockRelease(newPartitionLock);
 
 	/*
-	 * JANUS: the region of the page, and whether it stays in the ring of the
-	 * strategy.  A bulk read gives up its ring only for a page that another
-	 * scan will use soon.
+	 * A page that a table scan reads may be worth keeping, and then it does not
+	 * use the ring of the scan.
 	 */
-	pbm_janus_before_load(&load, &newTag, newHash, io_context);
+	use_ring = janus_before_load(&newTag, io_context);
 
 	/*
 	 * Acquire a victim buffer. Somebody else might try to do the same, we
 	 * don't hold any conflicting locks. If so we'll have to undo our work
 	 * later.
 	 */
-	victim_buffer = GetVictimBuffer(load.private_ring ? strategy : NULL,
-									io_context);
+	victim_buffer = GetVictimBuffer(use_ring ? strategy : NULL, io_context);
 	victim_buf_hdr = GetBufferDescriptor(victim_buffer - 1);
 
 	/*
@@ -2319,6 +2308,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		 * before acquiring the lock, for the rare case of such a collision.
 		 */
 		UnpinBuffer(victim_buf_hdr);
+		janus_empty_push(victim_buf_hdr->buf_id);
 
 		/* remaining code should match code at top of routine */
 
@@ -2329,11 +2319,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
 
-		/*
-		 * PBM: the victim buffer was given up without a page; the PG19 has no
-		 * free list, so the PBM keeps it in its stack of empty buffers.
-		 */
-		pbm_empty_push(victim_buf_hdr);
+		janus_on_hit(existing_buf_hdr, strategy != NULL);
 
 		*foundPtr = true;
 
@@ -2374,10 +2360,9 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	UnlockBufHdrExt(victim_buf_hdr, victim_buf_state,
 					set_bits, 0, 0);
 
-	/* PBM: the buffer got a new tag (still pinned, still under the partition lock) */
-	pbm_on_new_buffer(victim_buf_hdr, &load);
-
 	LWLockRelease(newPartitionLock);
+
+	janus_on_new_page(victim_buf_hdr);
 
 	/*
 	 * Buffer contents are currently invalid.
@@ -2476,11 +2461,7 @@ retry:
 	 * linear scans of the buffer array don't think the buffer is valid.
 	 */
 	oldFlags = buf_state & BUF_FLAG_MASK;
-
-	/* PBM: forget the page (buffer header lock held) */
-	if ((oldFlags & BM_TAG_VALID))
-		pbm_on_evict(buf);
-
+	(void) janus_on_remove(buf);
 	ClearBufferTag(&buf->tag);
 
 	UnlockBufHdrExt(buf, buf_state,
@@ -2499,9 +2480,7 @@ retry:
 	 */
 	LWLockRelease(oldPartitionLock);
 
-	/* PBM: the buffer has no page now (the PG19 has no free list) */
-	pbm_janus_forget(buf);
-	pbm_empty_push(buf);
+	janus_empty_push(buf->buf_id);
 }
 
 /*
@@ -2514,12 +2493,13 @@ retry:
  * pinned by this backend and marked as invalid, false otherwise.
  */
 static bool
-InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost, bool was_dirty)
+InvalidateVictimBuffer(BufferDesc *buf_hdr)
 {
 	uint64		buf_state;
 	uint32		hash;
 	LWLock	   *partition_lock;
 	BufferTag	tag;
+	uint64		known;
 
 	Assert(GetPrivateRefCount(BufferDescriptorGetBuffer(buf_hdr)) == 1);
 
@@ -2569,16 +2549,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost, bool was_dirty)
 	 * cheaper pre-check for several linear scans of shared buffers use the
 	 * tag (see e.g. FlushDatabaseBuffers()).
 	 */
-
-	/*
-	 * PBM: forget the page (buffer header lock held); JANUS leaves a ghost of
-	 * it first, while its region and its word are known (pbm_on_evict() clears
-	 * them), unless recycled from a private ring
-	 */
-	if (record_ghost)
-		pbm_janus_on_victim(buf_hdr, hash, was_dirty);
-	pbm_on_evict(buf_hdr);
-
+	known = janus_on_remove(buf_hdr);
 	ClearBufferTag(&buf_hdr->tag);
 	UnlockBufHdrExt(buf_hdr, buf_state,
 					0,
@@ -2592,8 +2563,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr, bool record_ghost, bool was_dirty)
 
 	LWLockRelease(partition_lock);
 
-	/* PBM: off the calendar (no header lock held, the buffer still pinned) */
-	pbm_janus_forget(buf_hdr);
+	janus_on_evicted(buf_hdr->buf_id, &tag, known);
 
 	buf_state = pg_atomic_read_u64(&buf_hdr->state);
 	Assert(!(buf_state & (BM_DIRTY | BM_VALID | BM_TAG_VALID)));
@@ -2610,7 +2580,6 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	Buffer		buf;
 	uint64		buf_state;
 	bool		from_ring;
-	bool		was_dirty;
 
 	/*
 	 * Ensure, before we pin a victim buffer, that there's a free refcount
@@ -2633,9 +2602,6 @@ again:
 	 * We shouldn't have any other pins for this buffer.
 	 */
 	CheckBufferIsPinnedOnce(buf);
-
-	/* PBM: JANUS learns apart the pages that had to be written */
-	was_dirty = (buf_state & BM_DIRTY) != 0;
 
 	/*
 	 * If the buffer was dirty, try to write it out.  There is a race
@@ -2724,12 +2690,15 @@ again:
 						   from_ring ? IOOP_REUSE : IOOP_EVICT, 1, 0);
 	}
 
+	if (!from_ring)
+		janus_victim_taken();
+
 	/*
 	 * If the buffer has an entry in the buffer mapping table, delete it. This
 	 * can fail because another backend could have pinned or dirtied the
 	 * buffer.
 	 */
-	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr, !from_ring, was_dirty))
+	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
 	{
 		UnpinBuffer(buf_hdr);
 		goto again;
@@ -2882,7 +2851,13 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 	IOContext	io_context = IOContextForStrategy(strategy);
 	instr_time	io_start;
 
+	BufferTag	new_tag;
+
 	LimitAdditionalPins(&extend_by);
+
+	/* the blocks are not known yet, and do not matter here */
+	InitBufferTag(&new_tag, &BMR_GET_SMGR(bmr)->smgr_rlocator.locator, fork,
+				  InvalidBlockNumber);
 
 	/*
 	 * Acquire victim buffers for extension without holding extension lock.
@@ -2898,6 +2873,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 	{
 		Block		buf_block;
 
+		janus_before_extend(&new_tag);
 		buffers[i] = GetVictimBuffer(strategy, io_context);
 		buf_block = BufHdrGetBlock(GetBufferDescriptor(buffers[i] - 1));
 
@@ -2947,6 +2923,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			BufferDesc *buf_hdr = GetBufferDescriptor(buffers[i] - 1);
 
 			UnpinBuffer(buf_hdr);
+			janus_empty_push(buf_hdr->buf_id);
 		}
 
 		if (extend_by == 0)
@@ -3020,9 +2997,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 
 			LWLockRelease(partition_lock);
 			UnpinBuffer(victim_buf_hdr);
-
-			/* PBM: the victim buffer was given up without a page */
-			pbm_empty_push(victim_buf_hdr);
+			janus_empty_push(victim_buf_hdr->buf_id);
 
 			buffers[i] = BufferDescriptorGetBuffer(existing_hdr);
 			buf_block = BufHdrGetBlock(existing_hdr);
@@ -3076,10 +3051,9 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 							set_bits, 0,
 							0);
 
-			/* PBM: new buffer, with a new block of the relation */
-			pbm_on_new_buffer(victim_buf_hdr, NULL);
-
 			LWLockRelease(partition_lock);
+
+			janus_on_new_page(victim_buf_hdr);
 
 			/* XXX: could combine the locked operations in it with the above */
 			StartSharedBufferIO(victim_buf_hdr, true, true, NULL);
@@ -3401,15 +3375,9 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			if (pbm_janus_is_s(buf->buf_id))
+			if (janus_competes(buf->buf_id))
 			{
-				/*
-				 * JANUS scan region, PBM rules: a pin does not raise
-				 * usage_count (the original compiled the increase out unless
-				 * the CLOCK mode was selected, p4 bufmgr.c:1774-1792).  A new
-				 * tag still gets usage_count 1 in BufferAlloc, as in the
-				 * original.
-				 */
+				/* janus.c knows its uses */
 			}
 			else if (strategy == NULL)
 			{
@@ -3864,7 +3832,7 @@ BufferSync(int flags)
 		 */
 		if (pg_atomic_read_u64(&bufHdr->state) & BM_CHECKPOINT_NEEDED)
 		{
-			if (SyncOneBuffer(buf_id, false, false, &wb_context) & BUF_WRITTEN)
+			if (SyncOneBuffer(buf_id, false, &wb_context) & BUF_WRITTEN)
 			{
 				TRACE_POSTGRESQL_BUFFER_SYNC_WRITTEN(buf_id);
 				PendingCheckpointerStats.buffers_written++;
@@ -3931,9 +3899,6 @@ BufferSync(int flags)
 bool
 BgBufferSync(WritebackContext *wb_context)
 {
-	/* info obtained from freelist.c */
-	uint32		recent_alloc;
-
 	/* Moving average of allocation rate */
 	static float smoothed_alloc = 0;
 
@@ -3941,15 +3906,12 @@ BgBufferSync(WritebackContext *wb_context)
 	float		smoothing_samples = 16;
 	float		scan_whole_pool_milliseconds = 120000.0;
 
+	uint32		recent_alloc;
 	int			upcoming_alloc_est;
 	int			min_scan_buffers;
-
-	/* Variables for the writing loop proper */
-	static int	scan_next = 0;	/* where the look at the scan region goes on */
-	int			ids[JANUS_BGWRITER_MAX];
-	int			nids;
-	int			num_victims;
-	int			num_written;
+	int			ids[BGWRITER_MAX_VICTIMS];
+	int			num_dirty;
+	int			num_written = 0;
 
 	/*
 	 * Find out how many buffer allocations have happened since our last call.
@@ -3959,10 +3921,7 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Report buffer alloc counts to pgstat */
 	PendingBgWriterStats.buf_alloc += recent_alloc;
 
-	/*
-	 * If we're not running the LRU scan, just stop after doing the stats
-	 * stuff.
-	 */
+	/* If we're not running the LRU scan, just stop after doing the stats stuff */
 	if (bgwriter_lru_maxpages <= 0)
 		return true;
 
@@ -4003,71 +3962,45 @@ BgBufferSync(WritebackContext *wb_context)
 	upcoming_alloc_est = Max(upcoming_alloc_est, min_scan_buffers);
 
 	/*
-	 * Now write out the dirty buffers among the next victims of the
-	 * replacement policy: those of the calendar of the point region (see
-	 * pbm_janus.c), until we have seen enough victims to match our estimate of
-	 * the next cycle's allocation requirements or hit the
-	 * bgwriter_lru_maxpages limit.  The list is copied first, so that nothing
-	 * is written with the calendar lock held.
+	 * Now write out the dirty buffers among the likely next victims of the
+	 * replacement policy (see janus.c), up to our estimate of the next cycle's
+	 * allocation requirements or the bgwriter_lru_maxpages limit.  They are
+	 * listed first, so that nothing is written with a lock of the policy held.
 	 */
-	num_written = 0;
-	nids = pbm_janus_clean_list(ids, Min(bgwriter_lru_maxpages, JANUS_BGWRITER_MAX),
-								upcoming_alloc_est, &num_victims);
-	for (int i = 0; i < nids; i++)
-	{
-		if (SyncOneBuffer(ids[i], true, true, wb_context) & BUF_WRITTEN)
+	num_dirty = janus_next_dirty(ids, Min(bgwriter_lru_maxpages, BGWRITER_MAX_VICTIMS),
+								 upcoming_alloc_est);
+	for (int i = 0; i < num_dirty; i++)
+		if (SyncOneBuffer(ids[i], true, wb_context) & BUF_WRITTEN)
 			num_written++;
-	}
-
-	/*
-	 * The scan region takes its victims at random: clean its pages as they
-	 * come, going around the pool.
-	 */
-	if (pbm_janus_s_pages() > 0)
-	{
-		for (int i = 0; i < Min(upcoming_alloc_est, NBuffers) &&
-			 num_written < bgwriter_lru_maxpages; i++)
-		{
-			scan_next = (scan_next + 1) % NBuffers;
-			if (pbm_janus_is_s(scan_next) &&
-				(SyncOneBuffer(scan_next, true, false, wb_context) & BUF_WRITTEN))
-				num_written++;
-		}
-	}
-	if (num_written >= bgwriter_lru_maxpages)
+	if (num_written >= Min(bgwriter_lru_maxpages, BGWRITER_MAX_VICTIMS))
 		PendingBgWriterStats.maxwritten_clean++;
 
 	PendingBgWriterStats.buf_written_clean += num_written;
 
 #ifdef BGW_DEBUG
-	elog(DEBUG1, "bgwriter: recent_alloc=%u smoothed=%.2f upcoming_est=%d victims=%d wrote=%d",
+	elog(DEBUG1, "bgwriter: recent_alloc=%u smoothed=%.2f upcoming_est=%d dirty=%d wrote=%d",
 		 recent_alloc, smoothed_alloc, upcoming_alloc_est,
-		 num_victims, num_written);
+		 num_dirty, num_written);
 #endif
 
 	/* Return true if OK to hibernate */
-	return (recent_alloc == 0 && num_written == 0);
+	return recent_alloc == 0 && num_written == 0;
 }
 
 /*
  * SyncOneBuffer -- process a single buffer during syncing.
  *
- * If skip_recently_used is true, we don't write currently-pinned buffers, nor
- * buffers marked recently used, as these are not replacement candidates.  With
- * any_usage_count, only the pinned ones are skipped: the calendar of JANUS does
- * not use the usage_count.
+ * If skip_pinned is true, we don't write currently-pinned buffers, as these are
+ * not replacement candidates.
  *
  * Returns a bitmask containing the following flag bits:
  *	BUF_WRITTEN: we wrote the buffer.
- *	BUF_REUSABLE: buffer is available for replacement, ie, it has
- *		pin count 0 and usage count 0.
  *
  * (BUF_WRITTEN could be set in error if FlushBuffer finds the buffer clean
  * after locking it, but we don't care all that much.)
  */
 static int
-SyncOneBuffer(int buf_id, bool skip_recently_used, bool any_usage_count,
-			  WritebackContext *wb_context)
+SyncOneBuffer(int buf_id, bool skip_pinned, WritebackContext *wb_context)
 {
 	BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
 	int			result = 0;
@@ -4089,15 +4022,9 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, bool any_usage_count,
 	 */
 	buf_state = LockBufHdr(bufHdr);
 
-	if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-		BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
+	if (skip_pinned && BUF_STATE_GET_REFCOUNT(buf_state) != 0)
 	{
-		result |= BUF_REUSABLE;
-	}
-	else if (skip_recently_used &&
-			 !(any_usage_count && BUF_STATE_GET_REFCOUNT(buf_state) == 0))
-	{
-		/* Caller told us not to write recently-used buffers */
+		/* Caller told us not to write buffers that are in use */
 		UnlockBufHdr(bufHdr);
 		return result;
 	}
@@ -4378,8 +4305,6 @@ void
 CheckPointBuffers(int flags)
 {
 	BufferSync(flags);
-	if (log_checkpoints)
-		pbm_janus_log_state();
 }
 
 /*
@@ -7929,9 +7854,11 @@ EvictUnpinnedBufferInternal(BufferDesc *desc, bool *buffer_flushed)
 	}
 
 	/* This will return false if it becomes dirty or someone else pins it. */
-	result = InvalidateVictimBuffer(desc, true, *buffer_flushed);
+	result = InvalidateVictimBuffer(desc);
 
 	UnpinBuffer(desc);
+	if (result)
+		janus_empty_push(desc->buf_id);
 
 	return result;
 }

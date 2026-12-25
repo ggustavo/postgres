@@ -41,7 +41,8 @@ PG_SHMEM_SUBSYSTEM(SUBTRANSShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(MultiXactShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(BufferManagerShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(StrategyCtlShmemCallbacks)
-PG_SHMEM_SUBSYSTEM(PbmShmemCallbacks)
+PG_SHMEM_SUBSYSTEM(JanusScanShmemCallbacks)
+PG_SHMEM_SUBSYSTEM(JanusShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(BufTableShmemCallbacks)
 
 /* lock manager */
