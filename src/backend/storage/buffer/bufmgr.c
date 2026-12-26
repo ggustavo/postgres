@@ -85,9 +85,6 @@
 /* Bits in SyncOneBuffer's return value */
 #define BUF_WRITTEN				0x01
 
-/* The most dirty buffers that BgBufferSync() lists at a time */
-#define BGWRITER_MAX_VICTIMS		1000
-
 #define RELS_BSEARCH_THRESHOLD		20
 
 /*
@@ -3887,31 +3884,20 @@ BufferSync(int flags)
 }
 
 /*
- * BgBufferSync -- Write out some dirty buffers in the pool.
+ * BgBufferSync -- Count the buffer allocations.
  *
- * This is called periodically by the background writer process.
+ * This is called periodically by the background writer process.  What it writes, and
+ * when, does not depend on them: see BgBufferClean().
  *
  * Returns true if it's appropriate for the bgwriter process to go into
  * low-power hibernation mode.  (This happens if no buffer allocations have
- * occurred recently and there was nothing to write, or if the bgwriter has
- * been effectively disabled by setting bgwriter_lru_maxpages to 0.)
+ * occurred recently, or if the bgwriter has been effectively disabled by
+ * setting bgwriter_lru_maxpages to 0.)
  */
 bool
-BgBufferSync(WritebackContext *wb_context)
+BgBufferSync(void)
 {
-	/* Moving average of allocation rate */
-	static float smoothed_alloc = 0;
-
-	/* Potentially these could be tunables, but for now, not */
-	float		smoothing_samples = 16;
-	float		scan_whole_pool_milliseconds = 120000.0;
-
 	uint32		recent_alloc;
-	int			upcoming_alloc_est;
-	int			min_scan_buffers;
-	int			ids[BGWRITER_MAX_VICTIMS];
-	int			num_dirty;
-	int			num_written = 0;
 
 	/*
 	 * Find out how many buffer allocations have happened since our last call.
@@ -3921,70 +3907,37 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Report buffer alloc counts to pgstat */
 	PendingBgWriterStats.buf_alloc += recent_alloc;
 
-	/* If we're not running the LRU scan, just stop after doing the stats stuff */
+	return recent_alloc == 0 || bgwriter_lru_maxpages <= 0;
+}
+
+/*
+ * BgBufferClean -- Write out some of the next victims of the replacement policy.
+ *
+ * The policy says which ones, and wakes up the background writer when there are
+ * enough of them (see janus.c), so there is no estimate of how many will be needed,
+ * and no limit in each period: bgwriter_lru_maxpages only turns this off with 0, and
+ * bgwriter_lru_multiplier is not used.
+ *
+ * Returns the number of buffers written; if not 0, there may be more.
+ */
+int
+BgBufferClean(WritebackContext *wb_context)
+{
+	int			ids[JANUS_CLEAN];
+	int			num_dirty;
+	int			num_written = 0;
+
 	if (bgwriter_lru_maxpages <= 0)
-		return true;
+		return 0;
 
-	/*
-	 * Track a moving average of recent buffer allocations.  Here, rather than
-	 * a true average we want a fast-attack, slow-decline behavior: we
-	 * immediately follow any increase.
-	 */
-	if (smoothed_alloc <= (float) recent_alloc)
-		smoothed_alloc = recent_alloc;
-	else
-		smoothed_alloc += ((float) recent_alloc - smoothed_alloc) /
-			smoothing_samples;
-
-	/* Scale the estimate by a GUC to allow more aggressive tuning. */
-	upcoming_alloc_est = (int) (smoothed_alloc * bgwriter_lru_multiplier);
-
-	/*
-	 * If recent_alloc remains at zero for many cycles, smoothed_alloc will
-	 * eventually underflow to zero, and the underflows produce annoying
-	 * kernel warnings on some platforms.  Once upcoming_alloc_est has gone to
-	 * zero, there's no point in tracking smaller and smaller values of
-	 * smoothed_alloc, so just reset it to exactly zero to avoid this
-	 * syndrome.  It will pop back up as soon as recent_alloc increases.
-	 */
-	if (upcoming_alloc_est == 0)
-		smoothed_alloc = 0;
-
-	/*
-	 * Even in cases where there's been little or no buffer allocation
-	 * activity, we want some of the next victims to be clean.
-	 *
-	 * (scan_whole_pool_milliseconds / BgWriterDelay) computes how many times
-	 * the BGW will be called during the scan_whole_pool time; slice the
-	 * buffer pool into that many sections.
-	 */
-	min_scan_buffers = (int) (NBuffers / (scan_whole_pool_milliseconds / BgWriterDelay));
-	upcoming_alloc_est = Max(upcoming_alloc_est, min_scan_buffers);
-
-	/*
-	 * Now write out the dirty buffers among the likely next victims of the
-	 * replacement policy (see janus.c), up to our estimate of the next cycle's
-	 * allocation requirements or the bgwriter_lru_maxpages limit.  They are
-	 * listed first, so that nothing is written with a lock of the policy held.
-	 */
-	num_dirty = janus_next_dirty(ids, Min(bgwriter_lru_maxpages, BGWRITER_MAX_VICTIMS),
-								 upcoming_alloc_est);
+	/* they are listed first, so that nothing is written with a lock of the policy held */
+	num_dirty = janus_next_dirty(ids);
 	for (int i = 0; i < num_dirty; i++)
 		if (SyncOneBuffer(ids[i], true, wb_context) & BUF_WRITTEN)
 			num_written++;
-	if (num_written >= Min(bgwriter_lru_maxpages, BGWRITER_MAX_VICTIMS))
-		PendingBgWriterStats.maxwritten_clean++;
 
 	PendingBgWriterStats.buf_written_clean += num_written;
-
-#ifdef BGW_DEBUG
-	elog(DEBUG1, "bgwriter: recent_alloc=%u smoothed=%.2f upcoming_est=%d dirty=%d wrote=%d",
-		 recent_alloc, smoothed_alloc, upcoming_alloc_est,
-		 num_dirty, num_written);
-#endif
-
-	/* Return true if OK to hibernate */
-	return recent_alloc == 0 && num_written == 0;
+	return num_written;
 }
 
 /*

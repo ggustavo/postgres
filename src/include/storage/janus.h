@@ -82,10 +82,14 @@ extern struct BufferDesc *janus_get_victim(uint64 *buf_state);
 extern void janus_victim_taken(void);
 
 /*
- * For the background writer: up to max_ids dirty buffers among the ones that are
- * likely to be the next nvictims victims.
+ * For the background writer.  It is waked up when many of the next victims are dirty,
+ * if it said that it sleeps.  janus_next_dirty() gives the buffers of up to JANUS_CLEAN
+ * of them, the next one to leave first, or none if there is not enough to write.
  */
-extern int	janus_next_dirty(int *ids, int max_ids, int nvictims);
+#define JANUS_CLEAN		4
+
+extern void janus_cleaner_sleeps(bool sleeps);
+extern int	janus_next_dirty(int *ids);
 
 /*-------------------------------------------------------------------------
  * The table scans (janus_scan.c)

@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * janus.c
- *	  JANUS, the buffer replacement policy (Janus0.25).
+ *	  JANUS, the buffer replacement policy (Janus0.26).
  *
  * All the pages compete by one measure, what a buffer gets from its page: the
  * most uses per unit of its time, as a power of 2 in 1/256.  For each table JANUS
@@ -14,6 +14,10 @@
  * replaced once.  Nothing of a page is updated when it is used again within
  * JANUS_BURST units of it, which is most of the hits.
  *
+ * Who loads a page almost never writes one: of the pages that the searches kept, a
+ * clean one leaves first.  When many of them are dirty, the background writer is
+ * waked up, and writes the first ones that would leave.
+ *
  * The rules are those of the simulator of the project, which has the reasons for
  * each one.  Here is what it does not have: several processes.
  *
@@ -25,7 +29,7 @@
  *	- The clock, the map of the blocks in the pool and the ring of the last pages
  *	  that entered are atomics too.  An error of a few units does no harm; a time
  *	  after "now" counts as now (janus_since).
- *	- The pages that the last searches kept are lists of 8, each one with a flag as
+ *	- The pages that the last searches kept are lists of 16, each one with a flag as
  *	  its lock.  A search takes a whole list, compares with no lock held, and gives
  *	  back what is left; another one that comes meanwhile finds it empty, and has the
  *	  pages that it looks at itself.  A process that finds the flag of its list set
@@ -38,6 +42,8 @@
  *	  shared, to draw notes from the curves, and does not wait either.  Only what a
  *	  scan reads may wait for it, to know if it is worth to enter (janus_learned).
  *	- A spinlock per set of the pages that left, for some loads and stores.
+ *	- The background writer says in an atomic that it sleeps.  Who wakes it up takes
+ *	  that back, so it is waked up once.  It reads the lists without their flags.
  *
  * No lock is taken with another one of these held, nor with a buffer header locked.
  *
@@ -63,6 +69,7 @@
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/janus.h"
+#include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
@@ -125,7 +132,8 @@
 /* the search of a victim */
 #define JANUS_HAND				24		/* pages looked at, */
 #define JANUS_HAND_MAX			256		/* in so many buffers at most */
-#define JANUS_KEPT				8		/* the worst pages seen, for the next victims */
+#define JANUS_KEPT				16		/* the worst pages seen, for the next victims */
+#define JANUS_WAKE				8		/* dirty ones among them that wake the background writer */
 #define JANUS_KEPT_LISTS		16		/* so many of these; a power of 2 */
 #ifndef JANUS_TRIES				/* the simulator has a single one */
 #define JANUS_TRIES				16		/* searches for a page not in use, before the clock sweep */
@@ -309,7 +317,8 @@ typedef struct JanusShared
 	pg_atomic_uint64 hand;		/* buffers looked at; it goes round the pool */
 	pg_atomic_uint32 door_loads;	/* since the last search for a page of a scan */
 	pg_atomic_uint32 level;		/* what the victims are worth, 1/4096, an int */
-	char		pad3[PG_CACHE_LINE_SIZE - 2 * sizeof(pg_atomic_uint64)];
+	pg_atomic_uint32 cleaner;	/* the background writer, if it sleeps */
+	char		pad3[PG_CACHE_LINE_SIZE - 3 * sizeof(pg_atomic_uint64)];
 	JanusKeptShared kept[JANUS_KEPT_LISTS];
 
 	/* the buffers without a page, a stack */
@@ -510,6 +519,7 @@ JanusShmemInit(void *arg)
 	pg_atomic_init_u64(&janus->hand, 0);
 	pg_atomic_init_u32(&janus->door_loads, 0);
 	pg_atomic_init_u32(&janus->level, 0);
+	pg_atomic_init_u32(&janus->cleaner, (uint32) INVALID_PROC_NUMBER);
 	for (int i = 0; i < JANUS_KEPT_LISTS; i++)
 		pg_atomic_init_flag(&janus->kept[i].busy);
 
@@ -1690,6 +1700,42 @@ janus_offer(JanusKeptList *list, JanusKept page)
 	list->page[best] = page;
 }
 
+/* it may change at any moment */
+static inline bool
+janus_is_dirty(const JanusKept *page)
+{
+	return (pg_atomic_read_u64(&GetBufferDescriptor(page->buf)->state) & BM_DIRTY) != 0;
+}
+
+/* are so many of the next victims dirty that the background writer has to write some? */
+static bool
+janus_wants_cleaner(const JanusKeptList *list)
+{
+	int			dirty = 0;
+
+	for (int i = 0; i < list->n; i++)
+		dirty += janus_is_dirty(&list->page[i]);
+	return dirty >= JANUS_WAKE;
+}
+
+/*
+ * Nothing to do if it does not sleep: it looks at the lists before it does.  If it
+ * misses one that is given back at that moment, the next load wakes it up.
+ */
+static void
+janus_wake_cleaner(void)
+{
+	uint32		cleaner;
+
+	if (pg_atomic_read_u32(&janus->cleaner) == (uint32) INVALID_PROC_NUMBER ||
+		!janus_wants_cleaner(&kept))
+		return;
+	cleaner = pg_atomic_exchange_u32(&janus->cleaner, (uint32) INVALID_PROC_NUMBER);
+	/* as in StrategyGetBuffer(), at worst this is the latch of some other process */
+	if (cleaner != (uint32) INVALID_PROC_NUMBER)
+		SetLatch(&GetPGProcByNumber((ProcNumber) cleaner)->procLatch);
+}
+
 /* the worst ones, if other searches gave theirs back meanwhile */
 static void
 janus_give_kept(void)
@@ -1704,6 +1750,7 @@ janus_give_kept(void)
 			for (int i = 0; i < kept.n; i++)
 				janus_offer(&to->list, kept.page[i]);
 		pg_atomic_clear_flag(&to->busy);
+		janus_wake_cleaner();
 	}
 }
 
@@ -1719,14 +1766,27 @@ janus_kept_limit(void)
 	return limit;
 }
 
+/*
+ * The one worth the least of the clean ones, or of all if none is clean: who loads a
+ * page does not wait for a write, and the background writer writes the dirty ones
+ * meanwhile.
+ */
 static inline int
 janus_worst_kept(void)
 {
 	int			worst = 0;
+	bool		dirty = janus_is_dirty(&kept.page[0]);
 
 	for (int i = 1; i < kept.n; i++)
-		if (kept.page[i].worth < kept.page[worst].worth)
+	{
+		const bool	this = janus_is_dirty(&kept.page[i]);
+
+		if (this == dirty ? kept.page[i].worth < kept.page[worst].worth : dirty)
+		{
 			worst = i;
+			dirty = this;
+		}
+	}
 	return worst;
 }
 
@@ -2009,39 +2069,54 @@ janus_victim_taken(void)
 		(void) janus_tick();
 }
 
+/* the background writer: it is going to sleep, and may be waked up, or it is awake */
+void
+janus_cleaner_sleeps(bool sleeps)
+{
+	pg_atomic_write_u32(&janus->cleaner, (uint32) (sleeps ? MyProcNumber : INVALID_PROC_NUMBER));
+}
+
 /*
- * The next victims are the kept pages and the ones worth little that the hand comes
- * to.  What they were worth when a search looked at them is enough here.
+ * The first dirty pages that would leave of one of the lists, if it has many of them.
+ * Not all of them: the others may be used again before.  The next call begins with
+ * the next list.
  */
 int
-janus_next_dirty(int *ids, int max_ids, int nvictims)
+janus_next_dirty(int *ids)
 {
-	const int	nbuffers = Min((int64) nvictims * JANUS_HAND, NBuffers);
-	const int	level = janus_level() >> 4;
-	uint32		hand = pg_atomic_read_u64(&janus->hand) % NBuffers;
-	int			n = 0;
+	static int	from = 0;
 
-	for (int from = 0; from < JANUS_KEPT_LISTS; from++)
+	for (int lists = 0; lists < JANUS_KEPT_LISTS; lists++)
 	{
-		const JanusKeptList next = janus->kept[from].list;
-
 		/* no flag: while a search changes the list, its pages are still buffers */
-		for (int i = 0; i < next.n && n < max_ids; i++)
-			if (pg_atomic_read_u64(&GetBufferDescriptor(next.page[i].buf)->state) & BM_DIRTY)
-				ids[n++] = next.page[i].buf;
-	}
+		const JanusKeptList list = janus->kept[from].list;
+		int			worth[JANUS_CLEAN];
+		int			n = 0;
 
-	for (int i = 0; i < nbuffers && n < max_ids; i++)
-	{
-		const JanusLook look = {.all = pg_atomic_read_u64(&JanusLooks[hand])};
-		const JanusWord word = {.all = pg_atomic_read_u64(&JanusWords[hand])};
+		from = (from + 1) % JANUS_KEPT_LISTS;
+		if (!janus_wants_cleaner(&list))
+			continue;
+		for (int i = 0; i < list.n; i++)
+		{
+			const JanusKept *page = &list.page[i];
+			int			at;
 
-		if ((word.all == 0 || (look.seen == word.time && look.worth <= level)) &&
-			(pg_atomic_read_u64(&GetBufferDescriptor(hand)->state) & BM_DIRTY))
-			ids[n++] = hand;
-		hand = hand + 1 < NBuffers ? hand + 1 : 0;
+			if (!janus_is_dirty(page) ||
+				(n == JANUS_CLEAN && worth[n - 1] <= page->worth))
+				continue;
+			if (n < JANUS_CLEAN)
+				n++;
+			for (at = n - 1; at > 0 && worth[at - 1] > page->worth; at--)
+			{
+				worth[at] = worth[at - 1];
+				ids[at] = ids[at - 1];
+			}
+			worth[at] = page->worth;
+			ids[at] = page->buf;
+		}
+		return n;
 	}
-	return n;
+	return 0;
 }
 
 /*-------------------------------------------------------------------------
