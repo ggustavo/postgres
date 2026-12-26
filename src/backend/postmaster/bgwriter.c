@@ -35,6 +35,7 @@
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "portability/instr_time.h"
 #include "postmaster/auxprocess.h"
 #include "postmaster/bgwriter.h"
 #include "postmaster/interrupt.h"
@@ -78,6 +79,54 @@ int			BgWriterDelay = 200;
 static TimestampTz last_snapshot_ts;
 static XLogRecPtr last_snapshot_lsn = InvalidXLogRecPtr;
 
+
+/*
+ * Wait for BgWriterDelay, and write the next victims of the replacement policy each
+ * time that it says that there are enough of them.  This happens much more often than
+ * the rest of the main loop has to run.  Returns as WaitLatch(), after the whole
+ * delay, and says if something was written.
+ */
+static int
+CleanUntilDelay(WritebackContext *wb_context, bool *can_hibernate)
+{
+	instr_time	start;
+
+	INSTR_TIME_SET_CURRENT(start);
+	for (;;)
+	{
+		instr_time	elapsed;
+		long		left;
+		int			rc;
+
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, start);
+		left = BgWriterDelay - (long) INSTR_TIME_GET_MILLISEC(elapsed);
+		if (left <= 0)
+			return WL_TIMEOUT;
+
+		if (BgBufferClean(wb_context) > 0)
+		{
+			*can_hibernate = false;
+			ProcessMainLoopInterrupts();
+			continue;
+		}
+
+		if (bgwriter_lru_maxpages > 0 && !StrategyCleanerSleeps(true))
+		{
+			ProcessMainLoopInterrupts();
+			continue;
+		}
+		rc = WaitLatch(MyLatch,
+					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   left /* ms */ , WAIT_EVENT_BGWRITER_MAIN);
+		StrategyCleanerSleeps(false);
+		if (!(rc & WL_LATCH_SET))
+			return rc;
+
+		ResetLatch(MyLatch);
+		ProcessMainLoopInterrupts();
+	}
+}
 
 /*
  * Main entry point for bgwriter process
@@ -230,10 +279,8 @@ BackgroundWriterMain(const void *startup_data, size_t startup_data_len)
 
 		ProcessMainLoopInterrupts();
 
-		/*
-		 * Do one cycle of dirty-buffer writing.
-		 */
-		can_hibernate = BgBufferSync(&wb_context);
+		/* Count the buffer allocations.  The dirty buffers are written below. */
+		can_hibernate = BgBufferSync();
 
 		/* Report pending statistics to the cumulative stats system */
 		pgstat_report_bgwriter();
@@ -295,18 +342,10 @@ BackgroundWriterMain(const void *startup_data, size_t startup_data_len)
 		}
 
 		/*
-		 * Sleep until we are signaled or BgWriterDelay has elapsed.
-		 *
-		 * Note: the feedback control loop in BgBufferSync() expects that we
-		 * will call it every BgWriterDelay msec.  While it's not critical for
-		 * correctness that that be exact, the feedback loop might misbehave
-		 * if we stray too far from that.  Hence, avoid loading this process
-		 * down with latch events that are likely to happen frequently during
-		 * normal operation.
+		 * Write dirty buffers whenever the replacement policy wakes us up, and
+		 * sleep the rest of the time, until BgWriterDelay has elapsed.
 		 */
-		rc = WaitLatch(MyLatch,
-					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-					   BgWriterDelay /* ms */ , WAIT_EVENT_BGWRITER_MAIN);
+		rc = CleanUntilDelay(&wb_context, &can_hibernate);
 
 		/*
 		 * If no latch event and BgBufferSync says nothing's happening, extend

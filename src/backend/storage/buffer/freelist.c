@@ -25,6 +25,12 @@
 
 #define INT_ACCESS_ONCE(var)	((int)(*((volatile int *)&(var))))
 
+/* StrategyNextDirty() looks at so many buffers at most for each victim it wants */
+#define CLEAN_SCAN				64
+
+/* no buffer wakes up the background writer */
+#define NO_WAKE					PG_UINT32_MAX
+
 
 /*
  * The shared freelist control information.
@@ -53,10 +59,23 @@ typedef struct
 	 * StrategyNotifyBgWriter.
 	 */
 	int			bgwprocno;
+
+	/*
+	 * When the hand comes to buffer wakeAt, who moved it wakes up cleaner, the
+	 * background writer: a part of the victims that it left clean is gone.  NO_WAKE
+	 * while it does not sleep.  See StrategyCleanerSleeps.
+	 */
+	pg_atomic_uint32 wakeAt;
+	int			cleaner;
 } BufferStrategyControl;
 
 /* Pointers to shared state */
 static BufferStrategyControl *StrategyControl = NULL;
+
+/* What StrategyNextDirty() saw, for StrategyCleanerSleeps(): where the hand was, and
+ * how many buffers after it is the one that has to wake up the background writer */
+static uint32 seen_hand = 0;
+static uint32 wake_after = 0;
 
 static void StrategyCtlShmemRequest(void *arg);
 static void StrategyCtlShmemInit(void *arg);
@@ -166,6 +185,18 @@ ClockSweepTick(void)
 }
 
 /*
+ * Wake up the background writer.  The hand gives each buffer to a single process, so
+ * this happens once for each time that it sleeps.  As in StrategyGetBuffer(), at worst
+ * the latch is that of some other process.
+ */
+static pg_noinline void
+StrategyWakeCleaner(void)
+{
+	pg_atomic_write_u32(&StrategyControl->wakeAt, NO_WAKE);
+	SetLatch(&GetPGProcByNumber(INT_ACCESS_ONCE(StrategyControl->cleaner))->procLatch);
+}
+
+/*
  * StrategyGetBuffer
  *
  *	Called by the bufmgr to get the next candidate buffer to use in
@@ -242,8 +273,11 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 	{
 		uint64		old_buf_state;
 		uint64		local_buf_state;
+		uint32		victim = ClockSweepTick();
 
-		buf = GetBufferDescriptor(ClockSweepTick());
+		if (unlikely(victim == pg_atomic_read_u32(&StrategyControl->wakeAt)))
+			StrategyWakeCleaner();
+		buf = GetBufferDescriptor(victim);
 
 		/*
 		 * Check whether the buffer can be used and pin it if so. Do this
@@ -317,10 +351,9 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 }
 
 /*
- * StrategySyncStart -- tell BgBufferSync where to start syncing
+ * StrategySyncStart -- tell where the clock-sweep is
  *
- * The result is the buffer index of the best buffer to sync first.
- * BgBufferSync() will proceed circularly around the buffer array from there.
+ * The result is the buffer index that it will look at next.
  *
  * In addition, we return the completed-pass count (which is effectively
  * the higher-order bits of nextVictimBuffer) and the count of recent buffer
@@ -377,6 +410,78 @@ StrategyNotifyBgWriter(int bgwprocno)
 	SpinLockRelease(&StrategyControl->buffer_strategy_lock);
 }
 
+/*
+ * StrategyNextDirty -- the next victims that have to be written
+ *
+ * For the background writer.  Looks at the buffers from the hand on, as the
+ * clock-sweep will, for the next CLEAN_AHEAD ones that it would take now, and gives the
+ * dirty ones of them, the first to leave first.  ids has room for CLEAN_AHEAD.  Gives
+ * none if the first half of them is clean: the background writer sleeps until half of
+ * that half is gone, instead of writing each new one as soon as the hand moves.
+ *
+ * Changes nothing, and takes no lock: a buffer may be used again at any moment.
+ */
+int
+StrategyNextDirty(int *ids)
+{
+	const int	ahead = Min(CLEAN_AHEAD, Max(NBuffers / 16, 4));
+	const int	limit = Min(NBuffers, ahead * CLEAN_SCAN);
+	int			victims = 0;
+	int			n = 0;
+	bool		enough = false;
+
+	seen_hand = pg_atomic_read_u32(&StrategyControl->nextVictimBuffer) % NBuffers;
+	wake_after = limit / 4;
+	for (int i = 0; i < limit && victims < ahead; i++)
+	{
+		const int	id = (seen_hand + i) % NBuffers;
+		const uint64 state = pg_atomic_read_u64(&GetBufferDescriptor(id)->state);
+
+		if (BUF_STATE_GET_REFCOUNT(state) != 0 || BUF_STATE_GET_USAGECOUNT(state) != 0)
+			continue;
+		if (++victims == ahead / 4)
+			wake_after = i;
+		if (state & BM_DIRTY)
+		{
+			ids[n++] = id;
+			if (victims <= ahead / 2)
+				enough = true;
+		}
+	}
+	return enough ? n : 0;
+}
+
+/*
+ * StrategyCleanerSleeps -- the background writer is going to sleep, or is awake
+ *
+ * It is waked up when a quarter of the victims that the last StrategyNextDirty() saw are
+ * gone, or the hand has done a quarter of the way if there are few of them; at least as
+ * many are still clean then.  Returns false if the hand is already after that, so there
+ * is more to look at instead of sleeping.
+ */
+bool
+StrategyCleanerSleeps(bool sleeps)
+{
+	uint32		hand;
+
+	if (!sleeps)
+	{
+		pg_atomic_write_u32(&StrategyControl->wakeAt, NO_WAKE);
+		return true;
+	}
+
+	StrategyControl->cleaner = MyProcNumber;
+	pg_write_barrier();
+	pg_atomic_write_u32(&StrategyControl->wakeAt, (seen_hand + wake_after) % NBuffers);
+	/* the hand moves either before we read it, or after others can see wakeAt */
+	pg_memory_barrier();
+	hand = pg_atomic_read_u32(&StrategyControl->nextVictimBuffer) % NBuffers;
+	if ((hand + NBuffers - seen_hand) % NBuffers <= wake_after)
+		return true;
+	pg_atomic_write_u32(&StrategyControl->wakeAt, NO_WAKE);
+	return false;
+}
+
 
 /*
  * StrategyCtlShmemRequest -- request shared memory for the buffer
@@ -408,6 +513,9 @@ StrategyCtlShmemInit(void *arg)
 
 	/* No pending notification */
 	StrategyControl->bgwprocno = -1;
+
+	pg_atomic_init_u32(&StrategyControl->wakeAt, NO_WAKE);
+	StrategyControl->cleaner = 0;
 }
 
 

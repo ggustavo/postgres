@@ -591,6 +591,12 @@ extern bool StrategyRejectBuffer(BufferAccessStrategy strategy,
 extern int	StrategySyncStart(uint32 *complete_passes, uint32 *num_buf_alloc);
 extern void StrategyNotifyBgWriter(int bgwprocno);
 
+/* The background writer keeps clean so many of the next victims, at most */
+#define CLEAN_AHEAD				128
+
+extern int	StrategyNextDirty(int *ids);
+extern bool StrategyCleanerSleeps(bool sleeps);
+
 /* buf_table.c */
 extern uint32 BufTableHashCode(BufferTag *tagPtr);
 extern int	BufTableLookup(BufferTag *tagPtr, uint32 hashcode);
