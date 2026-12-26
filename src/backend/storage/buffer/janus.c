@@ -116,7 +116,7 @@
 #define JANUS_LOG2_E			1.442695f
 #define JANUS_CAUTION			0.85f	/* share of an effect that a decision counts on */
 #define JANUS_GROWTH			5		/* the notes are drawn again with 1/5 more news */
-#define JANUS_SKIP				4		/* a use in the first band teaches 1 time in 16 */
+#define JANUS_SKIP				4		/* a use in the first band teaches 1 time in 8 */
 
 /*
  * The signals of a page, each a row of the effects of its table: how much it was
