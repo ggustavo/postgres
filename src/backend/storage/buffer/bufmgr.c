@@ -2496,7 +2496,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	uint32		hash;
 	LWLock	   *partition_lock;
 	BufferTag	tag;
-	uint64		known;
+	uint32		known;
 
 	Assert(GetPrivateRefCount(BufferDescriptorGetBuffer(buf_hdr)) == 1);
 
@@ -2560,7 +2560,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 
 	LWLockRelease(partition_lock);
 
-	janus_on_evicted(buf_hdr->buf_id, &tag, known);
+	janus_on_evicted(&tag, known);
 
 	buf_state = pg_atomic_read_u64(&buf_hdr->state);
 	Assert(!(buf_state & (BM_DIRTY | BM_VALID | BM_TAG_VALID)));
@@ -2686,9 +2686,6 @@ again:
 		pgstat_count_io_op(IOOBJECT_RELATION, io_context,
 						   from_ring ? IOOP_REUSE : IOOP_EVICT, 1, 0);
 	}
-
-	if (!from_ring)
-		janus_victim_taken();
 
 	/*
 	 * If the buffer has an entry in the buffer mapping table, delete it. This
