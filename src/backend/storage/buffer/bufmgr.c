@@ -865,7 +865,7 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 		{
 			if (BufferTagsEqual(&tag, &bufHdr->tag))
 			{
-				janus_on_hit(bufHdr, false);
+				janus_on_hit(bufHdr, IOCONTEXT_NORMAL);
 				pgBufferUsage.shared_blks_hit++;
 				return true;
 			}
@@ -2245,7 +2245,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
 
-		janus_on_hit(buf, strategy != NULL);
+		janus_on_hit(buf, io_context);
 
 		*foundPtr = true;
 
@@ -2316,7 +2316,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
 
-		janus_on_hit(existing_buf_hdr, strategy != NULL);
+		janus_on_hit(existing_buf_hdr, io_context);
 
 		*foundPtr = true;
 
@@ -2870,7 +2870,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 	{
 		Block		buf_block;
 
-		janus_before_extend(&new_tag);
+		janus_before_extend(&new_tag, io_context);
 		buffers[i] = GetVictimBuffer(strategy, io_context);
 		buf_block = BufHdrGetBlock(GetBufferDescriptor(buffers[i] - 1));
 

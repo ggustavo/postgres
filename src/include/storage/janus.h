@@ -43,8 +43,8 @@ janus_competes(int buf_id)
 	return pg_atomic_read_u64(&JanusWords[buf_id]) != 0;
 }
 
-/* a page was found in the pool, and is pinned; in_ring: with a strategy */
-extern void janus_on_hit(struct BufferDesc *buf, bool in_ring);
+/* a page was found in the pool, and is pinned, with the strategy of this IOContext */
+extern void janus_on_hit(struct BufferDesc *buf, int io_context);
 
 /*
  * A page is about to be read, with the strategy of this IOContext.  Returns false if
@@ -53,8 +53,11 @@ extern void janus_on_hit(struct BufferDesc *buf, bool in_ring);
  */
 extern bool janus_before_load(const struct buftag *tag, int io_context);
 
-/* a page is about to be added to the relation of this tag; its block does not matter */
-extern void janus_before_extend(const struct buftag *tag);
+/*
+ * A page is about to be added to the relation of this tag; its block does not matter.
+ * That of a bulk load stays in the ring of its strategy.
+ */
+extern void janus_before_extend(const struct buftag *tag, int io_context);
 
 /*
  * The buffer, pinned by the caller, got the page of the last janus_before_load() or

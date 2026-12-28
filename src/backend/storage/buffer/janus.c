@@ -2234,13 +2234,13 @@ janus_before_load(const BufferTag *tag, int io_context)
 }
 
 void
-janus_before_extend(const BufferTag *tag)
+janus_before_extend(const BufferTag *tag, int io_context)
 {
 	janus_transaction(tag);
 	process.searched = false;
 	process.scanned = JANUS_NONE;
 	process.past.all = 0;
-	process.in_ring = false;
+	process.in_ring = io_context == IOCONTEXT_BULKWRITE;
 }
 
 /*
@@ -2361,8 +2361,12 @@ janus_on_use(BufferDesc *buf, JanusWord word, uint32 units, bool scan, uint32 no
 }
 
 void
-janus_on_hit(BufferDesc *buf, bool in_ring)
+janus_on_hit(BufferDesc *buf, int io_context)
 {
+	const bool	scan = io_context == IOCONTEXT_BULKREAD;
+
+	/* a VACUUM or a bulk load says nothing of who will use the page */
+	const bool	counts = io_context != IOCONTEXT_VACUUM && io_context != IOCONTEXT_BULKWRITE;
 	const JanusWord word = {.all = pg_atomic_read_u64(&JanusWords[buf->buf_id])};
 	const uint32 now = janus_now();
 
@@ -2372,10 +2376,10 @@ janus_on_hit(BufferDesc *buf, bool in_ring)
 		const uint32 units = janus_since(now, word.time);
 
 		/* a table scan says nothing of a page that others use */
-		if (units >= fixed.burst && (!in_ring || word.class >= JANUS_SCANNED))
-			janus_on_use(buf, word, units, in_ring, now);
+		if (units >= fixed.burst && counts && (!scan || word.class >= JANUS_SCANNED))
+			janus_on_use(buf, word, units, scan, now);
 	}
-	else
-		janus_on_ring_page(buf, in_ring, now);
+	else if (counts)
+		janus_on_ring_page(buf, scan, now);
 	janus_used(buf, now);
 }
