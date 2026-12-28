@@ -823,6 +823,33 @@ janus_next_of_run(void)
 }
 
 /*
+ * The pages of a run that may leave, for the next victims of this process.  start is the
+ * block of the first bit.
+ */
+static void
+janus_gather_run(const RelFileLocator *rlocator, uint32 place, uint32 starts,
+				 BlockNumber start, uint64 run)
+{
+	JanusRunning.rlocator = *rlocator;
+	JanusRunning.place = place;
+	JanusRunning.starts = starts;
+	JanusRunning.start = start;
+	JanusRunning.n = 0;
+	/* the last first: they leave from the end of the array */
+	for (; run != 0; run &= ~(UINT64CONST(1) << pg_leftmost_one_pos64(run)))
+	{
+		const int	bit = pg_leftmost_one_pos64(run);
+		const int32 buf = janus_of_scans(rlocator, start + bit);
+
+		if (buf >= 0)
+		{
+			JanusRunning.buf[JanusRunning.n] = buf;
+			JanusRunning.offset[JanusRunning.n++] = bit;
+		}
+	}
+}
+
+/*
  * The next page of the group that is leaving, or -1 if it is over.  The pages of a run,
  * that one read request brings back, leave together or stay together, by what they are
  * worth on average: a page that stays alone splits the request in two.  The process
@@ -839,30 +866,18 @@ janus_next_of_group(void)
 	while (buf < 0 && pg_atomic_read_u32(&janus->is_leaving) != 0 && janus_take_run(&g, &word, &run))
 	{
 		const uint64 scanned = janus_scanned_places();
-		const BlockNumber start = (g.group << JANUS_GROUP_SHIFT) + word * 64;
 		float		worth = 0;
-		int			n = 0;
 
-		/* the last first: they leave from the end of the array */
-		for (; run != 0; run &= ~(UINT64CONST(1) << pg_leftmost_one_pos64(run)))
+		janus_gather_run(&g.rlocator, g.place, g.starts,
+						 (g.group << JANUS_GROUP_SHIFT) + word * 64, run);
+		for (int i = 0; i < JanusRunning.n; i++)
 		{
-			const int	bit = pg_leftmost_one_pos64(run);
-			const int32 b = janus_of_scans(&g.rlocator, start + bit);
-			const JanusPage p = b >= 0 ? janus_page(b) : (JanusPage) {.all = JANUS_NO_PAGE};
+			const JanusPage p = janus_page(JanusRunning.buf[i]);
 
-			if (p.all == JANUS_NO_PAGE)
-				continue;
-			worth += janus_worth(b, p, scanned);
-			JanusRunning.buf[n] = b;
-			JanusRunning.offset[n++] = bit;
+			worth += p.all == JANUS_NO_PAGE ? 0 : janus_worth(JanusRunning.buf[i], p, scanned);
 		}
-		if (n == 0 || worth > 2 * g.limit * n)
-			continue;
-		JanusRunning.rlocator = g.rlocator;
-		JanusRunning.place = g.place;
-		JanusRunning.starts = g.starts;
-		JanusRunning.start = start;
-		JanusRunning.n = n;
+		if (worth > 2 * g.limit * JanusRunning.n)
+			JanusRunning.n = 0;
 		buf = janus_next_of_run();
 	}
 	return buf;
@@ -1004,10 +1019,21 @@ janus_worst_leaves(const BufferDesc *desc, float worth, float limit)
 
 		janus_set_float(&janus->level, level + (worth - level) / JANUS_LEVEL_KEEP);
 	}
-	/* a page of a scan does not leave alone: a hole costs one more read request */
+	/*
+	 * A page of a scan does not leave alone, for a hole costs one more read request: the
+	 * others of its run are the next victims, and then its group is looked at.
+	 */
 	if (p.all != JANUS_NO_PAGE && p.row % 2 != 0 && desc->tag.forkNum == MAIN_FORKNUM &&
 		(janus_scanned_places() >> place & 1) != 0 && janus_scan_runs(&rlocator, place))
-		(void) janus_group_leaves(&rlocator, place, JANUS_GROUP(desc->tag.blockNum), limit);
+	{
+		const BlockNumber block = desc->tag.blockNum;
+		const uint64 run = pg_atomic_read_u64(janus_in_pool(rlocator.relNumber, block)) &
+			JANUS_RUN_MASK << block % 64 / JANUS_RUN * JANUS_RUN;
+
+		(void) janus_group_leaves(&rlocator, place, JANUS_GROUP(block), limit);
+		janus_gather_run(&rlocator, place, janus_scan_starts(place), block - block % 64,
+						 run & ~(UINT64CONST(1) << block % 64));
+	}
 }
 
 /* are its lines near, and is there something to write? */
