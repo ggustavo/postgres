@@ -24,8 +24,9 @@
  *	Of 16 neighbours in JanusPages, a cache line, the one worth the least.  If it is
  *	not below the average of the last victims, 16 more, up to 64.  A block group that
  *	all the running scans of its table passed leaves whole, if it is worth less.  The
- *	page of a scan takes its group along.  A page of a scan that is worth no more than
- *	the last victims, and those of VACUUM and of bulk loads, stay in their ring.
+ *	page of a scan takes along the 16 blocks around it, that one read request brings
+ *	back.  A page of a scan that is worth no more than the last victims, and those of
+ *	VACUUM and of bulk loads, stay in their ring.
  *
  * Who writes
  *
@@ -1007,7 +1008,7 @@ janus_empty_pop(void)
 
 /* the worst page of the search leaves; its buffer is pinned */
 static void
-janus_worst_leaves(const BufferDesc *desc, float worth, float limit)
+janus_worst_leaves(const BufferDesc *desc, float worth)
 {
 	const JanusPage p = janus_page(desc->buf_id);
 	const RelFileLocator rlocator = BufTagGetRelFileLocator(&desc->tag);
@@ -1021,7 +1022,8 @@ janus_worst_leaves(const BufferDesc *desc, float worth, float limit)
 	}
 	/*
 	 * A page of a scan does not leave alone, for a hole costs one more read request: the
-	 * others of its run are the next victims, and then its group is looked at.
+	 * others of its run are the next victims.  The rest of its group is not judged, for
+	 * that is a lookup per page, and nearly always the answer of a moment ago.
 	 */
 	if (p.all != JANUS_NO_PAGE && p.row % 2 != 0 && desc->tag.forkNum == MAIN_FORKNUM &&
 		(janus_scanned_places() >> place & 1) != 0 && janus_scan_runs(&rlocator, place))
@@ -1030,7 +1032,6 @@ janus_worst_leaves(const BufferDesc *desc, float worth, float limit)
 		const uint64 run = pg_atomic_read_u64(janus_in_pool(rlocator.relNumber, block)) &
 			JANUS_RUN_MASK << block % 64 / JANUS_RUN * JANUS_RUN;
 
-		(void) janus_group_leaves(&rlocator, place, JANUS_GROUP(block), limit);
 		janus_gather_run(&rlocator, place, janus_scan_starts(place), block - block % 64,
 						 run & ~(UINT64CONST(1) << block % 64));
 	}
@@ -1078,7 +1079,6 @@ janus_get_victim(uint64 *buf_state)
 	for (int tries = 0; desc == NULL && tries < JANUS_TRIES; tries++)
 	{
 		JanusWorst	worst = {false};
-		float		limit;
 
 		buf = janus_from_group(&worst);
 		if (buf >= 0)
@@ -1086,12 +1086,12 @@ janus_get_victim(uint64 *buf_state)
 			desc = janus_pin(buf, buf_state);
 			continue;
 		}
-		limit = janus_limit(&worst);
+		(void) janus_limit(&worst);
 		if (worst.buf < 0)
 			break;
 		desc = janus_pin(worst.buf, buf_state);
 		if (desc != NULL)
-			janus_worst_leaves(desc, worst.worth, limit);
+			janus_worst_leaves(desc, worst.worth);
 	}
 	/* a page that only passes by a ring does not come in, but it takes a buffer now */
 	if (process.in_ring)
