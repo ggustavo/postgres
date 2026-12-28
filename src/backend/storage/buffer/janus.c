@@ -84,6 +84,8 @@
 #define JANUS_PERIODS		64		/* in one pool of pages that come in */
 #define JANUS_LINE			16		/* buffers in a cache line of JanusPages */
 #define JANUS_MAX_LINES		4
+#define JANUS_RUN			16		/* blocks of a read request, that leave together */
+#define JANUS_RUN_MASK		UINT64CONST(0xFFFF)
 #define JANUS_LESSONS		512		/* between two computations of a row */
 #define JANUS_KEEP			0.98f	/* of the counters, each time */
 #define JANUS_LEVEL_KEEP	64		/* the level follows the last 64 victims */
@@ -112,6 +114,7 @@ typedef union JanusPage
 } JanusPage;
 
 StaticAssertDecl(sizeof(JanusPage) == sizeof(uint32), "a JanusPage is one atomic");
+StaticAssertDecl(JANUS_RUN_MASK == (UINT64CONST(1) << JANUS_RUN) - 1, "a bit per page of a run");
 
 typedef struct JanusRow
 {
@@ -135,6 +138,18 @@ typedef struct JanusGroup
 	float		limit;			/* of what its pages may be worth */
 	uint64		left[JANUS_GROUP_WORDS];	/* a bit per page still to look at */
 } JanusGroup;
+
+/* the pages of a group that leave together: as many as one read request brings back */
+typedef struct JanusRun
+{
+	RelFileLocator rlocator;
+	uint32		place,			/* of the table, */
+				starts;			/* and how many scans had started there */
+	BlockNumber start;
+	int			n;
+	int32		buf[JANUS_RUN];
+	uint8		offset[JANUS_RUN];	/* of its block, from start */
+} JanusRun;
 
 typedef struct JanusShared
 {
@@ -179,6 +194,9 @@ static pg_atomic_uint64 *JanusInPool = NULL;	/* a bit per block; no tag, so with
 												 * mistakes */
 static int32 *JanusEmptyIds = NULL;
 static bool *JanusIsEmpty = NULL;	/* it is in the stack */
+
+/* what is left for the next victims of this process */
+static JanusRun JanusRunning;
 
 /* what a process knows of the page that it is loading */
 static struct
@@ -742,50 +760,112 @@ janus_group_leaves(const RelFileLocator *rlocator, uint32 place, uint32 group, f
 	return done;
 }
 
-/* the next page of the group that is leaving, or -1 if it is over */
+/* takes the next run of the group that is leaving; false if the group is over */
+static bool
+janus_take_run(JanusGroup *g, uint32 *word, uint64 *run)
+{
+	bool		saved,
+				over = true;
+
+	SpinLockAcquire(&janus->leaving_lock);
+	if (pg_atomic_read_u32(&janus->is_leaving) == 0)
+	{
+		SpinLockRelease(&janus->leaving_lock);
+		return false;
+	}
+	*g = janus->leaving;
+	/* a scan that started may want the others */
+	saved = g->starts != janus_scan_starts(g->place);
+	for (*word = 0; !saved && *word < JANUS_GROUP_WORDS; (*word)++)
+		if (g->left[*word] != 0)
+		{
+			const int	first = pg_rightmost_one_pos64(g->left[*word]) / JANUS_RUN * JANUS_RUN;
+
+			*run = g->left[*word] & JANUS_RUN_MASK << first;
+			janus->leaving.left[*word] &= ~*run;
+			over = false;
+			break;
+		}
+	if (over)
+		pg_atomic_write_u32(&janus->is_leaving, 0);
+	SpinLockRelease(&janus->leaving_lock);
+
+	if (saved)
+		janus_present_set(g->place, &g->rlocator, g->group << JANUS_GROUP_SHIFT);
+	return !over;
+}
+
+/* a page of the run that this process has, if it did not change; or -1 */
+static int32
+janus_next_of_run(void)
+{
+	if (JanusRunning.n > 0 && JanusRunning.starts != janus_scan_starts(JanusRunning.place))
+	{
+		JanusRunning.n = 0;
+		janus_present_set(JanusRunning.place, &JanusRunning.rlocator, JanusRunning.start);
+	}
+	while (JanusRunning.n > 0)
+	{
+		const int	i = --JanusRunning.n;
+		const int32 buf = JanusRunning.buf[i];
+		BufferDesc *desc = GetBufferDescriptor(buf);
+		const JanusPage p = janus_page(buf);
+		const uint64 state = pg_atomic_read_u64(&desc->state);
+
+		/* the tag is read without a lock: a wrong victim is only a worse one */
+		if (p.all != JANUS_NO_PAGE && p.row % 2 != 0 && desc->tag.forkNum == MAIN_FORKNUM &&
+			BUF_STATE_GET_REFCOUNT(state) == 0 && (state & BM_DIRTY) == 0 &&
+			desc->tag.blockNum == JanusRunning.start + JanusRunning.offset[i] &&
+			BufTagMatchesRelFileLocator(&desc->tag, &JanusRunning.rlocator))
+			return buf;
+	}
+	return -1;
+}
+
+/*
+ * The next page of the group that is leaving, or -1 if it is over.  The pages of a run,
+ * that one read request brings back, leave together or stay together, by what they are
+ * worth on average: a page that stays alone splits the request in two.  The process
+ * takes the whole run, for its next victims.
+ */
 static int32
 janus_next_of_group(void)
 {
-	while (pg_atomic_read_u32(&janus->is_leaving) != 0)
+	int32		buf = janus_next_of_run();
+	JanusGroup	g;
+	uint32		word;
+	uint64		run;
+
+	while (buf < 0 && pg_atomic_read_u32(&janus->is_leaving) != 0 && janus_take_run(&g, &word, &run))
 	{
-		JanusGroup	g;
-		uint32		w = 0;
-		bool		saved = false;
-		int32		buf;
+		const uint64 scanned = janus_scanned_places();
+		const BlockNumber start = (g.group << JANUS_GROUP_SHIFT) + word * 64;
+		float		worth = 0;
+		int			n = 0;
 
-		SpinLockAcquire(&janus->leaving_lock);
-		if (pg_atomic_read_u32(&janus->is_leaving) == 0)
+		/* the last first: they leave from the end of the array */
+		for (; run != 0; run &= ~(UINT64CONST(1) << pg_leftmost_one_pos64(run)))
 		{
-			SpinLockRelease(&janus->leaving_lock);
-			return -1;
-		}
-		g = janus->leaving;
-		while (w < JANUS_GROUP_WORDS && g.left[w] == 0)
-			w++;
-		/* a scan that started may want the others */
-		saved = g.starts != janus_scan_starts(g.place);
-		if (saved || w == JANUS_GROUP_WORDS)
-			pg_atomic_write_u32(&janus->is_leaving, 0);
-		else
-			janus->leaving.left[w] &= g.left[w] - 1;
-		SpinLockRelease(&janus->leaving_lock);
+			const int	bit = pg_leftmost_one_pos64(run);
+			const int32 b = janus_of_scans(&g.rlocator, start + bit);
+			const JanusPage p = b >= 0 ? janus_page(b) : (JanusPage) {.all = JANUS_NO_PAGE};
 
-		if (saved)
-			janus_present_set(g.place, &g.rlocator, g.group << JANUS_GROUP_SHIFT);
-		if (saved || w == JANUS_GROUP_WORDS)
-			return -1;
-		buf = janus_of_scans(&g.rlocator, (g.group << JANUS_GROUP_SHIFT) + w * 64 +
-							 pg_rightmost_one_pos64(g.left[w]));
-		if (buf >= 0)
-		{
-			const JanusPage p = janus_page(buf);
-
-			if (p.all != JANUS_NO_PAGE &&
-				janus_worth(buf, p, janus_scanned_places()) <= 2 * g.limit)
-				return buf;
+			if (p.all == JANUS_NO_PAGE)
+				continue;
+			worth += janus_worth(b, p, scanned);
+			JanusRunning.buf[n] = b;
+			JanusRunning.offset[n++] = bit;
 		}
+		if (n == 0 || worth > 2 * g.limit * n)
+			continue;
+		JanusRunning.rlocator = g.rlocator;
+		JanusRunning.place = g.place;
+		JanusRunning.starts = g.starts;
+		JanusRunning.start = start;
+		JanusRunning.n = n;
+		buf = janus_next_of_run();
 	}
-	return -1;
+	return buf;
 }
 
 /*
