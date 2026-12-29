@@ -136,7 +136,6 @@ typedef struct JanusGroup
 	uint32		place,			/* of the table, */
 				starts,			/* and how many scans had started there */
 				group;
-	float		limit;			/* of what its pages may be worth */
 	uint64		left[JANUS_GROUP_WORDS];	/* a bit per page still to look at */
 } JanusGroup;
 
@@ -742,9 +741,9 @@ janus_passed_group(uint32 place, RelFileLocator *rlocator, uint32 *group)
  * already, false.
  */
 static bool
-janus_group_leaves(const RelFileLocator *rlocator, uint32 place, uint32 group, float limit)
+janus_group_leaves(const RelFileLocator *rlocator, uint32 place, uint32 group)
 {
-	JanusGroup	g = {*rlocator, place, janus_scan_starts(place), group, limit};
+	JanusGroup	g = {*rlocator, place, janus_scan_starts(place), group};
 	bool		done;
 
 	for (uint32 w = 0; w < JANUS_GROUP_WORDS; w++)
@@ -851,10 +850,9 @@ janus_gather_run(const RelFileLocator *rlocator, uint32 place, uint32 starts,
 }
 
 /*
- * The next page of the group that is leaving, or -1 if it is over.  The pages of a run,
- * that one read request brings back, leave together or stay together, by what they are
- * worth on average: a page that stays alone splits the request in two.  The process
- * takes the whole run, for its next victims.
+ * The next page of the group that is leaving, or -1 if it is over.  The process takes a
+ * whole run, that one read request brings back, for its next victims: a page that stays
+ * alone splits the request in two.
  */
 static int32
 janus_next_of_group(void)
@@ -866,19 +864,8 @@ janus_next_of_group(void)
 
 	while (buf < 0 && pg_atomic_read_u32(&janus->is_leaving) != 0 && janus_take_run(&g, &word, &run))
 	{
-		const uint64 scanned = janus_scanned_places();
-		float		worth = 0;
-
 		janus_gather_run(&g.rlocator, g.place, g.starts,
 						 (g.group << JANUS_GROUP_SHIFT) + word * 64, run);
-		for (int i = 0; i < JanusRunning.n; i++)
-		{
-			const JanusPage p = janus_page(JanusRunning.buf[i]);
-
-			worth += p.all == JANUS_NO_PAGE ? 0 : janus_worth(JanusRunning.buf[i], p, scanned);
-		}
-		if (worth > 2 * g.limit * JanusRunning.n)
-			JanusRunning.n = 0;
 		buf = janus_next_of_run();
 	}
 	return buf;
@@ -931,7 +918,7 @@ janus_from_group(JanusWorst *worst)
 		limit = janus_limit(worst);
 		if (least > limit)
 			return -1;
-		if (!janus_group_leaves(&rlocator, place, group, limit))
+		if (!janus_group_leaves(&rlocator, place, group))
 			return found;		/* another process chose a group meanwhile */
 		/* with more groups than one in its bit, it is found again when they leave */
 		janus_group_taken(place, &rlocator, group);
