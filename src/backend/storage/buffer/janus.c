@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * janus.c
- *	  JANUS, the buffer replacement policy (Janus0.31).
+ *	  JANUS, the buffer replacement policy (Janus0.33).
  *
  * The page that leaves is the one that, going by what happened to the pages like it,
  * is used again least often for the time that it waits.
@@ -13,9 +13,11 @@
  *	  scans read the page.  A period is 1/64 of the pool in pages that come in.
  *	- JanusRows: per row, per number of uses (1, 2-3, 4-9, 10+) and per idle time (0,
  *	  1, 2-3, 4-7, ... periods), two numbers: how long pages waited like that, and
- *	  how many of them were used again.  JanusWorth is one divided by the other.
+ *	  how many of them were used again.  JanusWorth is what they say that a page of the
+ *	  row is worth: its uses to come divided by the time waited for them.
  *	- JanusGone: the last pages that left, by hash: when one comes back, it is a use
- *	  too.
+ *	  too.  Of those read in sequence, one in 16 speaks for the others: the scans would
+ *	  wipe out the memory of all the rest.
  *	- The bitmaps of the table scans (janus_scan.c), a bit per block group that each
  *	  one passed, and JanusInPool, a bit per block that may be in the pool.
  *
@@ -23,13 +25,13 @@
  *
  *	Of 16 neighbours in JanusPages, a cache line, the one worth the least.  If it is
  *	not below the average of the last victims, 16 more, up to 64.  A page that will be
- *	read again in sequence is worth 8 times less: it comes with others, and before it is
- *	asked for.  Before that search, a block group that all the running scans of its table
- *	passed leaves whole; if they have bitmaps, only if it is worth less than the page of
- *	a search, for other processes ask for pages like those by themselves.  The page of a
- *	scan takes along the 16 blocks around it, that one read request brings
- *	back.  A page of a scan that is worth no more than the last victims, and those of
- *	VACUUM and of bulk loads, stay in their ring.
+ *	read again in sequence is worth 16 times less: it comes with 15 others in a
+ *	request, and before it is asked for.  Before that search, a block group that all
+ *	the running scans of its table passed leaves whole; if they have bitmaps, only if
+ *	it is worth less than the page of a search, for other processes ask for pages like
+ *	those by themselves.  The page of a scan takes along the 16 blocks around it, that
+ *	one read request brings back.  A page of a scan that is worth no more than the
+ *	last victims, and those of VACUUM and of bulk loads, stay in their ring.
  *
  * Who writes
  *
@@ -91,12 +93,13 @@
 #define JANUS_RUN			16		/* blocks of a read request, that leave together */
 #define JANUS_RUN_MASK		UINT64CONST(0xFFFF)
 #define JANUS_LESSONS		512		/* between two computations of a row */
-#define JANUS_KEEP			0.98f	/* of the counters, each time */
+#define JANUS_MEMORY		256		/* pages that waited, of each idle time */
+#define JANUS_FEW			16		/* that count little beside those of the table */
 #define JANUS_LEVEL_KEEP	64		/* the level follows the last 64 victims */
 #define JANUS_TIME_KEEP		0.75f	/* of the speed, each period */
 #define JANUS_SOONEST		0.02f	/* periods until a scan comes, at least */
-#define JANUS_CHEAPER		8		/* times, to read a page in sequence than by itself */
-#define JANUS_SAMPLE		16		/* one of so many that only pass by a ring is remembered */
+#define JANUS_CHEAPER		16		/* times, to read a page in sequence than by itself: a request */
+#define JANUS_SAMPLE		16		/* one of so many pages read in sequence is remembered */
 #define JANUS_WAKE			8		/* lines ahead of the search that wake the background writer */
 #define JANUS_QUIET			16		/* times that it finds nothing to write, and it sleeps on */
 #ifndef JANUS_TRIES					/* the simulator has a single one */
@@ -399,40 +402,71 @@ janus_uses(JanusPage p)
 	return p.uses < 2 ? 0 : p.uses < 4 ? 1 : p.uses < 10 ? 2 : 3;
 }
 
+static float
+janus_age_length(uint32 a)
+{
+	return (float) (janus_age_start(a + 1) - janus_age_start(a));
+}
+
 /*
  * What a page is worth: the uses divided by the time waited for them, from its idle
- * time to the later one where that is best.  With few lessons, one use in ten times
- * that idle time.  The caller has the flag of the row.
+ * time to the later one where that is best.  Each idle time has its own rate of uses, and
+ * forgets only when it learns: a page used again at once says nothing of those that wait
+ * for long.  With few lessons, it is the rate of the table; with none, one use in ten
+ * times that idle time.  The caller has the flag of the row.
  */
 static void
 janus_compute(uint32 row)
 {
 	JanusRow   *r = &JanusRows[row];
+	float		table[JANUS_AGES];
 
+	for (uint32 a = 0; a < JANUS_AGES; a++)
+	{
+		float		back = 0.1f,
+					waited = (float) janus_age_start(a + 1);
+
+		for (uint32 u = 0; u < JANUS_USES; u++)
+		{
+			back += r->back[u][a];
+			waited += r->waited[u][a];
+		}
+		table[a] = back / waited;
+	}
 	for (uint32 u = 0; u < JANUS_USES; u++)
 	{
+		float		used[JANUS_AGES];	/* of the pages that wait this long, before they wait longer */
+
 		for (uint32 a = 0; a < JANUS_AGES; a++)
 		{
-			float		back = 0.1f,
+			const float few = JANUS_FEW * janus_age_length(a),
+						rate = (r->back[u][a] + few * table[a]) / (r->waited[u][a] + few);
+
+			used[a] = 1 - expf(-rate * janus_age_length(a));
+		}
+		for (uint32 a = 0; a < JANUS_AGES; a++)
+		{
+			float		back = 0,
 						waited = 0,
+						left = 1,
 						best = 0;
 
 			for (uint32 b = a; b < JANUS_AGES; b++)
 			{
-				float		worth;
-
-				back += r->back[u][b];
-				waited += r->waited[u][b];
-				worth = back / (waited + (float) janus_age_start(b + 1));
-				best = Max(best, worth);
+				/* those that are used wait half of it */
+				back += left * used[b];
+				waited += left * janus_age_length(b) * (1 - used[b] / 2);
+				left *= 1 - used[b];
+				best = Max(best, back / waited);
 			}
 			JanusWorth[row][u][a] = best;
 		}
 		for (uint32 a = 0; a < JANUS_AGES; a++)
-		{
-			r->waited[u][a] *= JANUS_KEEP;
-			r->back[u][a] *= JANUS_KEEP;
-		}
+			if (r->waited[u][a] > JANUS_MEMORY * janus_age_length(a))
+			{
+				r->waited[u][a] /= 2;
+				r->back[u][a] /= 2;
+			}
 	}
 	r->lessons = 0;
 }
@@ -514,13 +548,24 @@ janus_gone_tag(uint64 hash)
 	return ((uint32) (hash >> 32) ^ (uint32) hash << 12) | 1;
 }
 
+/* a page read in sequence comes and goes with others: one in so many speaks for them */
+static inline bool
+janus_speaks(uint64 hash, JanusPage p)
+{
+	return (hash >> 40 & (JANUS_SAMPLE - 1)) == 0 || p.row % 2 == 0 ||
+		(janus_sequential_places() >> p.row / 2 & 1) == 0;
+}
+
 /* the one that was in its place did not come back */
 static void
 janus_remember(uint64 hash, JanusPage p)
 {
-	const uint64 old = pg_atomic_exchange_u64(janus_gone_place(hash),
-											  (uint64) janus_gone_tag(hash) << 32 | p.all);
+	uint64		old;
 
+	if (!janus_speaks(hash, p))
+		return;
+	old = pg_atomic_exchange_u64(janus_gone_place(hash),
+								 (uint64) janus_gone_tag(hash) << 32 | p.all);
 	if (old != 0)
 		janus_learn((JanusPage) {.all = (uint32) old}, false);
 }
