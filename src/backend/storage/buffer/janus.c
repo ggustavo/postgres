@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * janus.c
- *	  JANUS, the buffer replacement policy (Janus0.33).
+ *	  JANUS, the buffer replacement policy (Janus0.34).
  *
  * The page that leaves is the one that, going by what happened to the pages like it,
  * is used again least often for the time that it waits.
@@ -16,8 +16,8 @@
  *	  how many of them were used again.  JanusWorth is what they say that a page of the
  *	  row is worth: its uses to come divided by the time waited for them.
  *	- JanusGone: the last pages that left, by hash: when one comes back, it is a use
- *	  too.  Of those read in sequence, one in 16 speaks for the others: the scans would
- *	  wipe out the memory of all the rest.
+ *	  too.  Of those read in sequence, one in 16 speaks for the others, and counts as
+ *	  16: the scans would wipe out the memory of all the rest.
  *	- The bitmaps of the table scans (janus_scan.c), a bit per block group that each
  *	  one passed, and JanusInPool, a bit per block that may be in the pool.
  *
@@ -471,9 +471,9 @@ janus_compute(uint32 row)
 	r->lessons = 0;
 }
 
-/* the page waited until now, and is used again or was forgotten */
+/* so many pages like this one waited until now, and are used again or were forgotten */
 static void
-janus_learn(JanusPage p, bool used)
+janus_learn(JanusPage p, bool used, uint32 pages)
 {
 	JanusRow   *r = &JanusRows[p.row];
 	const uint32 u = janus_uses(p),
@@ -483,11 +483,11 @@ janus_learn(JanusPage p, bool used)
 	if (!pg_atomic_test_set_flag(&r->busy))
 		return;
 	for (uint32 a = 0; a < last; a++)
-		r->waited[u][a] += (float) (janus_age_start(a + 1) - janus_age_start(a));
-	r->waited[u][last] += (float) (waited - janus_age_start(last)) + 0.5f;
+		r->waited[u][a] += (float) pages * janus_age_length(a);
+	r->waited[u][last] += (float) pages * ((float) (waited - janus_age_start(last)) + 0.5f);
 	if (used)
-		r->back[u][last]++;
-	if (++r->lessons >= JANUS_LESSONS)
+		r->back[u][last] += (float) pages;
+	if ((r->lessons += pages) >= JANUS_LESSONS)
 		janus_compute(p.row);
 	pg_atomic_clear_flag(&r->busy);
 }
@@ -549,11 +549,10 @@ janus_gone_tag(uint64 hash)
 }
 
 /* a page read in sequence comes and goes with others: one in so many speaks for them */
-static inline bool
-janus_speaks(uint64 hash, JanusPage p)
+static inline uint32
+janus_speaks_for(JanusPage p)
 {
-	return (hash >> 40 & (JANUS_SAMPLE - 1)) == 0 || p.row % 2 == 0 ||
-		(janus_sequential_places() >> p.row / 2 & 1) == 0;
+	return p.row % 2 == 0 || (janus_sequential_places() >> p.row / 2 & 1) == 0 ? 1 : JANUS_SAMPLE;
 }
 
 /* the one that was in its place did not come back */
@@ -562,12 +561,16 @@ janus_remember(uint64 hash, JanusPage p)
 {
 	uint64		old;
 
-	if (!janus_speaks(hash, p))
+	if ((hash >> 40) % janus_speaks_for(p) != 0)
 		return;
 	old = pg_atomic_exchange_u64(janus_gone_place(hash),
 								 (uint64) janus_gone_tag(hash) << 32 | p.all);
 	if (old != 0)
-		janus_learn((JanusPage) {.all = (uint32) old}, false);
+	{
+		const JanusPage forgotten = {.all = (uint32) old};
+
+		janus_learn(forgotten, false, janus_speaks_for(forgotten));
+	}
 }
 
 /* is the page remembered?  Only once: it is in the pool from now on */
@@ -1224,7 +1227,7 @@ janus_before_load(const BufferTag *tag, int io_context)
 	process.coming = janus_first_use(tag, scan);
 	if (janus_came_back(hash, &past))
 	{
-		janus_learn(past, true);
+		janus_learn(past, true, janus_speaks_for(past));
 		process.coming = janus_used(past, scan);
 	}
 	if (io_context == IOCONTEXT_BULKREAD && pg_atomic_read_u32(&janus->nempty) == 0)
@@ -1237,7 +1240,7 @@ janus_before_load(const BufferTag *tag, int io_context)
 		{
 			/* not worth a buffer: it stays in the ring, and some are remembered */
 			process.in_ring = true;
-			if ((hash >> 40 & (JANUS_SAMPLE - 1)) == 0)
+			if ((hash >> 40) % JANUS_SAMPLE == 0)
 				janus_remember(hash, p);
 		}
 	}
@@ -1320,6 +1323,6 @@ janus_on_hit(BufferDesc *buf, int io_context)
 
 		/* of the uses at the same time, only one counts */
 		if (pg_atomic_compare_exchange_u32(&JanusPages[buf->buf_id], &old, next.all))
-			janus_learn(p, true);
+			janus_learn(p, true, 1);
 	}
 }
