@@ -22,9 +22,12 @@
  * Who leaves
  *
  *	Of 16 neighbours in JanusPages, a cache line, the one worth the least.  If it is
- *	not below the average of the last victims, 16 more, up to 64.  A block group that
- *	all the running scans of its table passed leaves whole, if it is worth less.  The
- *	page of a scan takes along the 16 blocks around it, that one read request brings
+ *	not below the average of the last victims, 16 more, up to 64.  A page that will be
+ *	read again in sequence is worth 8 times less: it comes with others, and before it is
+ *	asked for.  Before that search, a block group that all the running scans of its table
+ *	passed leaves whole; if they have bitmaps, only if it is worth less than the page of
+ *	a search, for other processes ask for pages like those by themselves.  The page of a
+ *	scan takes along the 16 blocks around it, that one read request brings
  *	back.  A page of a scan that is worth no more than the last victims, and those of
  *	VACUUM and of bulk loads, stay in their ring.
  *
@@ -92,6 +95,7 @@
 #define JANUS_LEVEL_KEEP	64		/* the level follows the last 64 victims */
 #define JANUS_TIME_KEEP		0.75f	/* of the speed, each period */
 #define JANUS_SOONEST		0.02f	/* periods until a scan comes, at least */
+#define JANUS_CHEAPER		8		/* times, to read a page in sequence than by itself */
 #define JANUS_SAMPLE		16		/* one of so many that only pass by a ring is remembered */
 #define JANUS_WAKE			8		/* lines ahead of the search that wake the background writer */
 #define JANUS_QUIET			16		/* times that it finds nothing to write, and it sleeps on */
@@ -539,6 +543,13 @@ janus_came_back(uint64 hash, JanusPage *p)
  *-------------------------------------------------------------------------
  */
 
+/* of reading again a page of the scans of this place, 1 being that of a page by itself */
+static inline float
+janus_cost(uint32 place, uint64 sequential)
+{
+	return (sequential >> place & 1) != 0 ? 1.0f / JANUS_CHEAPER : 1.0f;
+}
+
 /* a running scan will read it: one use in the time until then */
 static float
 janus_worth_to_scans(const BufferTag *tag, uint32 place, ProcNumber reader)
@@ -554,14 +565,23 @@ janus_worth_to_scans(const BufferTag *tag, uint32 place, ProcNumber reader)
 	if (o.next > PG_INT64_MAX)
 		return 0;
 	periods = (float) o.next * janus_float(&janus->speed);
-	return 1 / Max(periods, JANUS_SOONEST);
+	return janus_cost(place, janus_sequential_places()) / Max(periods, JANUS_SOONEST);
 }
 
-/* scanned: the places with running scans */
+/* going by the pages like it */
 static inline float
-janus_worth(int32 buf, JanusPage p, uint64 scanned)
+janus_worth_so_far(JanusPage p, uint32 idle, uint64 sequential)
 {
-	const float w = JanusWorth[p.row][janus_uses(p)][janus_age(janus_idle(p))];
+	const float w = JanusWorth[p.row][janus_uses(p)][janus_age(idle)];
+
+	return p.row % 2 != 0 ? w * janus_cost(p.row / 2, sequential) : w;
+}
+
+/* scanned, sequential: the places with running scans, and with no bitmap */
+static inline float
+janus_worth(int32 buf, JanusPage p, uint64 scanned, uint64 sequential)
+{
+	const float w = janus_worth_so_far(p, janus_idle(p), sequential);
 	float		to_scans;
 
 	if (likely((scanned >> (p.row / 2) & 1) == 0))
@@ -596,7 +616,8 @@ static JanusWorst
 janus_search(uint64 *cleaner_line)
 {
 	const uint32 all = janus_lines();
-	const uint64 scanned = janus_scanned_places();
+	const uint64 scanned = janus_scanned_places(),
+				sequential = janus_sequential_places();
 	const float level = janus_float(&janus->level);
 	JanusWorst	worst = {true, -1, INFINITY};
 
@@ -611,7 +632,8 @@ janus_search(uint64 *cleaner_line)
 		for (int32 buf = from; buf < end; buf++)
 		{
 			const JanusPage p = janus_page(buf);
-			const float w = p.all == JANUS_NO_PAGE ? 0 : janus_worth(buf, p, scanned);
+			const float w = p.all == JANUS_NO_PAGE ? 0 :
+				janus_worth(buf, p, scanned, sequential);
 
 			if (w < worst.worth &&
 				BUF_STATE_GET_REFCOUNT(pg_atomic_read_u64(&GetBufferDescriptor(buf)->state)) == 0)
@@ -872,8 +894,8 @@ janus_next_of_group(void)
 }
 
 /*
- * A page of the group that is leaving, or of a new one, that all the scans passed and
- * that is worth less than any other victim; or -1.
+ * A page of the group that is leaving, or of a new one, that all the scans passed; or -1.
+ * With bitmaps, the group has to be worth less than any other victim.
  */
 static int32
 janus_from_group(JanusWorst *worst)
@@ -882,7 +904,8 @@ janus_from_group(JanusWorst *worst)
 	{
 		int32		buf = janus_next_of_group(),
 					found = -1;
-		const uint64 scanned = janus_scanned_places();
+		const uint64 scanned = janus_scanned_places(),
+					sequential = janus_sequential_places();
 		float		least = INFINITY,
 					limit;
 		RelFileLocator rlocator = {0};
@@ -903,7 +926,7 @@ janus_from_group(JanusWorst *worst)
 			if (buf < 0)
 				continue;
 			p = janus_page(buf);
-			w = p.all == JANUS_NO_PAGE ? INFINITY : janus_worth(buf, p, scanned);
+			w = p.all == JANUS_NO_PAGE ? INFINITY : janus_worth(buf, p, scanned, sequential);
 			if (w < least)
 			{
 				least = w;
@@ -916,7 +939,7 @@ janus_from_group(JanusWorst *worst)
 		if (found < 0)
 			return -1;
 		limit = janus_limit(worst);
-		if (least > limit)
+		if (least > limit && (sequential >> place & 1) == 0)
 			return -1;
 		if (!janus_group_leaves(&rlocator, place, group))
 			return found;		/* another process chose a group meanwhile */
@@ -1163,7 +1186,7 @@ janus_before_load(const BufferTag *tag, int io_context)
 	{
 		const JanusPage p = process.coming;
 		const float to_scans = janus_worth_to_scans(tag, janus_table_place(tag->relNumber), MyProcNumber),
-					worth = JanusWorth[p.row][janus_uses(p)][0];
+					worth = janus_worth_so_far(p, 0, janus_sequential_places());
 
 		if (Max(worth, to_scans) <= janus_float(&janus->level))
 		{

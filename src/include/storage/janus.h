@@ -181,6 +181,7 @@ extern JanusOutlook janus_scan_outlook(const RelFileLocator *rlocator, uint32 pl
 									   BlockNumber block, ProcNumber reader);
 
 extern uint64 janus_scanned_places(void);
+extern uint64 janus_sequential_places(void);
 extern uint32 janus_scan_starts(uint32 place);
 extern bool janus_scan_runs(const RelFileLocator *rlocator, uint32 place);
 extern bool janus_scan_is_bitmap(const RelFileLocator *rlocator, uint32 place);

@@ -131,7 +131,8 @@ typedef struct JanusScanShared
 	slock_t		free_lock;
 	int			first_free;
 	uint64		last_id;		/* both under free_lock */
-	pg_atomic_uint64 scanned;	/* a bit per place with scans */
+	pg_atomic_uint64 scanned;	/* a bit per place with scans, */
+	pg_atomic_uint64 by_bitmap; /* and per place where the last one has a bitmap */
 	pg_atomic_uint32 first_speed;	/* of a scan that starts, a float */
 	JanusScan	scan[FLEXIBLE_ARRAY_MEMBER];
 } JanusScanShared;
@@ -197,6 +198,7 @@ JanusScanShmemInit(void *arg)
 			pg_atomic_init_u64(&scans->place[i].p.present[w], 0);
 	}
 	pg_atomic_init_u64(&scans->scanned, 0);
+	pg_atomic_init_u64(&scans->by_bitmap, 0);
 	SpinLockInit(&scans->free_lock);
 	scans->first_free = 0;
 	pg_atomic_init_u32(&scans->first_speed, scan_bits(JANUS_FIRST_SPEED));
@@ -450,6 +452,7 @@ static void
 scan_add(JanusScan *scan, JanusLocalScan *local)
 {
 	JanusScanPlace *place = &scans->place[scan->place].p;
+	const uint64 bit = UINT64CONST(1) << scan->place;
 
 	scan_passed_init(scan, local);
 	LWLockAcquire(&place->lock, LW_EXCLUSIVE);
@@ -459,7 +462,11 @@ scan_add(JanusScan *scan, JanusLocalScan *local)
 	scan->next = place->first;
 	place->first = scan - scans->scan;
 	pg_atomic_fetch_add_u32(&place->nscans, 1);
-	pg_atomic_fetch_or_u64(&scans->scanned, UINT64CONST(1) << scan->place);
+	pg_atomic_fetch_or_u64(&scans->scanned, bit);
+	if (scan->type == JANUS_BITMAP)
+		pg_atomic_fetch_or_u64(&scans->by_bitmap, bit);
+	else
+		pg_atomic_fetch_and_u64(&scans->by_bitmap, ~bit);
 	scan_list_changed(place);
 	LWLockRelease(&place->lock);
 
@@ -941,6 +948,13 @@ uint64
 janus_scanned_places(void)
 {
 	return pg_atomic_read_u64(&scans->scanned);
+}
+
+/* the places where the last scan that started, running or not, has no bitmap */
+uint64
+janus_sequential_places(void)
+{
+	return ~pg_atomic_read_u64(&scans->by_bitmap);
 }
 
 /* how many scans started in this place */
