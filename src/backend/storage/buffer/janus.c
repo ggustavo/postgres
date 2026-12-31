@@ -1,8 +1,12 @@
 /*-------------------------------------------------------------------------
  *
  * janus.c
- *	  JANUS, the buffer replacement policy (EXP-53 iter1: 0.35 sampling +
- *	  0.36 chunk admission/cleaner reuse + priority victim scoring + CPU opts).
+ *	  JANUS, the buffer replacement policy (Janus0.37).
+ *
+ *	  Extends Janus0.34 with live + ghost exposure sampling (0.35), chunk
+ *	  admission up to 128 blocks, atomic cleaner victim hints published only
+ *	  after SyncOneBuffer completes with 1-batch adaptive anticipation (0.36),
+ *	  and cumulative adaptive sequential-vs-random read cost ratio.
  *
  * The page that leaves is the one that, going by what happened to the pages like it,
  * is used again least often for the time that it waits.
@@ -104,7 +108,7 @@
 #define JANUS_SOONEST		0.02f	/* periods until a scan comes, at least */
 #define JANUS_CHEAPER		16		/* times, to read a page in sequence than by itself: a request */
 #define JANUS_SAMPLE		16		/* one of so many pages read in sequence is remembered */
-#define JANUS_WAKE			8		/* lines ahead of the search that wake the background writer */
+#define JANUS_WAKE			12		/* lines ahead of the search that wake the background writer */
 #define JANUS_HINT_SLOTS	128		/* power of 2 >= 2 * JANUS_CLEAN for cleaner victim reuse */
 #define JANUS_QUIET			16		/* times that it finds nothing to write, and it sleeps on */
 #ifndef JANUS_TRIES					/* the simulator has a single one */
@@ -176,7 +180,8 @@ typedef struct JanusShared
 	pg_atomic_uint64 loads;		/* pages that came in, and buffers given to rings */
 	pg_atomic_uint32 sample_pool;
 	pg_atomic_uint32 sample_gone;
-	pg_atomic_uint32 io_rate[2];	/* EWMA ns/block: [0]=NORMAL, [1]=BULKREAD */
+	pg_atomic_uint64 io_ns[2];		/* cumulative read ns: [0]=NORMAL, [1]=BULKREAD */
+	pg_atomic_uint64 io_blks[2];	/* cumulative read blocks: [0]=NORMAL, [1]=BULKREAD */
 	pg_atomic_uint32 seq_cost;		/* bulk_rate / norm_rate, clamped [1/256, 1] */
 	char		pad2[PG_CACHE_LINE_SIZE];
 
@@ -243,6 +248,7 @@ typedef struct JanusWorst
 	int32		buf;			/* -1: all in use */
 	float		worth;
 	bool		was_cleaned;
+	bool		is_dirty;
 } JanusWorst;
 
 typedef struct JanusSearchMeta
@@ -318,8 +324,10 @@ JanusShmemInit(void *arg)
 	pg_atomic_init_u64(&janus->loads, 0);
 	pg_atomic_init_u32(&janus->sample_pool, 0);
 	pg_atomic_init_u32(&janus->sample_gone, 0);
-	pg_atomic_init_u32(&janus->io_rate[0], 0);
-	pg_atomic_init_u32(&janus->io_rate[1], 0);
+	pg_atomic_init_u64(&janus->io_ns[0], 0);
+	pg_atomic_init_u64(&janus->io_ns[1], 0);
+	pg_atomic_init_u64(&janus->io_blks[0], 0);
+	pg_atomic_init_u64(&janus->io_blks[1], 0);
 	{
 		const float init_cost = 1.0f / JANUS_CHEAPER;
 		uint32		bits;
@@ -749,6 +757,7 @@ janus_cost(uint32 place, uint64 sequential)
 /*
  * Observe real read I/O cost (submission + wait ns and block count) per IOContext so
  * sequential BULKREAD cost reflects the actual SSD/HDD/AIO ratio vs random NORMAL reads.
+ * Uses cumulative 64-bit counters for deterministic convergence without EWMA races.
  */
 void
 janus_on_read_io(int io_context, uint64 ns, uint32 blocks)
@@ -768,26 +777,37 @@ janus_on_read_io(int io_context, uint64 ns, uint32 blocks)
 
 	local_ns[idx] += ns;
 	local_blks[idx] += blocks;
-	if (local_blks[idx] >= 256)
+	if (local_blks[idx] >= 64 || local_ns[idx] >= UINT64CONST(1000000))
 	{
-		const float rate = (float) local_ns[idx] / (float) local_blks[idx];
-		const float prev = janus_float(&janus->io_rate[idx]);
-		const float next = (prev > 0.0f) ? (0.9f * prev + 0.1f * rate) : rate;
-		float		norm_r,
-					bulk_r;
+		uint64		norm_ns,
+					norm_blks,
+					bulk_ns,
+					bulk_blks;
 
-		janus_set_float(&janus->io_rate[idx], next);
+		(void) pg_atomic_fetch_add_u64(&janus->io_ns[idx], local_ns[idx]);
+		if (local_blks[idx] > 0)
+			(void) pg_atomic_fetch_add_u64(&janus->io_blks[idx], local_blks[idx]);
 		local_ns[idx] = 0;
 		local_blks[idx] = 0;
 
-		norm_r = janus_float(&janus->io_rate[0]);
-		bulk_r = janus_float(&janus->io_rate[1]);
-		if (norm_r > 0.0f && bulk_r > 0.0f)
+		norm_blks = pg_atomic_read_u64(&janus->io_blks[0]);
+		bulk_blks = pg_atomic_read_u64(&janus->io_blks[1]);
+		if (norm_blks >= 1024 && bulk_blks >= 4096)
 		{
-			float ratio = bulk_r / Max(norm_r, 1.0f);
+			double		norm_r,
+						bulk_r;
+			float		ratio;
 
-			ratio = Max(1.0f / 256.0f, Min(ratio, 1.0f));
-			janus_set_float(&janus->seq_cost, ratio);
+			norm_ns = pg_atomic_read_u64(&janus->io_ns[0]);
+			bulk_ns = pg_atomic_read_u64(&janus->io_ns[1]);
+			norm_r = (double) norm_ns / (double) norm_blks;
+			bulk_r = (double) bulk_ns / (double) bulk_blks;
+			if (norm_r > 0.0 && bulk_r > 0.0)
+			{
+				ratio = (float) (bulk_r / norm_r);
+				ratio = Max(1.0f / 256.0f, Min(ratio, 1.0f));
+				janus_set_float(&janus->seq_cost, ratio);
+			}
 		}
 	}
 }
@@ -844,12 +864,6 @@ janus_page(int32 buf)
 	return (JanusPage) {.all = pg_atomic_read_u32(&JanusPages[buf])};
 }
 
-static inline bool
-janus_is_dirty(int32 buf)
-{
-	return (pg_atomic_read_u64(&GetBufferDescriptor(buf)->state) & BM_DIRTY) != 0;
-}
-
 /*-------------------------------------------------------------------------
  * The search
  *-------------------------------------------------------------------------
@@ -872,7 +886,7 @@ janus_search(uint64 *cleaner_line, JanusSearchMeta *meta)
 		(scanned != 0 || pg_atomic_read_u32(&janus->quiet) >= JANUS_QUIET) &&
 		pg_atomic_read_u32(&janus->pending_dirty) == 0;
 	const float level = janus_float(&janus->level);
-	JanusWorst	worst = {true, -1, INFINITY, false};
+	JanusWorst	worst = {true, -1, INFINITY, false, false};
 	int32		rejected = -1;
 	float		rw = INFINITY;
 	bool		rejected_cleaned = false;
@@ -906,16 +920,16 @@ janus_search(uint64 *cleaner_line, JanusSearchMeta *meta)
 			if (w <= worst.worth)
 			{
 				const uint64 state = pg_atomic_read_u64(&GetBufferDescriptor(buf)->state);
+				const bool	is_dirty = (state & BM_DIRTY) != 0;
 
 				if (BUF_STATE_GET_REFCOUNT(state) != 0)
 					continue;
 				if (w == worst.worth)
 				{
-					if (!prefer_clean || worst.buf < 0 || (state & BM_DIRTY) != 0 ||
-						!janus_is_dirty(worst.buf))
+					if (!prefer_clean || worst.buf < 0 || is_dirty || !worst.is_dirty)
 						continue;
 				}
-				if (defer_dirty && (state & BM_DIRTY) != 0)
+				if (defer_dirty && is_dirty)
 				{
 					if (w < rw)
 					{
@@ -928,6 +942,7 @@ janus_search(uint64 *cleaner_line, JanusSearchMeta *meta)
 				worst.worth = w;
 				worst.buf = buf;
 				worst.was_cleaned = (line < cleaned);
+				worst.is_dirty = is_dirty;
 				if (meta != NULL)
 				{
 					meta->k = lines;
@@ -950,6 +965,7 @@ janus_search(uint64 *cleaner_line, JanusSearchMeta *meta)
 			worst.buf = rejected;
 			worst.worth = rw;
 			worst.was_cleaned = rejected_cleaned;
+			worst.is_dirty = true;
 		}
 		else
 		{
@@ -980,7 +996,7 @@ janus_pack_hint(uint64 start, uint32 lines, uint32 k, uint32 j, uint32 page_all)
 static JanusWorst
 janus_try_hint(void)
 {
-	JanusWorst	miss = {false, -1, INFINITY, false};
+	JanusWorst	miss = {false, -1, INFINITY, false, false};
 	const uint64 scanned = janus_scanned_places();
 	uint64		hand,
 				cleaned,
@@ -1025,7 +1041,8 @@ janus_try_hint(void)
 		.searched = true,
 		.buf = buf,
 		.worth = p.all == JANUS_NO_PAGE ? 0 : janus_worth_so_far(p, janus_idle(p), janus_sequential_places()),
-		.was_cleaned = true
+		.was_cleaned = true,
+		.is_dirty = false
 	};
 }
 
@@ -1045,7 +1062,7 @@ janus_limit(JanusWorst *worst)
 			if (janus_float(&janus->level) == 0)	/* no victim yet */
 				janus_set_float(&janus->level, worst->worth);
 			/* a page that this process has to write: the background writer is needed */
-			if (janus_is_dirty(worst->buf))
+			if (worst->is_dirty)
 			{
 				if (pg_atomic_read_u32(&janus->quiet) != 0)
 					pg_atomic_write_u32(&janus->quiet, 0);
@@ -1511,9 +1528,21 @@ janus_cleaner_sleeps(bool sleeps)
 	pg_atomic_write_u32(&janus->cleaner, (uint32) (sleeps ? MyProcNumber : INVALID_PROC_NUMBER));
 }
 
-/* the same search as that of the victims, ahead of it: which ones are dirty? */
+/* exported for CleanUntilDelay() re-check after advertising sleep */
+bool
+janus_cleaner_needed(void)
+{
+	return janus_wants_cleaner();
+}
+
+/*
+ * First half of a bgwriter batch: scan ahead of the victims, populate candidate hints,
+ * and return dirty buffers to write.  janus->cleaned is NOT advanced until
+ * janus_cleaner_done() runs after SyncOneBuffer finishes, so foreground backends never
+ * see a hint whose dirty page is still unwritten.
+ */
 int
-janus_next_dirty(int *ids)
+janus_next_dirty_start(int *ids, uint64 *cleaned_to)
 {
 	const bool	boost = pg_atomic_read_u32(&janus->cleaner_boost) != 0;
 	const uint64 ahead = boost ? (2 * JANUS_CLEAN) : JANUS_CLEAN;
@@ -1523,6 +1552,7 @@ janus_next_dirty(int *ids)
 	uint32		pending;
 	int			n = 0;
 
+	*cleaned_to = 0;
 	if (!janus_wants_cleaner())
 		return 0;
 	pending = pg_atomic_exchange_u32(&janus->pending_dirty, 0);
@@ -1552,17 +1582,43 @@ janus_next_dirty(int *ids)
 			}
 			pg_atomic_write_u64(&janus->hints[slot], hint);
 		}
-		if (worst.buf >= 0 && janus_is_dirty(worst.buf))
+		if (worst.buf >= 0 && worst.is_dirty)
 			ids[n++] = worst.buf;
 	}
+	*cleaned_to = line;
+	return n;
+}
+
+/*
+ * Second half of a bgwriter batch: called after SyncOneBuffer completes for all ids
+ * returned by janus_next_dirty_start().  Publishes the new cleaned cursor and hints.
+ */
+void
+janus_cleaner_done(uint64 cleaned_to, int n_dirty)
+{
+	uint64		cur = pg_atomic_read_u64(&janus->cleaned);
+
 	pg_write_barrier();
-	pg_atomic_write_u64(&janus->cleaned, line);
+	while (cleaned_to > cur &&
+		   !pg_atomic_compare_exchange_u64(&janus->cleaned, &cur, cleaned_to))
+		;
 	pg_atomic_write_u32(&janus->cleaner_boost, 0);
 	/* if all is clean, it is not worth to wake it up until a dirty victim is seen */
-	if (n == 0)
+	if (n_dirty == 0)
 		pg_atomic_fetch_add_u32(&janus->quiet, 1);
 	else
 		pg_atomic_write_u32(&janus->quiet, 0);
+}
+
+/* convenience wrapper for single-step callers (janus_server_sim) */
+int
+janus_next_dirty(int *ids)
+{
+	uint64		cleaned_to = 0;
+	const int	n = janus_next_dirty_start(ids, &cleaned_to);
+
+	if (cleaned_to > 0 || n > 0)
+		janus_cleaner_done(cleaned_to, n);
 	return n;
 }
 

@@ -90,6 +90,9 @@ extern struct BufferDesc *janus_get_victim(uint64 *buf_state);
 #define JANUS_CLEAN		32
 
 extern void janus_cleaner_sleeps(bool sleeps);
+extern bool janus_cleaner_needed(void);
+extern int	janus_next_dirty_start(int *ids, uint64 *cleaned_to);
+extern void janus_cleaner_done(uint64 cleaned_to, int n_dirty);
 extern int	janus_next_dirty(int *ids);
 
 /*-------------------------------------------------------------------------

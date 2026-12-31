@@ -113,6 +113,11 @@ CleanUntilDelay(WritebackContext *wb_context, bool *can_hibernate)
 		}
 
 		janus_cleaner_sleeps(bgwriter_lru_maxpages > 0);
+		if (bgwriter_lru_maxpages > 0 && janus_cleaner_needed())
+		{
+			janus_cleaner_sleeps(false);
+			continue;
+		}
 		rc = WaitLatch(MyLatch,
 					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 					   left /* ms */ , WAIT_EVENT_BGWRITER_MAIN);

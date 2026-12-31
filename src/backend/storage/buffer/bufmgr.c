@@ -3935,6 +3935,7 @@ int
 BgBufferClean(WritebackContext *wb_context)
 {
 	int			ids[JANUS_CLEAN];
+	uint64		cleaned_to = 0;
 	int			num_dirty;
 	int			num_written = 0;
 
@@ -3942,10 +3943,12 @@ BgBufferClean(WritebackContext *wb_context)
 		return 0;
 
 	/* they are listed first, so that nothing is written with a lock of the policy held */
-	num_dirty = janus_next_dirty(ids);
+	num_dirty = janus_next_dirty_start(ids, &cleaned_to);
 	for (int i = 0; i < num_dirty; i++)
 		if (SyncOneBuffer(ids[i], true, wb_context) & BUF_WRITTEN)
 			num_written++;
+	if (cleaned_to > 0 || num_dirty > 0)
+		janus_cleaner_done(cleaned_to, num_dirty);
 
 	PendingBgWriterStats.buf_written_clean += num_written;
 	return num_written;
