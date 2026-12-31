@@ -3,12 +3,12 @@
  * janus.c
  *	  JANUS, the buffer replacement policy (Janus0.37).
  *
- *	  Extends Janus0.34 with live + ghost exposure sampling (16 scattered lines
- *	  per period, prefetched before locking JanusRows) (0.35), 16-block chunk
- *	  admission matching JANUS_RUN, 128-slot post-sync atomic cleaner victim
- *	  hints with 1-batch adaptive anticipation, JANUS_WAKE=12, CleanUntilDelay
- *	  recheck (0.36), and victim-search CPU optimizations (w >= best early
- *	  skip, early w == 0 break, cached is_dirty).
+ *	  Extends Janus0.34 with live + ghost exposure sampling (prefetched
+ *	  before locking JanusRows) (0.35), 128-block chunk admission, 128-slot
+ *	  post-sync atomic cleaner victim hints with pg_read_barrier() and
+ *	  1-batch adaptive anticipation, JANUS_WAKE=12, CleanUntilDelay recheck
+ *	  (0.36), victim-search CPU optimizations (w >= best early skip, early
+ *	  w == 0 break, cached is_dirty), and fixed JANUS_CHEAPER=16.
  *
  * The page that leaves is the one that, going by what happened to the pages like it,
  * is used again least often for the time that it waits.
@@ -504,7 +504,7 @@ janus_tick(void)
 {
 	const uint64 loads = pg_atomic_add_fetch_u64(&janus->loads, 1);
 	const uint64 p_loads = Max((uint64) NBuffers / JANUS_PERIODS, 1);
-	const uint64 step = Max(p_loads / JANUS_SAMPLE_TICKS, 1);
+	const uint64 step = Min(Max(p_loads / JANUS_SAMPLE_TICKS, 1), JANUS_LINE);
 
 	if (loads % step == 0)
 		janus_observe(Max(p_loads / step, 1));
@@ -1609,7 +1609,7 @@ janus_before_load(const BufferTag *tag, int io_context)
 	}
 	if (io_context == IOCONTEXT_BULKREAD && pg_atomic_read_u32(&janus->nempty) == 0)
 	{
-		const uint32 span = JANUS_RUN;
+		const uint32 span = 1U << JANUS_GROUP_SHIFT;
 		const uint32 place = janus_table_place(tag->relNumber);
 		const uint32 generation = janus_scan_starts(place);
 		const RelFileLocator rlocator = BufTagGetRelFileLocator(tag);
