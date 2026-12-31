@@ -176,6 +176,8 @@ typedef struct JanusShared
 	pg_atomic_uint64 loads;		/* pages that came in, and buffers given to rings */
 	pg_atomic_uint32 sample_pool;
 	pg_atomic_uint32 sample_gone;
+	pg_atomic_uint32 io_rate[2];	/* EWMA ns/block: [0]=NORMAL, [1]=BULKREAD */
+	pg_atomic_uint32 seq_cost;		/* bulk_rate / norm_rate, clamped [1/256, 1] */
 	char		pad2[PG_CACHE_LINE_SIZE];
 
 	/* written for each victim */
@@ -316,6 +318,15 @@ JanusShmemInit(void *arg)
 	pg_atomic_init_u64(&janus->loads, 0);
 	pg_atomic_init_u32(&janus->sample_pool, 0);
 	pg_atomic_init_u32(&janus->sample_gone, 0);
+	pg_atomic_init_u32(&janus->io_rate[0], 0);
+	pg_atomic_init_u32(&janus->io_rate[1], 0);
+	{
+		const float init_cost = 1.0f / JANUS_CHEAPER;
+		uint32		bits;
+
+		memcpy(&bits, &init_cost, sizeof(bits));
+		pg_atomic_init_u32(&janus->seq_cost, bits);
+	}
 	pg_atomic_init_u64(&janus->hand, 0);
 	pg_atomic_init_u32(&janus->level, 0);
 	pg_atomic_init_u64(&janus->cleaned, 0);
@@ -705,7 +716,53 @@ janus_came_back(uint64 hash, JanusPage *p)
 static inline float
 janus_cost(uint32 place, uint64 sequential)
 {
-	return (sequential >> place & 1) != 0 ? 1.0f / JANUS_CHEAPER : 1.0f;
+	return (sequential >> place & 1) != 0 ? janus_float(&janus->seq_cost) : 1.0f;
+}
+
+/*
+ * Observe real read I/O cost (submission + wait ns and block count) per IOContext so
+ * sequential BULKREAD cost reflects the actual SSD/HDD/AIO ratio vs random NORMAL reads.
+ */
+void
+janus_on_read_io(int io_context, uint64 ns, uint32 blocks)
+{
+	static uint64 local_ns[2];
+	static uint64 local_blks[2];
+	int			idx;
+
+	if (janus == NULL)
+		return;
+	if (io_context == IOCONTEXT_NORMAL)
+		idx = 0;
+	else if (io_context == IOCONTEXT_BULKREAD)
+		idx = 1;
+	else
+		return;
+
+	local_ns[idx] += ns;
+	local_blks[idx] += blocks;
+	if (local_blks[idx] >= 256)
+	{
+		const float rate = (float) local_ns[idx] / (float) local_blks[idx];
+		const float prev = janus_float(&janus->io_rate[idx]);
+		const float next = (prev > 0.0f) ? (0.9f * prev + 0.1f * rate) : rate;
+		float		norm_r,
+					bulk_r;
+
+		janus_set_float(&janus->io_rate[idx], next);
+		local_ns[idx] = 0;
+		local_blks[idx] = 0;
+
+		norm_r = janus_float(&janus->io_rate[0]);
+		bulk_r = janus_float(&janus->io_rate[1]);
+		if (norm_r > 0.0f && bulk_r > 0.0f)
+		{
+			float ratio = bulk_r / Max(norm_r, 1.0f);
+
+			ratio = Max(1.0f / 256.0f, Min(ratio, 1.0f));
+			janus_set_float(&janus->seq_cost, ratio);
+		}
+	}
 }
 
 /* a running scan will read it: one use in the time until then */
@@ -746,7 +803,7 @@ janus_worth_lt(int32 buf, JanusPage p, uint64 scanned, uint64 sequential, float 
 		return w;
 	to_scans = janus_worth_to_scans(&GetBufferDescriptor(buf)->tag, p.row / 2, JANUS_NO_READER);
 	if ((NBuffers > (1U << JANUS_GROUP_SHIFT) * JANUS_LINE * JANUS_LINE) &&
-		(p.row & 1) && to_scans > 0)
+		(p.row & 1) && to_scans > 0 && (sequential >> (p.row / 2) & 1) == 0)
 		return w + to_scans;
 	return Max(w, to_scans);
 }

@@ -219,4 +219,7 @@ extern uint32 janus_table_place(RelFileNumber relnumber);
 /* a clock in nanoseconds, the same for all the processes */
 extern uint64 janus_clock_ns(void);
 
+/* observe real read I/O cost per block for adaptive sequential vs random ratio */
+extern void janus_on_read_io(int io_context, uint64 ns, uint32 blocks);
+
 #endif							/* JANUS_H */
