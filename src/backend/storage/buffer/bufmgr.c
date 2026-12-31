@@ -1829,15 +1829,9 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 				!pgaio_wref_check_done(&operation->io_wref))
 			{
 				instr_time	io_start = pgstat_prepare_io_time(track_io_timing);
-				uint64		jt0 = (io_object == IOOBJECT_RELATION &&
-								   (io_context == IOCONTEXT_NORMAL || io_context == IOCONTEXT_BULKREAD)) ?
-					janus_clock_ns() : 0;
 
 				pgaio_wref_wait(&operation->io_wref);
 				needed_wait = true;
-
-				if (jt0 != 0)
-					janus_on_read_io(io_context, janus_clock_ns() - jt0, 0);
 
 				/*
 				 * This just accounts for the wait time. The IO operation
@@ -2160,20 +2154,12 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	 *   table)
 	 * ---
 	 */
-	{
-		uint64		jt0 = (io_object == IOOBJECT_RELATION &&
-						   (io_context == IOCONTEXT_NORMAL || io_context == IOCONTEXT_BULKREAD)) ?
-			janus_clock_ns() : 0;
-
-		io_start = pgstat_prepare_io_time(track_io_timing);
-		smgrstartreadv(ioh, operation->smgr, forknum,
-					   blocknum,
-					   io_pages, io_buffers_len);
-		if (jt0 != 0)
-			janus_on_read_io(io_context, janus_clock_ns() - jt0, io_buffers_len);
-		pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
-								io_start, 1, io_buffers_len * BLCKSZ);
-	}
+	io_start = pgstat_prepare_io_time(track_io_timing);
+	smgrstartreadv(ioh, operation->smgr, forknum,
+				   blocknum,
+				   io_pages, io_buffers_len);
+	pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
+							io_start, 1, io_buffers_len * BLCKSZ);
 
 	if (persistence == RELPERSISTENCE_TEMP)
 		pgBufferUsage.local_blks_read += io_buffers_len;

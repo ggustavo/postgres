@@ -3,10 +3,11 @@
  * janus.c
  *	  JANUS, the buffer replacement policy (Janus0.37).
  *
- *	  Extends Janus0.34 with live + ghost exposure sampling (0.35), chunk
- *	  admission up to 128 blocks, atomic cleaner victim hints published only
- *	  after SyncOneBuffer completes with 1-batch adaptive anticipation (0.36),
- *	  and cumulative adaptive sequential-vs-random read cost ratio.
+ *	  Extends Janus0.34 with live + ghost exposure sampling with batched row
+ *	  locking (0.35), chunk admission up to 128 blocks, 128-slot post-sync
+ *	  atomic cleaner victim hints with 1-batch adaptive anticipation,
+ *	  JANUS_WAKE=12, CleanUntilDelay recheck (0.36), and victim-search CPU
+ *	  optimizations (w >= best early skip, early w == 0 break, cached is_dirty).
  *
  * The page that leaves is the one that, going by what happened to the pages like it,
  * is used again least often for the time that it waits.
@@ -180,9 +181,6 @@ typedef struct JanusShared
 	pg_atomic_uint64 loads;		/* pages that came in, and buffers given to rings */
 	pg_atomic_uint32 sample_pool;
 	pg_atomic_uint32 sample_gone;
-	pg_atomic_uint64 io_ns[2];		/* cumulative read ns: [0]=NORMAL, [1]=BULKREAD */
-	pg_atomic_uint64 io_blks[2];	/* cumulative read blocks: [0]=NORMAL, [1]=BULKREAD */
-	pg_atomic_uint32 seq_cost;		/* bulk_rate / norm_rate, clamped [1/256, 1] */
 	char		pad2[PG_CACHE_LINE_SIZE];
 
 	/* written for each victim */
@@ -324,17 +322,6 @@ JanusShmemInit(void *arg)
 	pg_atomic_init_u64(&janus->loads, 0);
 	pg_atomic_init_u32(&janus->sample_pool, 0);
 	pg_atomic_init_u32(&janus->sample_gone, 0);
-	pg_atomic_init_u64(&janus->io_ns[0], 0);
-	pg_atomic_init_u64(&janus->io_ns[1], 0);
-	pg_atomic_init_u64(&janus->io_blks[0], 0);
-	pg_atomic_init_u64(&janus->io_blks[1], 0);
-	{
-		const float init_cost = 1.0f / JANUS_CHEAPER;
-		uint32		bits;
-
-		memcpy(&bits, &init_cost, sizeof(bits));
-		pg_atomic_init_u32(&janus->seq_cost, bits);
-	}
 	pg_atomic_init_u64(&janus->hand, 0);
 	pg_atomic_init_u32(&janus->level, 0);
 	pg_atomic_init_u64(&janus->cleaned, 0);
@@ -751,65 +738,7 @@ janus_came_back(uint64 hash, JanusPage *p)
 static inline float
 janus_cost(uint32 place, uint64 sequential)
 {
-	return (sequential >> place & 1) != 0 ? janus_float(&janus->seq_cost) : 1.0f;
-}
-
-/*
- * Observe real read I/O cost (submission + wait ns and block count) per IOContext so
- * sequential BULKREAD cost reflects the actual SSD/HDD/AIO ratio vs random NORMAL reads.
- * Uses cumulative 64-bit counters for deterministic convergence without EWMA races.
- */
-void
-janus_on_read_io(int io_context, uint64 ns, uint32 blocks)
-{
-	static uint64 local_ns[2];
-	static uint64 local_blks[2];
-	int			idx;
-
-	if (janus == NULL)
-		return;
-	if (io_context == IOCONTEXT_NORMAL)
-		idx = 0;
-	else if (io_context == IOCONTEXT_BULKREAD)
-		idx = 1;
-	else
-		return;
-
-	local_ns[idx] += ns;
-	local_blks[idx] += blocks;
-	if (local_blks[idx] >= 64 || local_ns[idx] >= UINT64CONST(1000000))
-	{
-		uint64		norm_ns,
-					norm_blks,
-					bulk_ns,
-					bulk_blks;
-
-		(void) pg_atomic_fetch_add_u64(&janus->io_ns[idx], local_ns[idx]);
-		if (local_blks[idx] > 0)
-			(void) pg_atomic_fetch_add_u64(&janus->io_blks[idx], local_blks[idx]);
-		local_ns[idx] = 0;
-		local_blks[idx] = 0;
-
-		norm_blks = pg_atomic_read_u64(&janus->io_blks[0]);
-		bulk_blks = pg_atomic_read_u64(&janus->io_blks[1]);
-		if (norm_blks >= 1024 && bulk_blks >= 4096)
-		{
-			double		norm_r,
-						bulk_r;
-			float		ratio;
-
-			norm_ns = pg_atomic_read_u64(&janus->io_ns[0]);
-			bulk_ns = pg_atomic_read_u64(&janus->io_ns[1]);
-			norm_r = (double) norm_ns / (double) norm_blks;
-			bulk_r = (double) bulk_ns / (double) bulk_blks;
-			if (norm_r > 0.0 && bulk_r > 0.0)
-			{
-				ratio = (float) (bulk_r / norm_r);
-				ratio = Max(1.0f / 256.0f, Min(ratio, 1.0f));
-				janus_set_float(&janus->seq_cost, ratio);
-			}
-		}
-	}
+	return (sequential >> place & 1) != 0 ? 1.0f / JANUS_CHEAPER : 1.0f;
 }
 
 /* a running scan will read it: one use in the time until then */
@@ -1016,6 +945,7 @@ janus_try_hint(void)
 	cleaned = pg_atomic_read_u64(&janus->cleaned);
 	if (hand >= cleaned)
 		return miss;
+	pg_read_barrier();
 	hint = pg_atomic_read_u64(&janus->hints[hand & (JANUS_HINT_SLOTS - 1)]);
 	lines = (uint32) ((hint >> 38) & 7);
 	if (lines == 0 || lines > JANUS_MAX_LINES ||
