@@ -3,11 +3,12 @@
  * janus.c
  *	  JANUS, the buffer replacement policy (Janus0.37).
  *
- *	  Extends Janus0.34 with live + ghost exposure sampling with batched row
- *	  locking (0.35), chunk admission up to 128 blocks, 128-slot post-sync
- *	  atomic cleaner victim hints with 1-batch adaptive anticipation,
- *	  JANUS_WAKE=12, CleanUntilDelay recheck (0.36), and victim-search CPU
- *	  optimizations (w >= best early skip, early w == 0 break, cached is_dirty).
+ *	  Extends Janus0.34 with live + ghost exposure sampling (16 scattered lines
+ *	  per period, prefetched before locking JanusRows) (0.35), 16-block chunk
+ *	  admission matching JANUS_RUN, 128-slot post-sync atomic cleaner victim
+ *	  hints with 1-batch adaptive anticipation, JANUS_WAKE=12, CleanUntilDelay
+ *	  recheck (0.36), and victim-search CPU optimizations (w >= best early
+ *	  skip, early w == 0 break, cached is_dirty).
  *
  * The page that leaves is the one that, going by what happened to the pages like it,
  * is used again least often for the time that it waits.
@@ -416,19 +417,32 @@ janus_observe(uint64 k_eff)
 	const float samples = (float) k_eff * (float) JANUS_LINE,
 				wt_pool = (float) NBuffers / samples,
 				wt_gone = (float) g_places / samples;
-
+	const uint32 period = pg_atomic_read_u32(&janus->period);
+	JanusPage	pages[JANUS_LINE];
+	uint64		gones[JANUS_LINE];
 	JanusRow   *held_row = NULL;
 	uint32		held_idx = JANUS_ROWS;
 
+	/* prefetch both cache lines before taking any row busy flag */
 	for (uint32 i = 0; i < JANUS_LINE; i++)
 	{
 		const uint32 bi = (bl * JANUS_LINE + i) % NBuffers,
 					gi = (gl * JANUS_LINE + i) & (g_places - 1);
-		const JanusPage p = {.all = pg_atomic_read_u32(&JanusPages[bi])};
-		const uint64 gval = pg_atomic_read_u64(&JanusGone[gi]);
+
+		pages[i].all = pg_atomic_read_u32(&JanusPages[bi]);
+		gones[i] = pg_atomic_read_u64(&JanusGone[gi]);
+	}
+
+	for (uint32 i = 0; i < JANUS_LINE; i++)
+	{
+		const JanusPage p = pages[i];
+		const uint64 gval = gones[i];
 
 		if (p.all != JANUS_NO_PAGE && p.row < JANUS_ROWS)
 		{
+			const uint32 idle = (uint16) (period - p.last);
+			const uint32 pidle = idle < 0xFF00 ? idle : 0;
+
 			if (p.row != held_idx)
 			{
 				if (held_row != NULL)
@@ -445,7 +459,7 @@ janus_observe(uint64 k_eff)
 			}
 			if (held_row != NULL && held_idx == p.row)
 			{
-				held_row->waited[janus_uses(p)][janus_age(janus_idle(p))] += wt_pool;
+				held_row->waited[janus_uses(p)][janus_age(pidle)] += wt_pool;
 				held_row->lessons++;
 			}
 		}
@@ -455,6 +469,9 @@ janus_observe(uint64 k_eff)
 
 			if (gp.row < JANUS_ROWS)
 			{
+				const uint32 idle = (uint16) (period - gp.last);
+				const uint32 gidle = idle < 0xFF00 ? idle : 0;
+
 				if (gp.row != held_idx)
 				{
 					if (held_row != NULL)
@@ -471,7 +488,7 @@ janus_observe(uint64 k_eff)
 				}
 				if (held_row != NULL && held_idx == gp.row)
 				{
-					held_row->waited[janus_uses(gp)][janus_age(janus_idle(gp))] += wt_gone * (float) janus_speaks_for(gp);
+					held_row->waited[janus_uses(gp)][janus_age(gidle)] += wt_gone * (float) janus_speaks_for(gp);
 					held_row->lessons++;
 				}
 			}
@@ -487,7 +504,7 @@ janus_tick(void)
 {
 	const uint64 loads = pg_atomic_add_fetch_u64(&janus->loads, 1);
 	const uint64 p_loads = Max((uint64) NBuffers / JANUS_PERIODS, 1);
-	const uint64 step = Min(Max(p_loads / JANUS_SAMPLE_TICKS, 1), JANUS_LINE);
+	const uint64 step = Max(p_loads / JANUS_SAMPLE_TICKS, 1);
 
 	if (loads % step == 0)
 		janus_observe(Max(p_loads / step, 1));
@@ -1592,7 +1609,7 @@ janus_before_load(const BufferTag *tag, int io_context)
 	}
 	if (io_context == IOCONTEXT_BULKREAD && pg_atomic_read_u32(&janus->nempty) == 0)
 	{
-		const uint32 span = 1U << JANUS_GROUP_SHIFT;
+		const uint32 span = JANUS_RUN;
 		const uint32 place = janus_table_place(tag->relNumber);
 		const uint32 generation = janus_scan_starts(place);
 		const RelFileLocator rlocator = BufTagGetRelFileLocator(tag);
