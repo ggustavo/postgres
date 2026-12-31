@@ -422,6 +422,9 @@ janus_observe(uint64 k_eff)
 				wt_pool = (float) NBuffers / samples,
 				wt_gone = (float) g_places / samples;
 
+	JanusRow   *held_row = NULL;
+	uint32		held_idx = JANUS_ROWS;
+
 	for (uint32 i = 0; i < JANUS_LINE; i++)
 	{
 		const uint32 bi = (bl * JANUS_LINE + i) % NBuffers,
@@ -431,13 +434,24 @@ janus_observe(uint64 k_eff)
 
 		if (p.all != JANUS_NO_PAGE && p.row < JANUS_ROWS)
 		{
-			JanusRow   *r = &JanusRows[p.row];
-
-			if (pg_atomic_test_set_flag(&r->busy))
+			if (p.row != held_idx)
 			{
-				r->waited[janus_uses(p)][janus_age(janus_idle(p))] += wt_pool;
-				r->lessons++;
-				pg_atomic_clear_flag(&r->busy);
+				if (held_row != NULL)
+				{
+					pg_atomic_clear_flag(&held_row->busy);
+					held_row = NULL;
+					held_idx = JANUS_ROWS;
+				}
+				if (pg_atomic_test_set_flag(&JanusRows[p.row].busy))
+				{
+					held_row = &JanusRows[p.row];
+					held_idx = p.row;
+				}
+			}
+			if (held_row != NULL && held_idx == p.row)
+			{
+				held_row->waited[janus_uses(p)][janus_age(janus_idle(p))] += wt_pool;
+				held_row->lessons++;
 			}
 		}
 		if (gval != 0)
@@ -446,17 +460,30 @@ janus_observe(uint64 k_eff)
 
 			if (gp.row < JANUS_ROWS)
 			{
-				JanusRow   *r = &JanusRows[gp.row];
-
-				if (pg_atomic_test_set_flag(&r->busy))
+				if (gp.row != held_idx)
 				{
-					r->waited[janus_uses(gp)][janus_age(janus_idle(gp))] += wt_gone * (float) janus_speaks_for(gp);
-					r->lessons++;
-					pg_atomic_clear_flag(&r->busy);
+					if (held_row != NULL)
+					{
+						pg_atomic_clear_flag(&held_row->busy);
+						held_row = NULL;
+						held_idx = JANUS_ROWS;
+					}
+					if (pg_atomic_test_set_flag(&JanusRows[gp.row].busy))
+					{
+						held_row = &JanusRows[gp.row];
+						held_idx = gp.row;
+					}
+				}
+				if (held_row != NULL && held_idx == gp.row)
+				{
+					held_row->waited[janus_uses(gp)][janus_age(janus_idle(gp))] += wt_gone * (float) janus_speaks_for(gp);
+					held_row->lessons++;
 				}
 			}
 		}
 	}
+	if (held_row != NULL)
+		pg_atomic_clear_flag(&held_row->busy);
 }
 
 /* a buffer is given to another page; one process of many comes to the next period */
@@ -802,9 +829,6 @@ janus_worth_lt(int32 buf, JanusPage p, uint64 scanned, uint64 sequential, float 
 	if (w >= best || likely((scanned >> (p.row / 2) & 1) == 0))
 		return w;
 	to_scans = janus_worth_to_scans(&GetBufferDescriptor(buf)->tag, p.row / 2, JANUS_NO_READER);
-	if ((NBuffers > (1U << JANUS_GROUP_SHIFT) * JANUS_LINE * JANUS_LINE) &&
-		(p.row & 1) && to_scans > 0 && (sequential >> (p.row / 2) & 1) == 0)
-		return w + to_scans;
 	return Max(w, to_scans);
 }
 
